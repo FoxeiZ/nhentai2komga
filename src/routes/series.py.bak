@@ -1,0 +1,365 @@
+from enum import StrEnum
+from typing import Any, NotRequired, TypedDict
+
+from fastapi import APIRouter
+
+router = APIRouter(
+    prefix="/series",
+    tags=["series"],
+)
+
+
+class BookMetadataAuthor(TypedDict):
+    name: str
+    role: str
+
+
+class BookMetadata(TypedDict):
+    authors: list[BookMetadataAuthor]
+    created: str
+    lastModified: str
+    releaseDate: str
+    summary: str
+    summaryNumber: str
+    tags: list[str]
+
+
+class BookContent(TypedDict):
+    created: str
+    deleted: bool
+    fileHash: str
+    fileLastModified: str
+    id: str
+    lastModified: str
+
+
+class SeriesMetadataAlternateTitle(TypedDict):
+    label: str
+    title: str
+
+
+class SeriesMetadataLink(TypedDict):
+    label: str
+    url: str
+
+
+class SeriesMetadata(TypedDict):
+    ageRating: int
+    ageRatingLock: bool
+    alternateTitles: list[SeriesMetadataAlternateTitle]
+    alternateTitlesLock: bool
+    created: str
+    genres: list[str]
+    genresLock: bool
+    language: str
+    languageLock: bool
+    lastModified: str
+    links: list[SeriesMetadataLink]
+    linksLock: bool
+    publisher: str
+    publisherLock: bool
+    readingDirection: str
+    readingDirectionLock: bool
+    sharingLabels: list[str]
+    sharingLabelsLock: bool
+    status: str
+    statusLock: bool
+    summary: str
+    summaryLock: bool
+    tags: list[str]
+    tagsLock: bool
+    title: str
+    titleLock: bool
+    titleSort: str
+    titleSortLock: bool
+    totalBookCount: int
+    totalBookCountLock: bool
+
+
+class SeriesContent(TypedDict):
+    booksCount: int
+    booksInProgressCount: int
+    booksMetadata: BookMetadata
+    booksReadCount: int
+    booksUnreadCount: int
+    created: str
+    deleted: bool
+    fileLastModified: str
+    id: str
+    lastModified: str
+    libraryId: str
+    metadata: SeriesMetadata
+    name: str
+    oneshot: bool
+    url: str
+
+
+class Sort(TypedDict):
+    empty: bool
+    sorted: bool
+    unsorted: bool
+
+
+class Pageable(TypedDict):
+    offset: int
+    pageNumber: int
+    pageSize: int
+    paged: bool
+    sort: Sort
+    unpaged: bool
+
+
+class BaseSeriesResponse(TypedDict):
+    empty: bool
+    first: bool
+    last: bool
+    number: int
+    numberOfElements: int
+    pageable: Pageable
+    size: int
+    sort: Sort
+    totalElements: int
+    totalPages: int
+
+
+class Series(BaseSeriesResponse):
+    content: list[SeriesContent]
+
+
+# Spring Boot Pagination Wrappers: The root structure (LatestSeries) and the injection of Pageable and Sort schemas are
+# direct reflections of Spring Data's Page<T> interface. When you intercept this with FastAPI and SQLModel later,
+# standardizing these exact pagination fields ensures the Tachiyomi client successfully calculates
+# whether it needs to request subsequent pages (using the last and totalPages boolean/integer flags).
+@router.get("/latest")
+def get_latest_series(
+    library_id: str,
+    deleted: bool,
+    oneshots: bool,
+    unpaged: bool,
+    page: int,
+    size: int,
+): ...
+
+
+class SeriesStatus(StrEnum):
+    ENDED = "ENDED"
+    ONGOING = "ONGOING"
+    ABANDONED = "ABANDONED"
+    HIATUS = "HIATUS"
+
+
+class ReadStatus(StrEnum):
+    UNREAD = "UNREAD"
+    READ = "READ"
+    IN_PROGRESS = "IN_PROGRESS"
+
+
+@router.get("/")
+def get_series_list(
+    search: str,
+    library_id: list[str],
+    collection_id: list[str],
+    status: list[SeriesStatus],
+    read_status: list[ReadStatus],
+    publisher: list[str],
+    language: list[str],
+    genre: list[str],
+    tag: list[str],
+    age_rating: list[str],
+    release_year: list[str],
+    sharing_label: list[str],
+    deleted: bool,
+    complete: bool,
+    oneshot: bool,
+    unpaged: bool,
+    search_regex: str,
+    page: int,
+    size: int,
+    sort: list[str],
+    author: list[str],
+) -> Series: ...
+
+
+class AgeRatingOperator(StrEnum):
+    GreaterThan = "GreaterThan"
+    LessThan = "LessThan"
+    Is = "Is"
+    IsNot = "IsNot"
+    IsNotNullT = "IsNotNullT"
+    IsNullT = "IsNullT"
+
+
+class ListSeriesRequestConditionAgeRating(TypedDict):
+    operator: AgeRatingOperator
+    value: Any
+
+
+class ListSeriesRequestConditionAllOf(TypedDict):
+    allOf: list[ListSeriesRequestConditionAgeRating]
+
+
+class ListSeriesRequestConditionAnyOf(TypedDict):
+    anyOf: list[ListSeriesRequestConditionAgeRating]
+
+
+class AuthorOperator(StrEnum):
+    Is = "Is"
+    IsNot = "IsNot"
+
+
+class ListSeriesRequestConditionAuthor(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class ListSeriesRequestConditionCollectionId(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class CompleteOperator(StrEnum):
+    IsTrue = "IsTrue"
+    IsFalse = "IsFalse"
+
+
+class ListSeriesRequestConditionComplete(TypedDict):
+    operator: CompleteOperator
+    value: Any
+
+
+class ListSeriesRequestConditionDeleted(TypedDict):
+    operator: CompleteOperator
+    value: Any
+
+
+class GenreOperator(StrEnum):
+    Is = "Is"
+    IsNot = "IsNot"
+    IsNotNullT = "IsNotNullT"
+    IsNullT = "IsNullT"
+
+
+class ListSeriesRequestConditionGenre(TypedDict):
+    operator: GenreOperator
+    value: Any
+
+
+class ListSeriesRequestConditionLanguage(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class ListSeriesRequestConditionLibraryId(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class ListSeriesRequestConditionOneshot(TypedDict):
+    operator: CompleteOperator
+    value: Any
+
+
+class ListSeriesRequestConditionPublisher(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class ListSeriesRequestConditionReadStatus(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class ReleaseDateOperator(StrEnum):
+    After = "After"
+    Before = "Before"
+    IsInTheLast = "IsInTheLast"
+    IsNotInTheLast = "IsNotInTheLast"
+    IsNotNull = "IsNotNull"
+    IsNull = "IsNull"
+
+
+class ListSeriesRequestConditionReleaseDate(TypedDict):
+    operator: ReleaseDateOperator
+    value: Any
+
+
+class ListSeriesRequestConditionSeriesStatus(TypedDict):
+    operator: AuthorOperator
+    value: Any
+
+
+class ListSeriesRequestConditionSharingLabel(TypedDict):
+    operator: GenreOperator
+    value: Any
+
+
+class ListSeriesRequestConditionTag(TypedDict):
+    operator: GenreOperator
+    value: Any
+
+
+class TitleOperator(StrEnum):
+    BeginsWith = "BeginsWith"
+    Contains = "Contains"
+    DoesNotBeginWith = "DoesNotBeginWith"
+    DoesNotContain = "DoesNotContain"
+    DoesNotEndWith = "DoesNotEndWith"
+    EndsWith = "EndsWith"
+    Is = "Is"
+    IsNot = "IsNot"
+
+
+class ListSeriesRequestConditionTitle(TypedDict):
+    operator: TitleOperator
+    value: Any
+
+
+class ListSeriesRequestConditionTitleSort(TypedDict):
+    operator: TitleOperator
+    value: Any
+
+
+class ListSeriesRequestCondition(TypedDict):
+    ageRating: NotRequired[ListSeriesRequestConditionAgeRating]
+    anyOf: NotRequired[list[ListSeriesRequestConditionAnyOf]]
+    allOf: NotRequired[list[ListSeriesRequestConditionAllOf]]
+    author: NotRequired[ListSeriesRequestConditionAuthor]
+    collectionId: NotRequired[ListSeriesRequestConditionCollectionId]
+    complete: NotRequired[ListSeriesRequestConditionComplete]
+    deleted: NotRequired[ListSeriesRequestConditionDeleted]
+    genre: NotRequired[ListSeriesRequestConditionGenre]
+    language: NotRequired[ListSeriesRequestConditionLanguage]
+    libraryId: NotRequired[ListSeriesRequestConditionLibraryId]
+    oneshot: NotRequired[ListSeriesRequestConditionOneshot]
+    publisher: NotRequired[ListSeriesRequestConditionPublisher]
+    readStatus: NotRequired[ListSeriesRequestConditionReadStatus]
+    releaseDate: NotRequired[ListSeriesRequestConditionReleaseDate]
+    seriesStatus: NotRequired[ListSeriesRequestConditionSeriesStatus]
+    sharingLabel: NotRequired[ListSeriesRequestConditionSharingLabel]
+    tag: NotRequired[ListSeriesRequestConditionTag]
+    title: NotRequired[ListSeriesRequestConditionTitle]
+    titleSort: NotRequired[ListSeriesRequestConditionTitleSort]
+
+
+class ListSeriesRequest(TypedDict):
+    conditions: NotRequired[ListSeriesRequestCondition]
+    fullTextSearch: str
+
+
+@router.post("/list")
+def post_get_series_list(
+    unpaged: bool,
+    page: int,
+    size: int,
+    sort: list[str],
+    body: ListSeriesRequest,
+) -> Series:
+    raise NotImplementedError("This endpoint is not yet implemented")
+
+
+@router.get("/{series_id}")
+def get_series_details(series_id: str) -> SeriesContent: ...
+
+
+@router.get("/{series_id}/books")
+def get_series_books(series_id: str): ...
