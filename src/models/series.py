@@ -3,11 +3,19 @@ from typing import TYPE_CHECKING
 
 from sqlmodel import Field, Relationship, SQLModel
 
-from .links import SeriesTagLink
+from .links import (
+    SeriesArtistLink,
+    SeriesCategoryLink,
+    SeriesCharacterLink,
+    SeriesGroupLink,
+    SeriesLanguageLink,
+    SeriesParodyLink,
+    SeriesTagLink,
+)
 
 if TYPE_CHECKING:
     from .page import Page
-    from .tag import Tag
+    from .tag import Artist, Category, Character, Group, Language, Parody, Tag
 
 
 class Series(SQLModel, table=True):
@@ -33,6 +41,12 @@ class Series(SQLModel, table=True):
 
     # relationships
     tags: list["Tag"] = Relationship(back_populates="series", link_model=SeriesTagLink)
+    artists: list["Artist"] = Relationship(back_populates="series", link_model=SeriesArtistLink)
+    parodies: list["Parody"] = Relationship(back_populates="series", link_model=SeriesParodyLink)
+    characters: list["Character"] = Relationship(back_populates="series", link_model=SeriesCharacterLink)
+    groups: list["Group"] = Relationship(back_populates="series", link_model=SeriesGroupLink)
+    languages: list["Language"] = Relationship(back_populates="series", link_model=SeriesLanguageLink)
+    categories: list["Category"] = Relationship(back_populates="series", link_model=SeriesCategoryLink)
     pages: list["Page"] = Relationship(
         back_populates="series", sa_relationship_kwargs={"cascade": "all, delete-orphan"}
     )

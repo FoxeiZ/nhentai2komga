@@ -16,9 +16,19 @@ from sqlmodel import select
 from .._types.nhentai import CoverInfo, GalleryDetailResponse, GalleryTitle, PageInfo, TagResponse
 from ..config import Config
 from ..db import DatabaseManager
-from ..models import Page, Series, Tag
+from ..models import Artist, Category, Character, Group, Language, Page, Parody, Series, Tag
 from ..utils.logger import get_logger
 from .singleton import Singleton
+
+TYPE_MAP = {
+    "tag": (Tag, "tags"),
+    "artist": (Artist, "artists"),
+    "parody": (Parody, "parodies"),
+    "character": (Character, "characters"),
+    "group": (Group, "groups"),
+    "language": (Language, "languages"),
+    "category": (Category, "categories"),
+}
 
 V = TypeVar("V")
 K = TypeVar("K")
@@ -195,19 +205,27 @@ class MetadataCacheManager(Singleton):
             series = session.exec(stmt).first()
 
             # get or create tags
+            db_objs_by_relation = {
+                "tags": [],
+                "artists": [],
+                "parodies": [],
+                "characters": [],
+                "groups": [],
+                "languages": [],
+                "categories": [],
+            }
             tags_list = detail.get("tags", [])
-            db_tags: list[Tag] = []
             for t in tags_list:
                 t_type = t.get("type", "tag")
                 t_name = t.get("name", "")
                 if not t_name:
                     continue
-                tag_stmt = select(Tag).where(Tag.type == t_type, Tag.name == t_name)
+                model_cls, relation_field = TYPE_MAP.get(t_type, (Tag, "tags"))
+                tag_stmt = select(model_cls).where(model_cls.name == t_name)
                 tag_obj = session.exec(tag_stmt).first()
                 if not tag_obj:
-                    tag_obj = Tag(
+                    tag_obj = model_cls(
                         id=t.get("id"),
-                        type=t_type,
                         name=t_name,
                         slug=t.get("slug", ""),
                         url=t.get("url", ""),
@@ -220,7 +238,7 @@ class MetadataCacheManager(Singleton):
                     tag_obj.url = t.get("url", tag_obj.url)
                     tag_obj.count = t.get("count", tag_obj.count)
                     tag_obj.updated_at = time.time()
-                db_tags.append(tag_obj)
+                db_objs_by_relation[relation_field].append(tag_obj)
 
             # get or create pages
             pages_list = detail.get("pages", [])
@@ -262,7 +280,13 @@ class MetadataCacheManager(Singleton):
                 series.num_pages = detail.get("num_pages", 0)
                 series.num_favorites = detail.get("num_favorites", 0)
                 series.updated_at = time.time()
-                series.tags = db_tags
+                series.tags = db_objs_by_relation["tags"]
+                series.artists = db_objs_by_relation["artists"]
+                series.parodies = db_objs_by_relation["parodies"]
+                series.characters = db_objs_by_relation["characters"]
+                series.groups = db_objs_by_relation["groups"]
+                series.languages = db_objs_by_relation["languages"]
+                series.categories = db_objs_by_relation["categories"]
             else:
                 series = Series(
                     id=series_id,
@@ -282,7 +306,13 @@ class MetadataCacheManager(Singleton):
                     num_favorites=detail.get("num_favorites", 0),
                     created_at=time.time(),
                     updated_at=time.time(),
-                    tags=db_tags,
+                    tags=db_objs_by_relation["tags"],
+                    artists=db_objs_by_relation["artists"],
+                    parodies=db_objs_by_relation["parodies"],
+                    characters=db_objs_by_relation["characters"],
+                    groups=db_objs_by_relation["groups"],
+                    languages=db_objs_by_relation["languages"],
+                    categories=db_objs_by_relation["categories"],
                 )
                 session.add(series)
 
@@ -326,7 +356,8 @@ class MetadataCacheManager(Singleton):
                 if not name:
                     continue
 
-                stmt = select(Tag).where(Tag.type == tag_type, Tag.name == name)
+                model_cls, _ = TYPE_MAP.get(tag_type, (Tag, "tags"))
+                stmt = select(model_cls).where(model_cls.name == name)
                 existing = session.exec(stmt).first()
                 if existing:
                     if tag_id is not None:
@@ -339,15 +370,13 @@ class MetadataCacheManager(Singleton):
                         existing.count = count
                     existing.updated_at = time.time()
                 else:
-                    new_tag = Tag(
-                        id=tag_id, type=tag_type, name=name, slug=slug, url=url, count=count, updated_at=time.time()
-                    )
+                    new_tag = model_cls(id=tag_id, name=name, slug=slug, url=url, count=count, updated_at=time.time())
                     session.add(new_tag)
             session.commit()
 
     def get_genres(self) -> list[str] | None:
         with self._database.session_scope() as session:
-            stmt = select(Tag).where(Tag.type == "category")
+            stmt = select(Category)
             results = session.exec(stmt).all()
             if not results:
                 return None
@@ -359,7 +388,7 @@ class MetadataCacheManager(Singleton):
 
     def get_publishers(self) -> list[str] | None:
         with self._database.session_scope() as session:
-            stmt = select(Tag).where(Tag.type == "group")
+            stmt = select(Group)
             results = session.exec(stmt).all()
             if not results:
                 return None
@@ -377,7 +406,7 @@ class MetadataCacheManager(Singleton):
 
     def set_genres(self, genres: list[str] | list[TagResponse]) -> None:
         with self._database.session_scope() as session:
-            stmt = select(Tag).where(Tag.type == "category")
+            stmt = select(Category)
             results = session.exec(stmt).all()
             for r in results:
                 session.delete(r)
@@ -386,7 +415,7 @@ class MetadataCacheManager(Singleton):
 
     def set_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
         with self._database.session_scope() as session:
-            stmt = select(Tag).where(Tag.type == "group")
+            stmt = select(Group)
             results = session.exec(stmt).all()
             for r in results:
                 session.delete(r)
@@ -411,15 +440,13 @@ def _series_to_gallery_detail(series: Series) -> GalleryDetailResponse:
         "height": series.thumbnail_height,
     }
     tags: list[TagResponse] = [
-        {
-            "id": t.id or 0,
-            "type": t.type,
-            "name": t.name,
-            "slug": t.slug,
-            "url": t.url,
-            "count": t.count,
-        }
-        for t in series.tags
+        *[t.to_json() for t in series.tags],
+        *[t.to_json() for t in series.artists],
+        *[t.to_json() for t in series.parodies],
+        *[t.to_json() for t in series.characters],
+        *[t.to_json() for t in series.groups],
+        *[t.to_json() for t in series.languages],
+        *[t.to_json() for t in series.categories],
     ]
     pages: list[PageInfo] = [
         {
