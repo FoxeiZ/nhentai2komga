@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 if TYPE_CHECKING:
     from typing import IO, Self
 
-    from .._types.nhentai import NhentaiGallery
+    from .._types.nhentai import GalleryDetailResponse
 
 
 class XMLElement(TypedDict):
@@ -92,7 +92,9 @@ class XMLWriter:
             elements = "".join(_build_element(element) for element in self.elements)
             return f"{header}<{self.root_tag}{root_attrs}>{elements}</{self.root_tag}>"
 
-    def from_gallery_info(self, gallery_info: NhentaiGallery, folder: str):
+    def from_gallery_info(self, gallery_info: GalleryDetailResponse, folder: str):
+        from ..manga import clean_and_parse_title  # noqa: PLC0415
+
         self.create_root(
             "ComicInfo",
             {
@@ -100,35 +102,53 @@ class XMLWriter:
                 "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
             },
         )
-        self.add_element("Title", gallery_info["title"]["chapter_title"])
+
+        title_dict = gallery_info.get("title", {})
+        raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
+        parsed_title = clean_and_parse_title(raw_title)
+
+        tags_list = gallery_info.get("tags", [])
+        artists = [t["name"] for t in tags_list if t.get("type") == "artist"]
+        writers = [t["name"] for t in tags_list if t.get("type") == "group"]
+        parodies = [t["name"] for t in tags_list if t.get("type") == "parody"]
+        characters = [t["name"] for t in tags_list if t.get("type") == "character"]
+        tags = [t["name"] for t in tags_list if t.get("type") == "tag"]
+
+        languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
+        language = languages[0] if languages else "english"
+
+        translated = any(t["name"] == "translated" for t in tags_list if t.get("type") == "language")
+
+        self.add_element("Title", parsed_title["chapter_title"])
         self.add_element(
             "Series",
-            gallery_info["title"]["english_title"] or gallery_info["title"]["main_title"],
+            parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Series",
         )
-        self.add_element("Number", gallery_info["title"]["chapter_number"])
+        self.add_element("Number", parsed_title["chapter_number"])
         self.add_element(
             "LanguageISO",
             (
                 "ja"
-                if gallery_info["language"] == "japanese"
+                if language == "japanese"
                 else "zh"
-                if gallery_info["language"] == "chinese"
+                if language == "chinese"
                 else "en"
             ),
         )
-        self.add_element("PageCount", gallery_info["page_count"])
-        self.add_element("Penciller", ", ".join(gallery_info["artists"]))
-        self.add_element("Writer", ", ".join(gallery_info["writers"]))
-        self.add_element("Translator", gallery_info["scanlator"])
-        self.add_element("Tags", ", ".join(gallery_info["tags"]))
-        self.add_element("SeriesGroup", ", ".join(gallery_info["parodies"]))
+        self.add_element("PageCount", gallery_info["num_pages"])
+        self.add_element("Penciller", ", ".join(artists))
+        self.add_element("Writer", ", ".join(writers))
+        self.add_element("Translator", gallery_info.get("scanlator", ""))
+        self.add_element("Tags", ", ".join(tags))
+        self.add_element("SeriesGroup", ", ".join(parodies))
+        xml_characters = ["#field-characters", *characters, "#end-field-characters"] if characters else []
         self.add_element(
-            "Genre", ", ".join(gallery_info["characters"])
+            "Genre", ", ".join(xml_characters)
         )  # this is purposefully set to characters DONT CHANGE
-        self.add_element("Characters", ", ".join(gallery_info["characters"]))
+        self.add_element("Characters", ", ".join(xml_characters))
         self.add_element("Web", f"https://nhentai.net/g/{gallery_info['id']}")
-        self.add_element("Translated", "Yes" if gallery_info["translated"] else "No")
-        self.add_element("BlackAndWhite", "No" if "full color" in gallery_info["tags"] else "Yes")
+        self.add_element("Translated", "Yes" if translated else "No")
+        self.add_element("BlackAndWhite", "No" if "full color" in tags else "Yes")
         self.add_element("Folder", folder)
 
 
@@ -140,7 +160,7 @@ class XMLIOWriter(XMLWriter):
 
     def save(self, file_path: str, pretty_print: bool = False):
         """Save XML to a file"""
-        with open(file_path, "wb") as file:
+        with Path(file_path).open("wb") as file:
             self.write_to_file(file, pretty_print=pretty_print)
 
 
@@ -229,7 +249,7 @@ class XMLReader:
 
     def dump(self) -> dict[str, Any]:
         """Convert parsed XML to a dictionary."""
-        result = {
+        result: dict[str, Any] = {
             "root_tag": self.root_tag,
             "root_attributes": self.root_attributes,
             "elements": {},

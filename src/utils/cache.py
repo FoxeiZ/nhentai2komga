@@ -1,3 +1,5 @@
+# pyright: reportUnnecessaryIsInstance=false
+
 from __future__ import annotations
 
 import re
@@ -6,18 +8,23 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, TypeVar
+from typing import TypeVar
 from urllib.parse import urlparse
 
-from .._types.nhentai import NhentaiGallery
+from sqlmodel import select
+
+from .._types.nhentai import CoverInfo, GalleryDetailResponse, GalleryTitle, PageInfo, TagResponse
 from ..config import Config
+from ..db import DatabaseManager
+from ..models import Page, Series, Tag
 from ..utils.logger import get_logger
 from .singleton import Singleton
 
 V = TypeVar("V")
 K = TypeVar("K")
 
-__all__ = ("GalleryInfoCache", "LRUCache", "ResourceCache", "ThumbnailCache")
+__all__ = ("GalleryInfoCache", "LRUCache", "MetadataCacheManager", "ThumbnailCache")
+
 
 logger = get_logger(__name__)
 
@@ -108,17 +115,6 @@ class CacheEntry:
         self.access_count += 1
 
 
-class CacheStats(NamedTuple):
-    hits: int
-    misses: int
-    domain_hits: int
-    url_hits: int
-    size: int
-    memory_usage: int
-    hit_rate: float
-    domain_hit_rate: float
-
-
 class LRUCache(OrderedDict[K, V]):
     """Thread-safe LRU cache with configurable size limit."""
 
@@ -152,253 +148,7 @@ class LRUCache(OrderedDict[K, V]):
             super().clear()
 
 
-class ResourceCache(Singleton):
-    def __init__(self):
-        super().__init__()
-        self._cache: OrderedDict[str, CacheEntry] = OrderedDict()
-        self._lock = threading.RLock()
-
-        self._max_items = Config.cache_max_items
-        self._max_memory_mb = Config.cache_max_memory_mb
-        self._default_ttl = Config.cache_ttl_seconds
-        self._max_item_size_mb = Config.cache_max_item_size_mb
-
-        self._hits = 0
-        self._misses = 0
-        self._domain_hits = 0
-        self._url_hits = 0
-        self._current_memory = 0
-
-        self._cleanup_thread = None
-        self._start_cleanup_thread()
-
-        logger.info(
-            "initialized %s: max_items=%d, max_memory=%dMB, ttl=%ds",
-            self.__class__.__name__,
-            self._max_items,
-            self._max_memory_mb,
-            self._default_ttl,
-        )
-
-    def _start_cleanup_thread(self) -> None:
-        if self._cleanup_thread is not None:
-            return
-
-        def cleanup_worker():
-            while True:
-                try:
-                    time.sleep(300)  # cleanup every 5 minutes
-                    expired_count = self.cleanup_expired()
-                    if expired_count > 0:
-                        stats = self.get_stats()
-                        logger.info(
-                            "cache cleanup completed: removed %d expired entries, %d items, %.1fMB, %.1f%% hit rate",
-                            expired_count,
-                            stats.size,
-                            stats.memory_usage / 1024 / 1024,
-                            stats.hit_rate,
-                        )
-                except Exception as e:
-                    logger.error("error in cache cleanup task: %s", e)
-
-        self._cleanup_thread = threading.Thread(target=cleanup_worker, daemon=True, name="CacheCleanup")
-        self._cleanup_thread.start()
-        logger.info("started cache cleanup background thread")
-
-    def get(self, key: str) -> tuple[dict[str, str], bytes] | None:
-        """Get a cached resource using smart cache key strategy.
-
-        Tries domain-level cache first, then falls back to full URL cache.
-        """
-        domain_key, url_key = generate_cache_keys(key)
-
-        with self._lock:
-            entry = self._cache.get(domain_key)
-            if entry is not None and not entry.is_expired(self._default_ttl):
-                # cache hit for domain eky
-                entry.touch()
-                self._cache.move_to_end(domain_key)
-                self._hits += 1
-                self._domain_hits += 1
-
-                logger.debug(
-                    "domain cache hit for key: %s (size=%d, access_count=%d)",
-                    domain_key,
-                    entry.size,
-                    entry.access_count,
-                )
-                return (entry.headers, entry.data)
-
-            if entry is not None:
-                logger.debug("domain cache entry expired for key: %s", domain_key)
-                del self._cache[domain_key]
-                self._current_memory -= entry.size
-
-            # fallback
-            if url_key != domain_key:
-                entry = self._cache.get(url_key)
-                if entry is not None:
-                    if entry.is_expired(self._default_ttl):
-                        logger.debug("url cache entry expired for key: %s", url_key)
-                        del self._cache[url_key]
-                        self._current_memory -= entry.size
-                    else:
-                        entry.touch()
-                        self._cache.move_to_end(url_key)
-                        self._hits += 1
-                        self._url_hits += 1
-
-                        logger.debug(
-                            "url cache hit for key: %s (size=%d, access_count=%d)",
-                            url_key,
-                            entry.size,
-                            entry.access_count,
-                        )
-                        return (entry.headers, entry.data)
-
-            self._misses += 1
-            return None
-
-    def put(
-        self,
-        key: str,
-        headers: dict[str, str],
-        data: bytes,
-        content_type: str | None = None,
-    ) -> bool:
-        """Put a resource in the cache using domain-level key strategy."""
-        data_size = len(data)
-
-        if data_size > self._max_item_size_mb * 1024 * 1024:
-            logger.debug(
-                "skipping cache for large item: %s (size=%.1fMB)",
-                key,
-                data_size / 1024 / 1024,
-            )
-            return False
-
-        if content_type and not self._should_cache_content_type(content_type):
-            logger.debug("skipping cache for content type: %s", content_type)
-            return False
-
-        domain_key, url_key = generate_cache_keys(key)
-        cache_key = domain_key  # use domain-level key
-
-        with self._lock:
-            now = time.time()
-            entry = CacheEntry(
-                data=data,
-                headers=headers.copy(),
-                size=data_size,
-                created_at=now,
-                last_accessed=now,
-                access_count=0,
-                content_type=content_type,
-            )
-
-            for existing_key in [cache_key, url_key]:
-                if existing_key in self._cache:
-                    old_entry = self._cache[existing_key]
-                    self._current_memory -= old_entry.size
-                    del self._cache[existing_key]
-
-            self._cache[cache_key] = entry
-            self._cache.move_to_end(cache_key)
-            self._current_memory += data_size
-
-            self._discard_old()
-
-            logger.debug(
-                "cached resource: %s (domain-level, size=%d, total_memory=%.1fMB)",
-                cache_key,
-                data_size,
-                self._current_memory / 1024 / 1024,
-            )
-            return True
-
-    def _should_cache_content_type(self, content_type: str) -> bool:
-        """Determine if content type should be cached."""
-        cacheable_types = {
-            "text/plain",
-            "text/html",
-            "text/css",
-            "text/javascript",
-            "application/javascript",
-            "application/json",
-            "image/",
-            "font/",
-            "application/font",
-        }
-        return any(content_type.startswith(ct) for ct in cacheable_types)
-
-    def _discard_old(self) -> None:
-        max_memory_bytes = self._max_memory_mb * 1024 * 1024
-        evicted_count = 0
-
-        while (self._current_memory > max_memory_bytes or len(self._cache) > self._max_items) and self._cache:
-            _, entry = self._cache.popitem(last=False)
-            self._current_memory -= entry.size
-            evicted_count += 1
-
-        if evicted_count > 0:
-            logger.debug(
-                f"evicted {evicted_count} cache entries "
-                f"(memory={self._current_memory / 1024 / 1024:.1f}MB, "
-                f"items={len(self._cache)})"
-            )
-
-    def cleanup_expired(self) -> int:
-        """Remove expired entries and return count of removed items."""
-        with self._lock:
-            expired_keys: list[str] = []
-
-            for key, entry in self._cache.items():
-                if entry.is_expired(self._default_ttl):
-                    expired_keys.append(key)
-
-            for key in expired_keys:
-                entry = self._cache.pop(key)
-                self._current_memory -= entry.size
-
-            if expired_keys:
-                logger.debug("cleaned up %d expired cache entries", len(expired_keys))
-
-            return len(expired_keys)
-
-    def get_stats(self) -> CacheStats:
-        with self._lock:
-            total_requests = self._hits + self._misses
-            hit_rate = (self._hits / total_requests * 100) if total_requests > 0 else 0.0
-            domain_hit_rate = (self._domain_hits / self._hits * 100) if self._hits > 0 else 0.0
-
-            return CacheStats(
-                hits=self._hits,
-                misses=self._misses,
-                domain_hits=self._domain_hits,
-                url_hits=self._url_hits,
-                size=len(self._cache),
-                memory_usage=self._current_memory,
-                hit_rate=hit_rate,
-                domain_hit_rate=domain_hit_rate,
-            )
-
-    def clear(self) -> None:
-        with self._lock:
-            self._cache.clear()
-            self._current_memory = 0
-            logger.info("cleared all cache entries")
-
-    def remove(self, key: str) -> bool:
-        with self._lock:
-            if key in self._cache:
-                entry = self._cache.pop(key)
-                self._current_memory -= entry.size
-                logger.debug("removed cache entry: %s", key)
-                return True
-            return False
-
-
-class GalleryInfoCache(LRUCache[int, NhentaiGallery], Singleton):
+class GalleryInfoCache(LRUCache[int, GalleryDetailResponse], Singleton):
     """Cache for gallery information to avoid re-parsing the same data."""
 
     def __init__(self):
@@ -424,3 +174,278 @@ class ThumbnailCache(LRUCache[str, bytes], Singleton):
         content = key.read_bytes()
         self.put(key.name, content)
         return content
+
+
+class MetadataCacheManager(Singleton):
+    """persistent dynamic cache for genres and publishers with a configurable ttl"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._database = DatabaseManager()
+
+    def save_series(self, detail: GalleryDetailResponse) -> None:
+        with self._database.session_scope() as session:
+            series_id = detail["id"]
+            title_dict = detail.get("title", {})
+            cover_dict = detail.get("cover", {})
+            thumb_dict = detail.get("thumbnail", {})
+
+            # check if series already exists
+            stmt = select(Series).where(Series.id == series_id)
+            series = session.exec(stmt).first()
+
+            # get or create tags
+            tags_list = detail.get("tags", [])
+            db_tags: list[Tag] = []
+            for t in tags_list:
+                t_type = t.get("type", "tag")
+                t_name = t.get("name", "")
+                if not t_name:
+                    continue
+                tag_stmt = select(Tag).where(Tag.type == t_type, Tag.name == t_name)
+                tag_obj = session.exec(tag_stmt).first()
+                if not tag_obj:
+                    tag_obj = Tag(
+                        id=t.get("id"),
+                        type=t_type,
+                        name=t_name,
+                        slug=t.get("slug", ""),
+                        url=t.get("url", ""),
+                        count=t.get("count", 0),
+                        updated_at=time.time(),
+                    )
+                    session.add(tag_obj)
+                else:
+                    tag_obj.slug = t.get("slug", tag_obj.slug)
+                    tag_obj.url = t.get("url", tag_obj.url)
+                    tag_obj.count = t.get("count", tag_obj.count)
+                    tag_obj.updated_at = time.time()
+                db_tags.append(tag_obj)
+
+            # get or create pages
+            pages_list = detail.get("pages", [])
+            # delete existing pages to avoid duplicates
+            if series:
+                page_delete_stmt = select(Page).where(Page.series_id == series_id)
+                existing_pages = session.exec(page_delete_stmt).all()
+                for ep in existing_pages:
+                    session.delete(ep)
+
+            db_pages = []
+            for p in pages_list:
+                page_obj = Page(
+                    series_id=series_id,
+                    number=p.get("number", 0),
+                    path=p.get("path", ""),
+                    width=p.get("width", 0),
+                    height=p.get("height", 0),
+                    thumbnail=p.get("thumbnail", ""),
+                    thumbnail_width=p.get("thumbnail_width", 0),
+                    thumbnail_height=p.get("thumbnail_height", 0),
+                )
+                db_pages.append(page_obj)
+                session.add(page_obj)
+
+            if series:
+                series.media_id = detail.get("media_id", "")
+                series.english_title = title_dict.get("english") or ""
+                series.japanese_title = title_dict.get("japanese")
+                series.pretty_title = title_dict.get("pretty")
+                series.cover_path = cover_dict.get("path") or "cover.jpg"
+                series.cover_width = cover_dict.get("width") or 0
+                series.cover_height = cover_dict.get("height") or 0
+                series.thumbnail_path = thumb_dict.get("path") or "thumb.jpg"
+                series.thumbnail_width = thumb_dict.get("width") or 0
+                series.thumbnail_height = thumb_dict.get("height") or 0
+                series.scanlator = detail.get("scanlator") or ""
+                series.upload_date = detail.get("upload_date", 0)
+                series.num_pages = detail.get("num_pages", 0)
+                series.num_favorites = detail.get("num_favorites", 0)
+                series.updated_at = time.time()
+                series.tags = db_tags
+            else:
+                series = Series(
+                    id=series_id,
+                    media_id=detail.get("media_id", ""),
+                    english_title=title_dict.get("english") or "",
+                    japanese_title=title_dict.get("japanese"),
+                    pretty_title=title_dict.get("pretty"),
+                    cover_path=cover_dict.get("path") or "cover.jpg",
+                    cover_width=cover_dict.get("width") or 0,
+                    cover_height=cover_dict.get("height") or 0,
+                    thumbnail_path=thumb_dict.get("path") or "thumb.jpg",
+                    thumbnail_width=thumb_dict.get("width") or 0,
+                    thumbnail_height=thumb_dict.get("height") or 0,
+                    scanlator=detail.get("scanlator") or "",
+                    upload_date=detail.get("upload_date", 0),
+                    num_pages=detail.get("num_pages", 0),
+                    num_favorites=detail.get("num_favorites", 0),
+                    created_at=time.time(),
+                    updated_at=time.time(),
+                    tags=db_tags,
+                )
+                session.add(series)
+
+            session.commit()
+
+    def get_series(self, series_id: int, check_ttl: bool = True) -> GalleryDetailResponse | None:
+        with self._database.session_scope() as session:
+            stmt = select(Series).where(Series.id == series_id)
+            series = session.exec(stmt).first()
+            if not series:
+                return None
+
+            if check_ttl:
+                now = time.time()
+                if now - series.updated_at > Config.cache_ttl_seconds:
+                    logger.debug("series %d database cache expired", series_id)
+                    return None
+
+            # reconstruct gallery detail response
+            return _series_to_gallery_detail(series)
+
+    def _save_tags(self, tags: list[str] | list[TagResponse], tag_type: str) -> None:
+        if not tags:
+            return
+        with self._database.session_scope() as session:
+            for item in tags:
+                name = ""
+                tag_id = None
+                slug = ""
+                url = ""
+                count = 0
+                if isinstance(item, str):
+                    name = item
+                elif isinstance(item, dict):
+                    name = item.get("name", "")
+                    tag_id = item.get("id")
+                    slug = item.get("slug", "")
+                    url = item.get("url", "")
+                    count = item.get("count", 0)
+
+                if not name:
+                    continue
+
+                stmt = select(Tag).where(Tag.type == tag_type, Tag.name == name)
+                existing = session.exec(stmt).first()
+                if existing:
+                    if tag_id is not None:
+                        existing.id = tag_id
+                    if slug:
+                        existing.slug = slug
+                    if url:
+                        existing.url = url
+                    if count:
+                        existing.count = count
+                    existing.updated_at = time.time()
+                else:
+                    new_tag = Tag(
+                        id=tag_id, type=tag_type, name=name, slug=slug, url=url, count=count, updated_at=time.time()
+                    )
+                    session.add(new_tag)
+            session.commit()
+
+    def get_genres(self) -> list[str] | None:
+        with self._database.session_scope() as session:
+            stmt = select(Tag).where(Tag.type == "category")
+            results = session.exec(stmt).all()
+            if not results:
+                return None
+            max_updated = max(r.updated_at for r in results)
+            if time.time() - max_updated > Config.metadata_cache_ttl:
+                logger.debug("genres metadata cache expired")
+                return None
+            return [r.name for r in results]
+
+    def get_publishers(self) -> list[str] | None:
+        with self._database.session_scope() as session:
+            stmt = select(Tag).where(Tag.type == "group")
+            results = session.exec(stmt).all()
+            if not results:
+                return None
+            max_updated = max(r.updated_at for r in results)
+            if time.time() - max_updated > Config.metadata_cache_ttl:
+                logger.debug("publishers metadata cache expired")
+                return None
+            return [r.name for r in results]
+
+    def add_genres(self, genres: list[str] | list[TagResponse]) -> None:
+        self._save_tags(genres, "category")
+
+    def add_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
+        self._save_tags(publishers, "group")
+
+    def set_genres(self, genres: list[str] | list[TagResponse]) -> None:
+        with self._database.session_scope() as session:
+            stmt = select(Tag).where(Tag.type == "category")
+            results = session.exec(stmt).all()
+            for r in results:
+                session.delete(r)
+            session.commit()
+        self._save_tags(genres, "category")
+
+    def set_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
+        with self._database.session_scope() as session:
+            stmt = select(Tag).where(Tag.type == "group")
+            results = session.exec(stmt).all()
+            for r in results:
+                session.delete(r)
+            session.commit()
+        self._save_tags(publishers, "group")
+
+
+def _series_to_gallery_detail(series: Series) -> GalleryDetailResponse:
+    title: GalleryTitle = {
+        "english": series.english_title,
+        "japanese": series.japanese_title,
+        "pretty": series.pretty_title or series.english_title,
+    }
+    cover: CoverInfo = {
+        "path": series.cover_path,
+        "width": series.cover_width,
+        "height": series.cover_height,
+    }
+    thumbnail: CoverInfo = {
+        "path": series.thumbnail_path,
+        "width": series.thumbnail_width,
+        "height": series.thumbnail_height,
+    }
+    tags: list[TagResponse] = [
+        {
+            "id": t.id or 0,
+            "type": t.type,
+            "name": t.name,
+            "slug": t.slug,
+            "url": t.url,
+            "count": t.count,
+        }
+        for t in series.tags
+    ]
+    pages: list[PageInfo] = [
+        {
+            "number": p.number,
+            "path": p.path,
+            "width": p.width,
+            "height": p.height,
+            "thumbnail": p.thumbnail,
+            "thumbnail_width": p.thumbnail_width,
+            "thumbnail_height": p.thumbnail_height,
+        }
+        for p in sorted(series.pages, key=lambda x: x.number)
+    ]
+
+    detail: GalleryDetailResponse = {
+        "id": series.id,
+        "media_id": series.media_id,
+        "title": title,
+        "cover": cover,
+        "thumbnail": thumbnail,
+        "scanlator": series.scanlator or "",
+        "upload_date": series.upload_date,
+        "tags": tags,
+        "num_pages": series.num_pages,
+        "num_favorites": series.num_favorites,
+    }
+    if pages:
+        detail["pages"] = pages
+    return detail

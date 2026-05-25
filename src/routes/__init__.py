@@ -1,13 +1,28 @@
 from fastapi import FastAPI
 
+from .authors import router as authors_router
+from .books import router as books_router
+from .collections import router as collections_router
+from .genres import router as genres_router
 from .libraries import router as libraries_router
+from .publishers import router as publishers_router
+from .readlists import router as readlists_router
+from .series import router as series_router
+from .tags import router as tags_router
 
 
-def include_all_routes(app: FastAPI):
-    app.include_router(libraries_router)
+def include_all_routes(app: FastAPI, prefix: str = "/api/v1") -> None:
+    app.include_router(libraries_router, prefix=prefix)
+    app.include_router(series_router, prefix=prefix)
+    app.include_router(books_router, prefix=prefix)
+    app.include_router(authors_router, prefix=prefix)
+    app.include_router(collections_router, prefix=prefix)
+    app.include_router(genres_router, prefix=prefix)
+    app.include_router(publishers_router, prefix=prefix)
+    app.include_router(readlists_router, prefix=prefix)
+    app.include_router(tags_router, prefix=prefix)
 
 
 __all__ = [
     "include_all_routes",
-    "libraries_router",
 ]

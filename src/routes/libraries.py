@@ -7,7 +7,6 @@ router = APIRouter(
     tags=["libraries"],
 )
 
-# Initialize the mock library that encapsulates the entire nHentai Tor bridge
 DEFAULT_LIBRARY: LibraryDto = {
     "id": "virtual-nhentai-lib",
     "name": "nHentai Bridge",

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
     from typing import ClassVar, Literal
 
-    from ._types.nhentai import NhentaiGallery, ParsedMangaTitle
+    from ._types.nhentai import GalleryDetailResponse, ParsedMangaTitle
 
     _Language = Literal["english", "japanese", "chinese"] | str
     _TitleDir = str
@@ -949,23 +949,38 @@ async def check_file_status(
     return result
 
 
-async def check_file_status_gallery(gallery_info: NhentaiGallery) -> FileStatus:
+async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> FileStatus:
     """Check if a gallery is already downloaded based on its information."""
+    raw_title = (
+        gallery_info["title"].get("english")
+        or gallery_info["title"].get("japanese")
+        or gallery_info["title"].get("pretty")
+        or ""
+    )
+    gallery_title = clean_and_parse_title(raw_title)
+
+    languages = [
+        t["name"]
+        for t in gallery_info.get("tags", [])
+        if t.get("type") == "language" and t.get("name") != "translated"
+    ]
+    gallery_language = languages[0] if languages else "english"
+
     gallery_path = await make_gallery_path(
-        gallery_title=gallery_info["title"], gallery_language=gallery_info["language"]
+        gallery_title=gallery_title, gallery_language=gallery_language
     )
 
     result = await _check_file_status(
         gallery_info["id"],
         gallery_path=gallery_path,
-        gallery_title=gallery_info["title"],
-        gallery_language=gallery_info["language"],
+        gallery_title=gallery_title,
+        gallery_language=gallery_language,
     )
 
     if result == FileStatus.MISSING and gallery_path.exists() and gallery_path.is_dir():
         expected_files = [
-            gallery_path / f"{img_idx}.{IMAGE_TYPE_MAPPING.get(image['t'], 'jpg')}"
-            for img_idx, image in enumerate(gallery_info["images"]["pages"], start=1)
+            gallery_path / f"{img_idx}.{image['path'].split('.')[-1].lower()}"
+            for img_idx, image in enumerate(gallery_info.get("pages", []), start=1)
         ]
 
         if any(f.exists() for f in expected_files):
@@ -975,9 +990,9 @@ async def check_file_status_gallery(gallery_info: NhentaiGallery) -> FileStatus:
 
     elif (
         result == FileStatus.NOT_FOUND
-        and gallery_info["title"]
-        and gallery_info["language"]
-        and await _check_other_languages(gallery_info["title"], gallery_info["language"])
+        and gallery_title
+        and gallery_language
+        and await _check_other_languages(gallery_title, gallery_language)
     ):
         return FileStatus.IN_DIFF_LANG
 

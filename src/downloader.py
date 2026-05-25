@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 
 from httpx import AsyncClient as Requests
 
+from .client.nhentai import NhentaiClient
 from .enums import DownloadStatus, FileStatus
 from .manga import (
-    IMAGE_TYPE_MAPPING,
     SUPPORTED_IMAGE_TYPES,
     check_file_status_gallery,
     get_logger,
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
-    from ._types.nhentai import NhentaiGallery
+    from ._types.nhentai import GalleryDetailResponse
 
 
 logger = get_logger(__name__)
@@ -85,12 +85,20 @@ class DownloadPool(Singleton):
         self._lock = AsyncLock()
         self._tasks: dict[int, asyncio.Task[None]] = {}
 
-    async def _download(self, progress_ctx: DownloadProgressWithLock, info: NhentaiGallery) -> None:
+    async def _download(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
         """Download images for the given gallery information."""
+        from .manga import clean_and_parse_title  # noqa: PLC0415
+
         async with self._semaphore:
-            gallery_title = info["title"]["main_title"]
+            title_dict = info.get("title", {})
+            raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
+            gallery_title_parsed = clean_and_parse_title(raw_title)
+            gallery_title = gallery_title_parsed["main_title"]
             gallery_id = info["id"]
-            gallery_language = info["language"]
+
+            tags_list = info.get("tags", [])
+            languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
+            gallery_language = languages[0] if languages else "english"
 
             if not gallery_title or not gallery_id or not gallery_language:
                 logger.error(
@@ -106,7 +114,7 @@ class DownloadPool(Singleton):
                 progress.status = DownloadStatus.DOWNLOADING
 
             gallery_path, _ = await make_gallery_path(
-                gallery_title=info["title"],
+                gallery_title=gallery_title_parsed,
                 gallery_language=gallery_language,
                 cache=True,
             )
@@ -115,16 +123,15 @@ class DownloadPool(Singleton):
 
             download_coros: list[Coroutine[Any, Any, None]] = []
             try:
-                for img_idx, image in enumerate(info["images"]["pages"], start=1):
+                for img_idx, image in enumerate(info.get("pages", []), start=1):
                     async with progress_ctx.context_lock() as progress:
                         if progress.status == DownloadStatus.CANCELLED:
                             break
 
-                    image_type = IMAGE_TYPE_MAPPING.get(image.get("t", "j"))
-                    url = f"https://i{{idx_server}}.nhentai.net/galleries/{info['media_id']}/{img_idx}.{image_type}"
-                    path = gallery_path / f"{img_idx}.{image_type}"
+                    ext = image["path"].split(".")[-1].lower() if image.get("path") else "jpg"
+                    path = gallery_path / f"{img_idx}.{ext}"
 
-                    task = self._download_image(url, path, gallery_id)
+                    task = self._download_image(info["media_id"], img_idx, ext, path, gallery_id)
                     download_coros.append(task)
 
                 if download_coros:
@@ -176,35 +183,26 @@ class DownloadPool(Singleton):
                 else:
                     progress.status = DownloadStatus.MISSING
 
-    async def _download_image(self, url: str, path: Path, gallery_id: int):
+    async def _download_image(self, media_id: str, page_number: int, ext: str, path: Path, gallery_id: int):
         if await asyncio.to_thread(path.exists):
             logger.debug("image already exists: %s", path)
             await self._on_download_image_complete(gallery_id)
             return
 
-        for idx_server in range(1, 10):
-            formatted_url = url.format(idx_server=idx_server)
-            try:
-                async with self._requester.stream("GET", formatted_url, timeout=30) as response:
-                    if response.status_code != 200:
-                        logger.warning(
-                            "failed to download image from %s: %s",
-                            formatted_url,
-                            response.status_code,
-                        )
-                        continue
+        try:
+            client = NhentaiClient()
+            chunks: list[bytes] = [chunk async for chunk in client.get_page_image_stream(media_id, page_number, ext)]
 
-                    async for chunk in response.aiter_bytes(chunk_size=8192):
-                        await asyncio.to_thread(path.write_bytes, chunk)
-
-                    logger.debug("successfully downloaded: %s", formatted_url)
-                    await self._on_download_image_complete(gallery_id)
-                    return
-            except Exception as e:
-                logger.error("error downloading from %s: %s", formatted_url, e)
-                continue
-
-        await self._on_download_image_error(gallery_id, Exception(f"Failed to download from all servers: {url}"))
+            if chunks:
+                data = b"".join(chunks)
+                await asyncio.to_thread(path.write_bytes, data)
+                logger.debug("successfully downloaded page %d for gallery %d", page_number, gallery_id)
+                await self._on_download_image_complete(gallery_id)
+                return
+            else:
+                raise Exception("received empty image stream")
+        except Exception as e:
+            await self._on_download_image_error(gallery_id, e)
 
     async def _update_progress_and_task(
         self,
@@ -236,10 +234,7 @@ class DownloadPool(Singleton):
 
         logger.info("download pool shutdown complete")
 
-    def _sync_save_cbz(self, info: NhentaiGallery, gallery_path: Path, remove_images: bool = True):
-        # gallery_path, scan_callback = make_gallery_path(
-        #     gallery_title=info["title"], gallery_language=info["language"], cache=True
-        # )
+    def _sync_save_cbz(self, info: GalleryDetailResponse, gallery_path: Path, remove_images: bool = True):
         if not gallery_path.exists():
             logger.error("Gallery path does not exist: %s", gallery_path)
             return
@@ -258,10 +253,6 @@ class DownloadPool(Singleton):
                     total_images += 1
 
             with cbz_zip.open("ComicInfo.xml", "w") as f:
-                if info["characters"]:
-                    info["characters"].insert(0, "#field-characters")
-                    info["characters"].append("#end-field-characters")
-
                 xml_writer = XMLIOWriter()
                 xml_writer.from_gallery_info(info, folder=img_dir.parent.name)
                 xml_writer.write_to_file(f)
@@ -273,10 +264,20 @@ class DownloadPool(Singleton):
                         img_file.unlink()
                 img_dir.rmdir()
 
-    async def save_cbz(self, info: NhentaiGallery, remove_images: bool = True):
+    async def save_cbz(self, info: GalleryDetailResponse, remove_images: bool = True):
+        from .manga import clean_and_parse_title  # noqa: PLC0415
+
         loop = asyncio.get_running_loop()
+        title_dict = info.get("title", {})
+        raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
+        gallery_title_parsed = clean_and_parse_title(raw_title)
+
+        tags_list = info.get("tags", [])
+        languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
+        gallery_language = languages[0] if languages else "english"
+
         gallery_path, scan_callback = await make_gallery_path(
-            gallery_title=info["title"], gallery_language=info["language"], cache=True
+            gallery_title=gallery_title_parsed, gallery_language=gallery_language, cache=True
         )
         await loop.run_in_executor(
             self._executor,
@@ -287,7 +288,7 @@ class DownloadPool(Singleton):
         )
         await scan_callback()
 
-    async def add(self, info: NhentaiGallery):
+    async def add(self, info: GalleryDetailResponse):
         """Submit a download task for the given gallery information."""
         gallery_id = info["id"]
 
@@ -298,7 +299,8 @@ class DownloadPool(Singleton):
                 gallery_id,
             )
             return
-        elif file_status == FileStatus.COMPLETED:
+
+        if file_status == FileStatus.COMPLETED:
             logger.info("gallery ID %d is already downloaded, converting to CBZ", gallery_id)
             await self.save_cbz(info)
             return
@@ -311,10 +313,13 @@ class DownloadPool(Singleton):
             )
             return
 
-        total_images = len(info["images"]["pages"])
+        title_dict = info.get("title", {})
+        raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
+
+        total_images = len(info.get("pages", []))
         progress_ctx = DownloadProgressWithLock(
             gallery_id=gallery_id,
-            gallery_title=info["title"]["main_title"],
+            gallery_title=raw_title,
             total_images=total_images,
             status=DownloadStatus.PENDING,
         )
@@ -322,7 +327,7 @@ class DownloadPool(Singleton):
         task = asyncio.create_task(self._download_task(progress_ctx, info))
         await self._update_progress_and_task(gallery_id, progress_ctx, task)
 
-    async def _download_task(self, progress_ctx: DownloadProgressWithLock, info: NhentaiGallery):
+    async def _download_task(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse):
         try:
             await self._download(progress_ctx, info)
         finally:

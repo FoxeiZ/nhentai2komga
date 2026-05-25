@@ -1,27 +1,6 @@
 from typing import NotRequired, TypedDict
 
 
-class _GalleryImageInfo(TypedDict):
-    """Type definition for gallery image data."""
-
-    t: str
-    w: NotRequired[int]
-    h: NotRequired[int]
-
-
-GalleryPage = _GalleryImageInfo
-GalleryCover = _GalleryImageInfo
-GalleryThumbnail = _GalleryImageInfo
-
-
-class GalleryImage(TypedDict):
-    """Type definition for gallery image data."""
-
-    pages: list[GalleryPage]
-    cover: GalleryCover
-    thumbnail: GalleryThumbnail
-
-
 class ParsedMangaTitle(TypedDict):
     main_title: str
     chapter_number: int
@@ -29,53 +8,82 @@ class ParsedMangaTitle(TypedDict):
     english_title: str | None
 
 
-class _NhentaiTitleData(TypedDict):
-    """Type definition for nhentai title data from JSON."""
+class CdnConfigResponse(TypedDict):
+    image_servers: list[str]
+    thumb_servers: list[str]
 
-    english: str | None
+
+class CoverInfo(TypedDict):
+    path: str
+    width: int
+    height: int
+
+
+class PageInfo(TypedDict):
+    number: int
+    path: str
+    width: int
+    height: int
+    thumbnail: str
+    thumbnail_width: int
+    thumbnail_height: int
+
+
+class GalleryTitle(TypedDict):
+    english: str
     japanese: str | None
     pretty: str
 
 
-class _NhentaiTagData(TypedDict):
-    """Type definition for nhentai tag data from JSON."""
-
+class TagResponse(TypedDict):
     id: int
     type: str
     name: str
+    slug: str
     url: str
     count: int
+    description: NotRequired[str | None]
+    is_community: NotRequired[bool | None]
+    pending_describe_id: NotRequired[str | None]
 
 
-class _NhentaiData(TypedDict):
-    """Type definition for nhentai gallery data from JSON."""
-
+class GalleryDetailResponse(TypedDict):
     id: int
     media_id: str
-    scanlator: str
+    title: GalleryTitle
+    cover: CoverInfo
+    thumbnail: CoverInfo
+    scanlator: NotRequired[str]
     upload_date: int
+    tags: list[TagResponse]
     num_pages: int
     num_favorites: int
-    images: GalleryImage
+    pages: NotRequired[list[PageInfo]]
 
 
-class NhentaiGalleryData(_NhentaiData):
-    """Type definition for nhentai gallery data from JSON."""
+class GalleryListItem(TypedDict):
+    id: int
+    media_id: str
+    english_title: str
+    japanese_title: NotRequired[str | None]
+    thumbnail: str
+    thumbnail_width: int
+    thumbnail_height: int
+    num_pages: NotRequired[int]
+    num_favorites: NotRequired[int]
+    tag_ids: NotRequired[list[int]]
+    blacklisted: NotRequired[bool]
 
-    title: _NhentaiTitleData
-    tags: list[_NhentaiTagData]
+
+class PaginatedResponseGalleryListItem(TypedDict):
+    result: list[GalleryListItem]
+    num_pages: int
+    per_page: NotRequired[int]
+    total: NotRequired[int | None]
 
 
-class NhentaiGallery(_NhentaiData):
-    """Type definition for nhentai gallery data with additional fields."""
-
-    title: ParsedMangaTitle
-    tags: list[str]
-    artists: list[str]
-    writers: list[str]
-    parodies: list[str]
-    characters: list[str]
-    language: str
-    category: str
-    page_count: int
-    translated: bool
+class TagPaginatedResponse(TypedDict):
+    result: list[TagResponse]
+    num_pages: int
+    per_page: NotRequired[int]
+    total: NotRequired[int | None]

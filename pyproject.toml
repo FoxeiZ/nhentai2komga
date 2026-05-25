@@ -7,7 +7,9 @@ requires-python = ">=3.12"
 dependencies = [
     "beautifulsoup4>=4.14.3",
     "fastapi[standard]>=0.136.1",
+    "httpx[socks]>=0.28.1",
     "python-dotenv>=1.2.2",
+    "sqlmodel>=0.0.38",
 ]
 
 [dependency-groups]
@@ -113,6 +115,7 @@ ignore = [
     "PLR0915",  # too many statements
     "PLW0603",  # global statement
     "ASYNC109", # Async function definition with a `timeout` parameter
+    "ASYNC240", # Async functions calling blocking pathlib methods (Trio/AnyIO specific)
     "RUF001",   # String contains ambiguous
     "F403",     # import "*" used; unable to detect undefined names
 ]
