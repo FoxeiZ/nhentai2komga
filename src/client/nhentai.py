@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Literal, override
 import anyio
 import httpx
 from fastapi import HTTPException
+from httpx_retries import Retry, RetryTransport
+from pyrate_limiter import limiter_factory
+from pyrate_limiter.extras.httpx_limiter import AsyncRateLimiterTransport
 from sqlmodel import desc, select
 
 from .._types.nhentai import GalleryListItem
@@ -50,6 +53,15 @@ class NhentaiClient(Singleton):
                     "Chrome/120.0.0.0 Safari/537.36"
                 )
             },
+            transport=RetryTransport(
+                transport=AsyncRateLimiterTransport(limiter_factory.create_inmemory_limiter()),
+                retry=Retry(
+                    total=3,
+                    backoff_factor=1,
+                    status_forcelist=[500, 502, 503, 504, 429, 431, 408, 522, 524],
+                    allowed_methods=["GET", "POST"],
+                ),
+            ),
             follow_redirects=True,
         )
         self._cdn_config: CdnConfigResponse | None = None
@@ -135,14 +147,13 @@ class NhentaiClient(Singleton):
             logger.error("error fetching homepage galleries: %s", e)
             return []
 
-    async def get_tags_by_type(
+    async def _get_tags_by_type(
         self,
         tag_type: str,
         page: int = 1,
         per_page: int = 50,
-        minimum_count: int = 5,
         sort: Literal["popular", "name"] = "name",
-    ) -> list[TagResponse]:
+    ) -> TagPaginatedResponse | None:
         """retrieve taxonomy tags of a specific type (e.g. category, group, artist)"""
         url = f"{self.BASE_URL}/api/v2/tags/{tag_type}"
         params = {"page": page, "sort": sort, "per_page": per_page}
@@ -153,21 +164,10 @@ class NhentaiClient(Singleton):
             if response.status_code != 200:
                 logger.warning("failed to fetch tags by type: status %d", response.status_code)
                 logger.warning("response: %s", response.text)
-                return []
-            data: TagPaginatedResponse = response.json()
-            result = data.get("result", [])
-            filtered_tags = [t for t in result if t.get("count", 0) >= minimum_count]
-            logger.info(
-                "fetched %d tags of type %s, %d after filtering by minimum count %d",
-                len(result),
-                tag_type,
-                len(filtered_tags),
-                minimum_count,
-            )
-            return filtered_tags
+                return None
+            return response.json()
         except Exception as e:
             logger.error("error fetching tags by type: %s", e)
-            return []
 
     async def search_tags(self, query: str, tag_type: str | None = None, limit: int = 10) -> list[TagResponse]:
         url = f"{self.BASE_URL}/api/v2/tags/search"
@@ -185,6 +185,35 @@ class NhentaiClient(Singleton):
         except Exception as e:
             logger.error("error searching tags: %s", e)
             return []
+
+    async def get_all_tags_by_type(self, tag_type: str, minimum_count: int = 5) -> list[TagResponse]:
+        all_tags: list[TagResponse] = []
+        max_pages = 300  # safety limit to prevent infinite loop, can be adjusted as needed
+        page = 1
+        total = -1
+        while page <= max_pages:
+            data = await self._get_tags_by_type(
+                tag_type,
+                page=page,
+                per_page=100,  # currently api don't accept per_page param, but we do know it uses 120 as default
+                sort="popular",
+            )
+            if not data:
+                break
+            if data.get("num_pages", 0) < page:
+                break
+            if total == -1:
+                total = data.get("total") or -1
+                if total == 0:
+                    break
+            if total != -1 and len(all_tags) >= total:
+                break
+            all_tags.extend(data.get("result", []))
+            page += 1
+
+        filtered_tags = [t for t in all_tags if t.get("count", 0) >= minimum_count]
+        logger.info("fetched %d tags of type %s with count >= %d", len(filtered_tags), tag_type, minimum_count)
+        return filtered_tags
 
     def _ensure_http_url(self, url: str) -> str:
         if url.startswith("//"):
@@ -293,14 +322,7 @@ class NhentaiClientWithCache(NhentaiClient):
         return result
 
     @override
-    async def get_tags_by_type(
-        self,
-        tag_type: str,
-        page: int = 1,
-        per_page: int = 50,
-        minimum_count: int = 5,
-        sort: Literal["popular", "name"] = "name",
-    ) -> list[TagResponse]:
+    async def get_all_tags_by_type(self, tag_type: str, minimum_count: int = 5) -> list[TagResponse]:
         _map = {
             "artist": Artist,
             "parody": Parody,
@@ -310,35 +332,46 @@ class NhentaiClientWithCache(NhentaiClient):
             "category": Category,
             "tag": Tag,
         }
-        tag_cls = _map.get(tag_type, Tag)
-        with self._database.session_scope() as session:
-            # fmt: off
-            smtm = (
-                select(tag_cls)
-                .where(tag_cls.count >= minimum_count)
-                .order_by(desc(tag_cls.count))
-                .limit(per_page)
-            )
-            # fmt: on
-            tags = session.exec(smtm).all()
-            if tags:
-                logger.info("fetched %d tags of type %s from SQLite database cache", len(tags), tag_type)
-                return [t.to_json() for t in tags]
-
-        result = await super().get_tags_by_type(tag_type, page, per_page, minimum_count, sort)
-        for tag_data in result:
-            try:
-                tag_obj = tag_cls(
-                    id=tag_data.get("id"),
-                    name=tag_data.get("name", ""),
-                    slug=tag_data.get("slug", ""),
-                    url=tag_data.get("url", ""),
-                    count=tag_data.get("count", 0),
+        update_at_key = f"tags_{tag_type}_last_updated"
+        last_updated_at = float(self._kv.get(update_at_key, type="timestamp") or 0)  # type: ignore
+        if last_updated_at and time.time() - last_updated_at < 3600:
+            tag_cls = _map.get(tag_type, Tag)
+            with self._database.session_scope() as session:
+                # fmt: off
+                smtm = (
+                    select(tag_cls)
+                    .where(tag_cls.count >= minimum_count)
+                    .order_by(desc(tag_cls.count))
                 )
-                with self._database.session_scope() as session:
-                    session.merge(tag_obj)
-            except Exception as e:
-                logger.error("failed to save tag %s to database: %s", tag_data.get("name"), e)
+                # fmt: on
+                tags = session.exec(smtm).all()
+                if tags:
+                    logger.info("fetched %d tags of type %s from SQLite database cache", len(tags), tag_type)
+                    return [t.to_json() for t in tags]
+
+        result = await super().get_all_tags_by_type(tag_type, minimum_count)
+        try:
+            self._cache._save_tags(result, tag_type)
+            self._kv.put(update_at_key, str(time.time()), ttl=86400, type="timestamp")
+        except Exception as e:
+            logger.error("failed to save fetched tags of type %s to database: %s", tag_type, e)
+        return result
+
+    @override
+    async def search_tags(self, query: str, tag_type: str | None = None, limit: int = 10) -> list[TagResponse]:
+        cache_key = f"search_tags_{query}_{tag_type}_{limit}"
+        cached_result = self._kv.get(cache_key)
+        if cached_result and isinstance(cached_result, list):
+            return cached_result
+
+        result = await super().search_tags(query, tag_type, limit)
+        if result:
+            self._kv.put(cache_key, result, ttl=300)
+            if tag_type:
+                try:
+                    self._cache._save_tags(result, tag_type)
+                except Exception as e:
+                    logger.error("failed to save searched tags of type %s to database: %s", tag_type, e)
         return result
 
     async def get_page_image_cache(self, page_num: int, media_id: str, page_path: str) -> AsyncGenerator[bytes, None]:

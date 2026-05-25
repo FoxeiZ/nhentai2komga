@@ -22,7 +22,7 @@ async def get_tags(
 ) -> list[str]:
     """list popular tags from nhentai"""
     client = NhentaiClientWithCache()
-    tags = await client.get_tags_by_type("tag")
+    tags = await client.get_all_tags_by_type("tag", minimum_count=200)
     return [t["name"] for t in tags]
 
 
@@ -34,7 +34,7 @@ async def get_book_tags(
 ) -> list[str]:
     """list book tags from nhentai"""
     client = NhentaiClientWithCache()
-    tags = await client.get_tags_by_type("tag")
+    tags = await client.get_all_tags_by_type("tag", minimum_count=200)
     return [t["name"] for t in tags]
 
 
@@ -45,5 +45,5 @@ async def get_series_tags(
 ) -> list[str]:
     """list series tags from nhentai"""
     client = NhentaiClientWithCache()
-    tags = await client.get_tags_by_type("tag")
+    tags = await client.get_all_tags_by_type("tag", minimum_count=200)
     return [t["name"] for t in tags]

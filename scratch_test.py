@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import SQLModel
 
 from src.app import app
-from src.client.nhentai import NhentaiClient
+from src.client.nhentai import NhentaiClient, NhentaiClientWithCache
 from src.config import Config
 from src.db import DatabaseManager
 from src.utils.cache import MetadataCacheManager
@@ -50,7 +50,7 @@ with patch.object(
     print(f"Response: {response.json()}")
     assert response.status_code == 200
     assert set(response.json()) == {"doujinshi", "manga"}
-    mock_get_tags.assert_called_once_with("category")
+    mock_get_tags.assert_called_once_with("category", 1, 50, 5, "name")
 
 # 2. test cached genres (no api call)
 with patch.object(
@@ -87,7 +87,7 @@ with patch.object(
     print(f"Response: {response.json()}")
     assert response.status_code == 200
     assert response.json() == ["alice books"]
-    mock_get_tags.assert_called_once_with("group")
+    mock_get_tags.assert_called_once_with("group", 1, 50, 5, "name")
 
 # 4. test tags endpoint
 with patch.object(
@@ -111,7 +111,7 @@ with patch.object(
     print(f"Response: {response.json()}")
     assert response.status_code == 200
     assert response.json() == ["sole female"]
-    mock_get_tags.assert_called_once_with("tag")
+    mock_get_tags.assert_called_once_with("tag", 1, 50, 5, "name")
 
 # 5. test authors endpoints
 with patch.object(
@@ -144,7 +144,7 @@ assert response.json()["empty"] is True
 
 # 7. test dynamic metadata harvesting via get_gallery
 async def test_harvesting():
-    nhentai_client = NhentaiClient()
+    nhentai_client = NhentaiClientWithCache()
     detail_payload = {
         "id": 123456,
         "media_id": "987654",

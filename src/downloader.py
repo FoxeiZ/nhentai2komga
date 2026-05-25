@@ -191,7 +191,8 @@ class DownloadPool(Singleton):
 
         try:
             client = NhentaiClient()
-            chunks: list[bytes] = [chunk async for chunk in client.get_page_image_stream(media_id, page_number, ext)]
+            page_path = f"galleries/{media_id}/{page_number}.{ext}"
+            chunks: list[bytes] = [chunk async for chunk in client.get_page_image_stream(page_path)]
 
             if chunks:
                 data = b"".join(chunks)

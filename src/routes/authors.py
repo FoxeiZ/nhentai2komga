@@ -29,7 +29,7 @@ async def get_authors(
         groups = await client.search_tags(search, tag_type="group")
         tags = artists + groups
     else:
-        tags = await client.get_tags_by_type("artist")
+        tags = await client.get_all_tags_by_type("artist")
 
     return [{"name": t["name"], "role": "writer"} for t in tags]
 
@@ -44,7 +44,7 @@ async def get_author_names(
         groups = await client.search_tags(search, tag_type="group")
         tags = artists + groups
     else:
-        tags = await client.get_tags_by_type("artist")
+        tags = await client.get_all_tags_by_type("artist")
 
     return [t["name"] for t in tags]
 

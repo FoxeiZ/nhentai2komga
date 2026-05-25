@@ -22,5 +22,5 @@ async def get_publishers(
 ) -> list[str]:
     """list publishers from dynamic persistent cache or taxonomy api fallback"""
     client = NhentaiClientWithCache()
-    publishers = await client.get_tags_by_type("group")
+    publishers = await client.get_all_tags_by_type("group", minimum_count=200)
     return [p["name"] for p in publishers]
