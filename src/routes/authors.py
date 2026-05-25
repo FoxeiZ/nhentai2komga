@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from .._types.komga import AuthorDto
-from ..client.nhentai import NhentaiClient
+from ..client.nhentai import NhentaiClientWithCache
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -23,7 +23,7 @@ async def get_authors(
     collection_id: Annotated[str | None, Query()] = None,
     series_id: Annotated[str | None, Query()] = None,
 ) -> list[AuthorDto]:
-    client = NhentaiClient()
+    client = NhentaiClientWithCache()
     if search:
         artists = await client.search_tags(search, tag_type="artist")
         groups = await client.search_tags(search, tag_type="group")
@@ -38,7 +38,7 @@ async def get_authors(
 async def get_author_names(
     search: Annotated[str | None, Query()] = None,
 ) -> list[str]:
-    client = NhentaiClient()
+    client = NhentaiClientWithCache()
     if search:
         artists = await client.search_tags(search, tag_type="artist")
         groups = await client.search_tags(search, tag_type="group")

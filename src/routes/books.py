@@ -2,8 +2,7 @@ from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
 
 from .._types.komga import PageDto
-from ..client.nhentai import NhentaiClient
-from ..utils.cache import GalleryInfoCache
+from ..client.nhentai import NhentaiClientWithCache
 
 IMAGE_MIME_MAPPING = {
     "jpg": "image/jpeg",
@@ -36,16 +35,12 @@ async def get_book_pages(book_id: str) -> list[PageDto]:
     returns the page manifest for the fabricated book.
     nHentai provides page dimensions and extensions in their gallery metadata (images.pages).
     """
-    _gallery_cache = GalleryInfoCache()
-    _client = NhentaiClient()
+    _client = NhentaiClientWithCache()
 
     gallery_id = _get_gallery_id_from_book_id(book_id)
-    gallery = _gallery_cache.get(gallery_id)
+    gallery = await _client.get_gallery(gallery_id)
     if not gallery:
-        gallery = await _client.get_gallery(gallery_id)
-        if not gallery:
-            raise HTTPException(status_code=404, detail="Book not found")
-        _gallery_cache.put(gallery_id, gallery)
+        raise HTTPException(status_code=404, detail="Book not found")
 
     pages = gallery.get("pages", [])
     page_dtos: list[PageDto] = []
@@ -68,16 +63,12 @@ async def get_book_page(
     page_number: int,
     convert: str | None = None,
 ) -> StreamingResponse:
-    _gallery_cache = GalleryInfoCache()
-    _client = NhentaiClient()
+    _client = NhentaiClientWithCache()
 
     gallery_id = _get_gallery_id_from_book_id(book_id)
-    gallery = _gallery_cache.get(gallery_id)
+    gallery = await _client.get_gallery(gallery_id)
     if not gallery:
-        gallery = await _client.get_gallery(gallery_id)
-        if not gallery:
-            raise HTTPException(status_code=404, detail="Book not found")
-        _gallery_cache.put(gallery_id, gallery)
+        raise HTTPException(status_code=404, detail="Book not found")
 
     pages = gallery.get("pages", [])
     if page_number < 1 or page_number > len(pages):
@@ -88,5 +79,5 @@ async def get_book_page(
     ext = page_path.split(".")[-1].lower() if page_path else "jpg"
     mime = IMAGE_MIME_MAPPING.get(f"{ext}", "image/jpeg")
 
-    stream = _client.get_page_image_stream(page_path)
+    stream = _client.get_page_image_cache(page_number, book_id, page_path)
     return StreamingResponse(stream, media_type=mime)

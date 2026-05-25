@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from ..client.nhentai import NhentaiClient
+from ..client.nhentai import NhentaiClientWithCache
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -15,13 +15,13 @@ router = APIRouter(
 )
 
 
-@router.get("", response_model=list[str])
+@router.get("/", response_model=list[str])
 async def get_tags(
     library_id: Annotated[list[str] | None, Query()] = None,
     collection_id: Annotated[str | None, Query()] = None,
 ) -> list[str]:
     """list popular tags from nhentai"""
-    client = NhentaiClient()
+    client = NhentaiClientWithCache()
     tags = await client.get_tags_by_type("tag")
     return [t["name"] for t in tags]
 
@@ -33,7 +33,7 @@ async def get_book_tags(
     library_id: Annotated[list[str] | None, Query()] = None,
 ) -> list[str]:
     """list book tags from nhentai"""
-    client = NhentaiClient()
+    client = NhentaiClientWithCache()
     tags = await client.get_tags_by_type("tag")
     return [t["name"] for t in tags]
 
@@ -44,6 +44,6 @@ async def get_series_tags(
     collection_id: Annotated[str | None, Query()] = None,
 ) -> list[str]:
     """list series tags from nhentai"""
-    client = NhentaiClient()
+    client = NhentaiClientWithCache()
     tags = await client.get_tags_by_type("tag")
     return [t["name"] for t in tags]

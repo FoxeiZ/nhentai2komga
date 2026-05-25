@@ -1,0 +1,13 @@
+import time
+
+from sqlmodel import Field, SQLModel
+
+
+class KeyValueData(SQLModel, table=True):
+    __tablename__ = "_cache"  # type: ignore
+
+    key: str = Field(primary_key=True)
+    value: str = Field(default="")
+    type: str = Field(default="generic")
+    ttl: float = Field(default=0.0)
+    created_at: float = Field(default_factory=time.time)

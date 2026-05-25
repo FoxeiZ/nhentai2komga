@@ -19,9 +19,8 @@ from .._types.komga import (
     SeriesMetadata,
     Sort,
 )
-from ..client.nhentai import NhentaiClient
+from ..client.nhentai import NhentaiClientWithCache
 from ..manga import clean_and_parse_title
-from ..utils.cache import GalleryInfoCache
 from ..utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -303,8 +302,7 @@ async def get_series(
     read_status: Annotated[list[str] | None, Query()] = None,
 ) -> PageWrapperDto[SeriesDto]:
     """facade for nHentai search/list, supporting dynamic query translation"""
-    _gallery_cache = GalleryInfoCache()
-    _client = NhentaiClient()
+    _client = NhentaiClientWithCache()
 
     genre_list = genre or []
     tag_list = tag or []
@@ -344,45 +342,36 @@ async def get_series(
 @router.get("/{series_id}")
 async def get_series_by_id(series_id: str) -> SeriesDto:
     """fetch metadata for a single gallery dynamically"""
-    _gallery_cache = GalleryInfoCache()
-    _client = NhentaiClient()
+    _client = NhentaiClientWithCache()
 
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
     gallery_id = int(series_id)
 
-    gallery = _gallery_cache.get(gallery_id)
+    gallery = await _client.get_gallery(gallery_id)
     if not gallery:
-        gallery = await _client.get_gallery(gallery_id)
-        if not gallery:
-            raise HTTPException(status_code=404, detail="Series not found")
-        _gallery_cache.put(gallery_id, gallery)
-
+        raise HTTPException(status_code=404, detail="Series not found")
     return gallery_to_series_dto(gallery)
 
 
 @router.get("/{series_id}/thumbnail")
 async def get_series_thumbnail(series_id: str):
     """stream the cover image from nHentai CDN dynamically"""
-    _gallery_cache = GalleryInfoCache()
-    _client = NhentaiClient()
+    _client = NhentaiClientWithCache()
 
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
     gallery_id = int(series_id)
 
-    gallery = _gallery_cache.get(gallery_id)
+    gallery = await _client.get_gallery(gallery_id)
     if not gallery:
-        gallery = await _client.get_gallery(gallery_id)
-        if not gallery:
-            raise HTTPException(status_code=404, detail="Series not found")
-        _gallery_cache.put(gallery_id, gallery)
+        raise HTTPException(status_code=404, detail="Series not found")
 
     cover = gallery.get("cover", {})
     cover_path = cover.get("path", "cover.jpg")
     ext = cover_path.split(".")[-1].lower()
 
-    stream = NhentaiClient().get_thumbnail_image_stream(cover_path)
+    stream = _client.get_thumbnail_image_cache(series_id, cover_path)
     mime = f"image/{ext}"
     if ext == "jpg":
         mime = "image/jpeg"
@@ -398,19 +387,15 @@ async def get_series_books(
     deleted: bool = False,
 ) -> PageWrapperDto[BookDto]:
     """hallucinate the single Book layer required by Komga clients"""
-    _gallery_cache = GalleryInfoCache()
-    _client = NhentaiClient()
+    _client = NhentaiClientWithCache()
 
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
     gallery_id = int(series_id)
 
-    gallery = _gallery_cache.get(gallery_id)
+    gallery = await _client.get_gallery(gallery_id)
     if not gallery:
-        gallery = await _client.get_gallery(gallery_id)
-        if not gallery:
-            raise HTTPException(status_code=404, detail="Series not found")
-        _gallery_cache.put(gallery_id, gallery)
+        raise HTTPException(status_code=404, detail="Series not found")
 
     book_dto = gallery_to_book_dto(gallery, media_status)
 

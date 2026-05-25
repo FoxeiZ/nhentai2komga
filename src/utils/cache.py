@@ -2,23 +2,40 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlparse
 
-from sqlmodel import select
+from sqlmodel import Session, select
 
-from .._types.nhentai import CoverInfo, GalleryDetailResponse, GalleryTitle, PageInfo, TagResponse
 from ..config import Config
 from ..db import DatabaseManager
-from ..models import Artist, Category, Character, Group, Language, Page, Parody, Series, Tag
+from ..models import (
+    Artist,
+    Category,
+    Character,
+    DbObjsByRelation,
+    Group,
+    KeyValueData,
+    Language,
+    Page,
+    Parody,
+    Series,
+    Tag,
+)
 from ..utils.logger import get_logger
 from .singleton import Singleton
+
+if TYPE_CHECKING:
+    from .._types.nhentai import CoverInfo, GalleryDetailResponse, GalleryTitle, PageInfo, TagResponse
+    from ..models.tag import TagBase
 
 TYPE_MAP = {
     "tag": (Tag, "tags"),
@@ -33,7 +50,7 @@ TYPE_MAP = {
 V = TypeVar("V")
 K = TypeVar("K")
 
-__all__ = ("GalleryInfoCache", "LRUCache", "MetadataCacheManager", "ThumbnailCache")
+__all__ = ("LRUCache", "MetadataCacheManager", "ThumbnailCache")
 
 
 logger = get_logger(__name__)
@@ -158,13 +175,6 @@ class LRUCache(OrderedDict[K, V]):
             super().clear()
 
 
-class GalleryInfoCache(LRUCache[int, GalleryDetailResponse], Singleton):
-    """Cache for gallery information to avoid re-parsing the same data."""
-
-    def __init__(self):
-        super().__init__(max_size=getattr(Config, "gallery_cache_size", 100))
-
-
 class ThumbnailCache(LRUCache[str, bytes], Singleton):
     """Cache for thumbnail images to avoid re-fetching the same content."""
 
@@ -186,6 +196,96 @@ class ThumbnailCache(LRUCache[str, bytes], Singleton):
         return content
 
 
+class KeyValueCacheManager(Singleton):
+    def __init__(self) -> None:
+        super().__init__()
+        self._database = DatabaseManager()
+
+    def put(
+        self,
+        key: str,
+        value: str | Mapping[Any, Any] | Sequence[Any],
+        ttl: float,
+        type: str = "generic",
+    ) -> None:
+        if isinstance(value, (Mapping, Sequence)) and not isinstance(value, str):
+            value = json.dumps(value)
+            if type == "generic":
+                type = "json"
+
+        with self._database.session_scope() as session:
+            stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
+            cache_entry = session.exec(stmt).first()
+            if cache_entry:
+                if cache_entry.type != type:
+                    logger.warning(
+                        "cache entry type mismatch for key %s: expected %s but got %s",
+                        key,
+                        cache_entry.type,
+                        type,
+                    )
+                cache_entry.value = value
+                cache_entry.ttl = ttl
+                cache_entry.created_at = time.time()
+                cache_entry.type = type
+                session.refresh(cache_entry)
+            else:
+                cache_entry = KeyValueData(
+                    key=key,
+                    value=value,
+                    type=type,
+                    ttl=ttl,
+                    created_at=time.time(),
+                )
+                session.add(cache_entry)
+            session.commit()
+
+    def get(self, key: str, type: str = "generic", check_ttl: bool = True) -> str | dict[Any, Any] | list[Any] | None:
+        with self._database.session_scope() as session:
+            stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
+            cache_entry = session.exec(stmt).first()
+            if not cache_entry:
+                return None
+            if check_ttl and time.time() - cache_entry.created_at > Config.cache_ttl_seconds:
+                logger.debug("custom cache entry %s of type %s expired", key, type)
+                return None
+
+            value = cache_entry.value
+            if cache_entry.type == "json":
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError:
+                    logger.warning("failed to decode json cache entry %s of type %s", key, type)
+            return value
+
+    def remove(self, key: str, type: str = "generic") -> None:
+        with self._database.session_scope() as session:
+            stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
+            cache_entry = session.exec(stmt).first()
+            if cache_entry:
+                session.delete(cache_entry)
+                session.commit()
+
+    def clear(self, type: str = "generic") -> None:
+        with self._database.session_scope() as session:
+            stmt = select(KeyValueData).where(KeyValueData.type == type)
+            cache_entries = session.exec(stmt).all()
+            for entry in cache_entries:
+                session.delete(entry)
+            session.commit()
+
+    def discard_expired(self, type: str = "generic") -> None:
+        with self._database.session_scope() as session:
+            stmt = select(KeyValueData).where(KeyValueData.type == type)
+            cache_entries = session.exec(stmt).all()
+            now = time.time()
+            for entry in cache_entries:
+                if now - entry.created_at > Config.cache_ttl_seconds:
+                    logger.debug("discarding expired custom cache entry %s of type %s", entry.key, type)
+                    session.delete(entry)
+            session.commit()
+
+
 class MetadataCacheManager(Singleton):
     """persistent dynamic cache for genres and publishers with a configurable ttl"""
 
@@ -193,127 +293,99 @@ class MetadataCacheManager(Singleton):
         super().__init__()
         self._database = DatabaseManager()
 
+    def _upsert_tag(
+        self,
+        session: Session,
+        model_cls: type[TagBase],
+        name: str,
+        tag_id: int | None = None,
+        slug: str = "",
+        url: str = "",
+        count: int = 0,
+    ) -> TagBase:
+        stmt = select(model_cls).where(model_cls.name == name)
+        tag_obj = session.exec(stmt).first()
+        if not tag_obj:
+            tag_obj = model_cls(
+                id=tag_id,
+                name=name,
+                slug=slug,
+                url=url,
+                count=count,
+                updated_at=time.time(),
+            )
+            session.add(tag_obj)
+        else:
+            if tag_id is not None:
+                tag_obj.id = tag_id
+            if slug:
+                tag_obj.slug = slug
+            if url:
+                tag_obj.url = url
+            tag_obj.count = count
+            tag_obj.updated_at = time.time()
+        return tag_obj
+
+    def _harvest_tags_from_detail(self, session: Session, detail: GalleryDetailResponse) -> DbObjsByRelation:
+        db_objs_by_relation: DbObjsByRelation = {
+            "tags": [],
+            "artists": [],
+            "parodies": [],
+            "characters": [],
+            "groups": [],
+            "languages": [],
+            "categories": [],
+        }
+        tags_list = detail.get("tags", [])
+        for t in tags_list:
+            t_type = t.get("type", "tag")
+            t_name = t.get("name", "")
+            if not t_name:
+                continue
+            model_cls, relation_field = TYPE_MAP.get(t_type, (Tag, "tags"))
+            tag_obj = self._upsert_tag(
+                session,
+                model_cls,
+                name=t_name,
+                tag_id=t.get("id"),
+                slug=t.get("slug", ""),
+                url=t.get("url", ""),
+                count=t.get("count", 0),
+            )
+            db_objs_by_relation[relation_field].append(tag_obj)
+        return db_objs_by_relation
+
+    def _replace_series_pages(self, session: Session, series_id: int, pages_list: list[PageInfo]) -> list[Page]:
+        # delete existing pages and create new ones from the page list
+        page_delete_stmt = select(Page).where(Page.series_id == series_id)
+        existing_pages = session.exec(page_delete_stmt).all()
+        for ep in existing_pages:
+            session.delete(ep)
+
+        db_pages: list[Page] = []
+        for p in pages_list:
+            page_obj = Page.from_json(series_id, p)
+            db_pages.append(page_obj)
+            session.add(page_obj)
+        return db_pages
+
     def save_series(self, detail: GalleryDetailResponse) -> None:
         with self._database.session_scope() as session:
             series_id = detail["id"]
-            title_dict = detail.get("title", {})
-            cover_dict = detail.get("cover", {})
-            thumb_dict = detail.get("thumbnail", {})
 
             # check if series already exists
             stmt = select(Series).where(Series.id == series_id)
             series = session.exec(stmt).first()
 
-            # get or create tags
-            db_objs_by_relation = {
-                "tags": [],
-                "artists": [],
-                "parodies": [],
-                "characters": [],
-                "groups": [],
-                "languages": [],
-                "categories": [],
-            }
-            tags_list = detail.get("tags", [])
-            for t in tags_list:
-                t_type = t.get("type", "tag")
-                t_name = t.get("name", "")
-                if not t_name:
-                    continue
-                model_cls, relation_field = TYPE_MAP.get(t_type, (Tag, "tags"))
-                tag_stmt = select(model_cls).where(model_cls.name == t_name)
-                tag_obj = session.exec(tag_stmt).first()
-                if not tag_obj:
-                    tag_obj = model_cls(
-                        id=t.get("id"),
-                        name=t_name,
-                        slug=t.get("slug", ""),
-                        url=t.get("url", ""),
-                        count=t.get("count", 0),
-                        updated_at=time.time(),
-                    )
-                    session.add(tag_obj)
-                else:
-                    tag_obj.slug = t.get("slug", tag_obj.slug)
-                    tag_obj.url = t.get("url", tag_obj.url)
-                    tag_obj.count = t.get("count", tag_obj.count)
-                    tag_obj.updated_at = time.time()
-                db_objs_by_relation[relation_field].append(tag_obj)
-
-            # get or create pages
-            pages_list = detail.get("pages", [])
-            # delete existing pages to avoid duplicates
-            if series:
-                page_delete_stmt = select(Page).where(Page.series_id == series_id)
-                existing_pages = session.exec(page_delete_stmt).all()
-                for ep in existing_pages:
-                    session.delete(ep)
-
-            db_pages = []
-            for p in pages_list:
-                page_obj = Page(
-                    series_id=series_id,
-                    number=p.get("number", 0),
-                    path=p.get("path", ""),
-                    width=p.get("width", 0),
-                    height=p.get("height", 0),
-                    thumbnail=p.get("thumbnail", ""),
-                    thumbnail_width=p.get("thumbnail_width", 0),
-                    thumbnail_height=p.get("thumbnail_height", 0),
-                )
-                db_pages.append(page_obj)
-                session.add(page_obj)
+            # harvest tags and replace pages
+            db_objs_by_relation = self._harvest_tags_from_detail(session, detail)
+            self._replace_series_pages(session, series_id, detail.get("pages", []))
 
             if series:
-                series.media_id = detail.get("media_id", "")
-                series.english_title = title_dict.get("english") or ""
-                series.japanese_title = title_dict.get("japanese")
-                series.pretty_title = title_dict.get("pretty")
-                series.cover_path = cover_dict.get("path") or "cover.jpg"
-                series.cover_width = cover_dict.get("width") or 0
-                series.cover_height = cover_dict.get("height") or 0
-                series.thumbnail_path = thumb_dict.get("path") or "thumb.jpg"
-                series.thumbnail_width = thumb_dict.get("width") or 0
-                series.thumbnail_height = thumb_dict.get("height") or 0
-                series.scanlator = detail.get("scanlator") or ""
-                series.upload_date = detail.get("upload_date", 0)
-                series.num_pages = detail.get("num_pages", 0)
-                series.num_favorites = detail.get("num_favorites", 0)
-                series.updated_at = time.time()
-                series.tags = db_objs_by_relation["tags"]
-                series.artists = db_objs_by_relation["artists"]
-                series.parodies = db_objs_by_relation["parodies"]
-                series.characters = db_objs_by_relation["characters"]
-                series.groups = db_objs_by_relation["groups"]
-                series.languages = db_objs_by_relation["languages"]
-                series.categories = db_objs_by_relation["categories"]
+                series.update_metadata(detail)
+                series.update_relations(db_objs_by_relation)
             else:
-                series = Series(
-                    id=series_id,
-                    media_id=detail.get("media_id", ""),
-                    english_title=title_dict.get("english") or "",
-                    japanese_title=title_dict.get("japanese"),
-                    pretty_title=title_dict.get("pretty"),
-                    cover_path=cover_dict.get("path") or "cover.jpg",
-                    cover_width=cover_dict.get("width") or 0,
-                    cover_height=cover_dict.get("height") or 0,
-                    thumbnail_path=thumb_dict.get("path") or "thumb.jpg",
-                    thumbnail_width=thumb_dict.get("width") or 0,
-                    thumbnail_height=thumb_dict.get("height") or 0,
-                    scanlator=detail.get("scanlator") or "",
-                    upload_date=detail.get("upload_date", 0),
-                    num_pages=detail.get("num_pages", 0),
-                    num_favorites=detail.get("num_favorites", 0),
-                    created_at=time.time(),
-                    updated_at=time.time(),
-                    tags=db_objs_by_relation["tags"],
-                    artists=db_objs_by_relation["artists"],
-                    parodies=db_objs_by_relation["parodies"],
-                    characters=db_objs_by_relation["characters"],
-                    groups=db_objs_by_relation["groups"],
-                    languages=db_objs_by_relation["languages"],
-                    categories=db_objs_by_relation["categories"],
-                )
+                series = Series.from_json(detail, db_objs_by_relation)
                 session.add(series)
 
             session.commit()
@@ -338,40 +410,23 @@ class MetadataCacheManager(Singleton):
         if not tags:
             return
         with self._database.session_scope() as session:
+            model_cls, _ = TYPE_MAP.get(tag_type, (Tag, "tags"))
             for item in tags:
-                name = ""
-                tag_id = None
-                slug = ""
-                url = ""
-                count = 0
                 if isinstance(item, str):
-                    name = item
+                    self._upsert_tag(session, model_cls, name=item)
                 elif isinstance(item, dict):
                     name = item.get("name", "")
-                    tag_id = item.get("id")
-                    slug = item.get("slug", "")
-                    url = item.get("url", "")
-                    count = item.get("count", 0)
-
-                if not name:
-                    continue
-
-                model_cls, _ = TYPE_MAP.get(tag_type, (Tag, "tags"))
-                stmt = select(model_cls).where(model_cls.name == name)
-                existing = session.exec(stmt).first()
-                if existing:
-                    if tag_id is not None:
-                        existing.id = tag_id
-                    if slug:
-                        existing.slug = slug
-                    if url:
-                        existing.url = url
-                    if count:
-                        existing.count = count
-                    existing.updated_at = time.time()
-                else:
-                    new_tag = model_cls(id=tag_id, name=name, slug=slug, url=url, count=count, updated_at=time.time())
-                    session.add(new_tag)
+                    if not name:
+                        continue
+                    self._upsert_tag(
+                        session,
+                        model_cls,
+                        name=name,
+                        tag_id=item.get("id"),
+                        slug=item.get("slug", ""),
+                        url=item.get("url", ""),
+                        count=item.get("count", 0),
+                    )
             session.commit()
 
     def get_genres(self) -> list[str] | None:

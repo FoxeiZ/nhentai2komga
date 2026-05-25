@@ -3,12 +3,20 @@ from __future__ import annotations
 
 import os
 import time
-from typing import TYPE_CHECKING
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, override
 
+import anyio
 import httpx
 from fastapi import HTTPException
+from sqlmodel import desc, select
 
-from ..utils.cache import MetadataCacheManager
+from .._types.nhentai import GalleryListItem
+from ..config import Config
+from ..db import DatabaseManager
+from ..models.tag import Artist, Category, Character, Group, Language, Parody, Tag
+from ..utils.cache import KeyValueCacheManager, MetadataCacheManager
 from ..utils.logger import get_logger
 from ..utils.singleton import Singleton
 
@@ -82,15 +90,6 @@ class NhentaiClient(Singleton):
         }
 
     async def get_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
-        cache_manager = MetadataCacheManager()
-        try:
-            cached_gallery = cache_manager.get_series(gallery_id)
-            if cached_gallery:
-                logger.info("found cached series %d in SQLite database", gallery_id)
-                return cached_gallery
-        except Exception as e:
-            logger.error("failed to check sqlite database cache: %s", e)
-
         url = f"{self.BASE_URL}/api/v2/galleries/{gallery_id}"
         logger.info("fetching gallery %d from %s", gallery_id, url)
         headers = self._get_auth_headers()
@@ -99,15 +98,7 @@ class NhentaiClient(Singleton):
             if response.status_code != 200:
                 logger.warning("failed to fetch gallery %d: status %d", gallery_id, response.status_code)
                 return None
-            detail: GalleryDetailResponse = response.json()
-
-            try:
-                # save full series details and harvest metadata
-                cache_manager.save_series(detail)
-            except Exception as e:
-                logger.error("failed to harvest metadata to sqlite cache: %s", e)
-
-            return detail
+            return response.json()
         except Exception as e:
             logger.error("error fetching gallery %d: %s", gallery_id, e)
             return None
@@ -144,19 +135,36 @@ class NhentaiClient(Singleton):
             logger.error("error fetching homepage galleries: %s", e)
             return []
 
-    async def get_tags_by_type(self, tag_type: str, page: int = 1, sort: str = "count") -> list[TagResponse]:
+    async def get_tags_by_type(
+        self,
+        tag_type: str,
+        page: int = 1,
+        per_page: int = 50,
+        minimum_count: int = 5,
+        sort: Literal["popular", "name"] = "name",
+    ) -> list[TagResponse]:
         """retrieve taxonomy tags of a specific type (e.g. category, group, artist)"""
         url = f"{self.BASE_URL}/api/v2/tags/{tag_type}"
-        params = {"page": page, "sort": sort, "per_page": 50}
+        params = {"page": page, "sort": sort, "per_page": per_page}
         logger.info("fetching tags of type %s on page %d", tag_type, page)
         headers = self._get_auth_headers()
         try:
             response = await self._client.get(url, params=params, headers=headers, timeout=30)
             if response.status_code != 200:
                 logger.warning("failed to fetch tags by type: status %d", response.status_code)
+                logger.warning("response: %s", response.text)
                 return []
             data: TagPaginatedResponse = response.json()
-            return data.get("result", [])
+            result = data.get("result", [])
+            filtered_tags = [t for t in result if t.get("count", 0) >= minimum_count]
+            logger.info(
+                "fetched %d tags of type %s, %d after filtering by minimum count %d",
+                len(result),
+                tag_type,
+                len(filtered_tags),
+                minimum_count,
+            )
+            return filtered_tags
         except Exception as e:
             logger.error("error fetching tags by type: %s", e)
             return []
@@ -227,3 +235,151 @@ class NhentaiClient(Singleton):
                 logger.error("error streaming cover image from %s: %s", url, e)
                 continue
         raise HTTPException(status_code=404, detail="Cover image not found on any nHentai CDN server")
+
+
+class NhentaiClientWithCache(NhentaiClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self._database = DatabaseManager()
+        self._cache = MetadataCacheManager()
+        self._kv = KeyValueCacheManager()
+
+    @override
+    async def get_cdn_config(self) -> CdnConfigResponse:
+        cache_key = "cdn_config"
+        cached_config = self._kv.get(cache_key)
+        if cached_config and isinstance(cached_config, dict):
+            return cached_config  # type: ignore
+
+        config = await super().get_cdn_config()
+        self._kv.put(cache_key, config, ttl=3600)
+        return config
+
+    @override
+    async def get_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
+        try:
+            cached_gallery = self._cache.get_series(gallery_id)
+            if cached_gallery:
+                logger.info("found cached series %d in SQLite database", gallery_id)
+                return cached_gallery
+        except Exception as e:
+            logger.error("failed to check sqlite database cache: %s", e)
+
+        series = await super().get_gallery(gallery_id)
+        if series:
+            self._cache.save_series(series)
+        return series
+
+    @override
+    async def search(self, query: str, page: int = 1) -> list[GalleryListItem]:
+        cache_key = f"search_{query}_page_{page}"
+        cached_result = self._kv.get(cache_key)
+        if cached_result and isinstance(cached_result, list):
+            return cached_result
+
+        result = await super().search(query, page)
+        self._kv.put(cache_key, result, ttl=300)
+        return result
+
+    @override
+    async def get_homepage(self, page: int = 1) -> list[GalleryListItem]:
+        cache_key = f"homepage_page_{page}"
+        cached_result = self._kv.get(cache_key)
+        if cached_result and isinstance(cached_result, list):
+            return cached_result
+
+        result = await super().get_homepage(page)
+        self._kv.put(cache_key, result, ttl=300)
+        return result
+
+    @override
+    async def get_tags_by_type(
+        self,
+        tag_type: str,
+        page: int = 1,
+        per_page: int = 50,
+        minimum_count: int = 5,
+        sort: Literal["popular", "name"] = "name",
+    ) -> list[TagResponse]:
+        _map = {
+            "artist": Artist,
+            "parody": Parody,
+            "character": Character,
+            "group": Group,
+            "language": Language,
+            "category": Category,
+            "tag": Tag,
+        }
+        tag_cls = _map.get(tag_type, Tag)
+        with self._database.session_scope() as session:
+            # fmt: off
+            smtm = (
+                select(tag_cls)
+                .where(tag_cls.count >= minimum_count)
+                .order_by(desc(tag_cls.count))
+                .limit(per_page)
+            )
+            # fmt: on
+            tags = session.exec(smtm).all()
+            if tags:
+                logger.info("fetched %d tags of type %s from SQLite database cache", len(tags), tag_type)
+                return [t.to_json() for t in tags]
+
+        result = await super().get_tags_by_type(tag_type, page, per_page, minimum_count, sort)
+        for tag_data in result:
+            try:
+                tag_obj = tag_cls(
+                    id=tag_data.get("id"),
+                    name=tag_data.get("name", ""),
+                    slug=tag_data.get("slug", ""),
+                    url=tag_data.get("url", ""),
+                    count=tag_data.get("count", 0),
+                )
+                with self._database.session_scope() as session:
+                    session.merge(tag_obj)
+            except Exception as e:
+                logger.error("failed to save tag %s to database: %s", tag_data.get("name"), e)
+        return result
+
+    async def get_page_image_cache(self, page_num: int, media_id: str, page_path: str) -> AsyncGenerator[bytes, None]:
+        cache_key = f"image_{media_id}_page_{page_num}"
+        cache_path = await anyio.Path(
+            f"{Config.cache_path}/galleries/{media_id}/{page_num}{Path(page_path).suffix}"
+        ).resolve()
+        if self._kv.get(cache_key, type="image") and await cache_path.exists():
+            async with await cache_path.open("rb") as f:
+                while True:
+                    chunk = await f.read(8192)
+                    if not chunk:
+                        break
+                    yield chunk
+            return
+
+        if not (await cache_path.parent.exists()):
+            await cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+        async with await cache_path.open("wb") as f:
+            async for chunk in super().get_page_image_stream(page_path):
+                await f.write(chunk)
+                yield chunk
+        self._kv.put(cache_key, str(cache_path), 86400, "image")
+
+    async def get_thumbnail_image_cache(self, media_id: str, cover_path: str) -> AsyncGenerator[bytes, None]:
+        cache_path = await anyio.Path(f"{Config.cache_path}/galleries/{media_id}/{Path(cover_path).name}").resolve()
+        if self._kv.get(media_id, type="thumbnail") and await cache_path.exists():
+            async with await cache_path.open("rb") as f:
+                while True:
+                    chunk = await f.read(8192)
+                    if not chunk:
+                        break
+                    yield chunk
+            return
+
+        if not (await cache_path.parent.exists()):
+            await cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+        async with await cache_path.open("wb") as f:
+            async for chunk in super().get_thumbnail_image_stream(cover_path):
+                await f.write(chunk)
+                yield chunk
+        self._kv.put(media_id, str(cache_path), 86400, "thumbnail")

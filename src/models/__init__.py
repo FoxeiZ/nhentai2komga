@@ -1,3 +1,4 @@
+from .custom import KeyValueData
 from .links import (
     SeriesArtistLink,
     SeriesCategoryLink,
@@ -8,14 +9,16 @@ from .links import (
     SeriesTagLink,
 )
 from .page import Page
-from .series import Series
+from .series import DbObjsByRelation, Series
 from .tag import Artist, Category, Character, Group, Language, Parody, Tag
 
 __all__ = (
     "Artist",
     "Category",
     "Character",
+    "DbObjsByRelation",
     "Group",
+    "KeyValueData",
     "Language",
     "Page",
     "Parody",

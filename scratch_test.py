@@ -1,12 +1,11 @@
 # pyright: reportPrivateUsage=false
 import asyncio
 import contextlib
-
-# clean cache database for tests
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
+from sqlmodel import SQLModel
 
 from src.app import app
 from src.client.nhentai import NhentaiClient
@@ -14,10 +13,13 @@ from src.config import Config
 from src.db import DatabaseManager
 from src.utils.cache import MetadataCacheManager
 
-db_path = Path(Config.database_path)
-if db_path.exists():
-    with contextlib.suppress(Exception):
-        db_path.unlink()
+db_manager = DatabaseManager()
+db_manager._filepath = "test_db.db"
+with db_manager.get_lock():
+    if db_manager._engine is not None:
+        SQLModel.metadata.drop_all(db_manager._engine)
+        SQLModel.metadata.create_all(db_manager._engine)
+
 
 cache_manager = MetadataCacheManager()
 
@@ -47,7 +49,7 @@ with patch.object(
     print(f"Cold GET /api/v1/genres status: {response.status_code}")
     print(f"Response: {response.json()}")
     assert response.status_code == 200
-    assert response.json() == ["doujinshi", "manga"]
+    assert set(response.json()) == {"doujinshi", "manga"}
     mock_get_tags.assert_called_once_with("category")
 
 # 2. test cached genres (no api call)
@@ -60,7 +62,7 @@ with patch.object(
     print(f"Cached GET /api/v1/genres status: {response.status_code}")
     print(f"Response: {response.json()}")
     assert response.status_code == 200
-    assert response.json() == ["doujinshi", "manga"]
+    assert set(response.json()) == {"doujinshi", "manga"}
     mock_get_tags.assert_not_called()
 
 # 3. test cold cache publishers fallback
@@ -131,8 +133,16 @@ with patch.object(
     print(f"GET /api/v1/authors/names response: {response_names.json()}")
     assert response_names.json() == ["shindol"]
 
+# 6. test collections endpoint
+response = client.get("/api/v1/collections/123/series")
+print(f"GET /api/v1/collections/123/series status: {response.status_code}")
+print(f"Response: {response.json()}")
+assert response.status_code == 200
+assert response.json()["content"] == []
+assert response.json()["empty"] is True
 
-# 6. test dynamic metadata harvesting via get_gallery
+
+# 7. test dynamic metadata harvesting via get_gallery
 async def test_harvesting():
     nhentai_client = NhentaiClient()
     detail_payload = {
@@ -224,9 +234,11 @@ async def test_harvesting():
 asyncio.run(test_harvesting())
 
 # Clean up
+db_path = Path(Config.database_path)
 DatabaseManager().close()
 if db_path.exists():
     with contextlib.suppress(Exception):
         db_path.unlink()
+
 
 print("\nAll integration & mock tests passed successfully!")

@@ -4,8 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from ..client.nhentai import NhentaiClient
-from ..utils.cache import MetadataCacheManager
+from ..client.nhentai import NhentaiClientWithCache
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -22,17 +21,6 @@ async def get_publishers(
     collection_id: Annotated[str | None, Query()] = None,
 ) -> list[str]:
     """list publishers from dynamic persistent cache or taxonomy api fallback"""
-    cache_manager = MetadataCacheManager()
-    publishers = cache_manager.get_publishers()
-    if publishers is not None:
-        return publishers
-
-    logger.info("publishers cache cold or expired, querying popular groups from api")
-    client = NhentaiClient()
-    tags = await client.get_tags_by_type("group")
-    if tags:
-        publishers_list = [t["name"] for t in tags]
-        cache_manager.set_publishers(publishers_list)
-        return publishers_list
-
-    return []
+    client = NhentaiClientWithCache()
+    publishers = await client.get_tags_by_type("group")
+    return [p["name"] for p in publishers]
