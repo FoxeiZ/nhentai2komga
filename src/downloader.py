@@ -24,7 +24,7 @@ from .utils.singleton import Singleton
 from .utils.xml import XMLIOWriter
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Coroutine
+    from collections.abc import AsyncGenerator
     from pathlib import Path
     from typing import Any
 
@@ -77,9 +77,10 @@ class DownloadProgressWithLock:
 class DownloadPool(Singleton):
     """A pool for managing download tasks."""
 
-    def __init__(self, max_workers: int = 5) -> None:
+    def __init__(self, max_workers: int = 5, max_image_workers: int = 10) -> None:
         super().__init__()
         self._semaphore = Semaphore(max_workers)
+        self._image_semaphore = Semaphore(max_image_workers)
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._requester = Requests()
         self._progress: dict[int, DownloadProgressWithLock] = {}
@@ -120,7 +121,7 @@ class DownloadPool(Singleton):
             gallery_path = gallery_path / str(gallery_id)
             await asyncio.to_thread(gallery_path.mkdir, exist_ok=True, parents=True)
 
-            download_coros: list[Coroutine[Any, Any, None]] = []
+            download_tasks: list[asyncio.Task[None]] = []
             try:
                 for img_idx, image in enumerate(info.get("pages", []), start=1):
                     async with progress_ctx.context_lock() as progress:
@@ -130,11 +131,14 @@ class DownloadPool(Singleton):
                     ext = image["path"].split(".")[-1].lower() if image.get("path") else "jpg"
                     path = gallery_path / f"{img_idx}.{ext}"
 
-                    task = self._download_image(info["media_id"], img_idx, ext, path, gallery_id)
-                    download_coros.append(task)
+                    task = asyncio.create_task(self._download_image(info["media_id"], img_idx, ext, path, gallery_id))
+                    download_tasks.append(task)
 
-                if download_coros:
-                    results = await asyncio.gather(*download_coros, return_exceptions=True)
+                if not download_tasks:
+                    async with progress_ctx.context_lock() as progress:
+                        progress.status = DownloadStatus.COMPLETED
+                else:
+                    results = await asyncio.gather(*download_tasks, return_exceptions=True)
                     for result in results:
                         if isinstance(result, Exception):
                             logger.error("download task failed: %s", result)
@@ -142,11 +146,14 @@ class DownloadPool(Singleton):
                 async with progress_ctx.context_lock() as progress:
                     progress.status = DownloadStatus.CANCELLED
                     logger.warning(
-                        "download interrupted for gallery ID %d, waiting for tasks to finish",
+                        "download interrupted for gallery ID %d, cancelling subtasks",
                         progress.gallery_id,
                     )
-                if download_coros:
-                    await asyncio.gather(*download_coros, return_exceptions=True)
+                for task in download_tasks:
+                    if not task.done():
+                        task.cancel()
+                if download_tasks:
+                    await asyncio.gather(*download_tasks, return_exceptions=True)
                 raise
 
     async def _on_download_image_error(self, gallery_id: int, error: Exception):
@@ -183,26 +190,27 @@ class DownloadPool(Singleton):
                     progress.status = DownloadStatus.MISSING
 
     async def _download_image(self, media_id: str, page_number: int, ext: str, path: Path, gallery_id: int):
-        if await asyncio.to_thread(path.exists):
-            logger.debug("image already exists: %s", path)
-            await self._on_download_image_complete(gallery_id)
-            return
-
-        try:
-            client = NhentaiClient()
-            page_path = f"galleries/{media_id}/{page_number}.{ext}"
-            chunks: list[bytes] = [chunk async for chunk in client.get_page_image_stream(page_path)]
-
-            if chunks:
-                data = b"".join(chunks)
-                await asyncio.to_thread(path.write_bytes, data)
-                logger.debug("successfully downloaded page %d for gallery %d", page_number, gallery_id)
+        async with self._image_semaphore:
+            if await asyncio.to_thread(path.exists):
+                logger.debug("image already exists: %s", path)
                 await self._on_download_image_complete(gallery_id)
                 return
-            else:
-                raise Exception("received empty image stream")
-        except Exception as e:
-            await self._on_download_image_error(gallery_id, e)
+
+            try:
+                client = NhentaiClient()
+                page_path = f"galleries/{media_id}/{page_number}.{ext}"
+                chunks: list[bytes] = [chunk async for chunk in client.get_page_image_stream(page_path)]
+
+                if chunks:
+                    data = b"".join(chunks)
+                    await asyncio.to_thread(path.write_bytes, data)
+                    logger.debug("successfully downloaded page %d for gallery %d", page_number, gallery_id)
+                    await self._on_download_image_complete(gallery_id)
+                    return
+                else:
+                    raise Exception("received empty image stream")
+            except Exception as e:
+                await self._on_download_image_error(gallery_id, e)
 
     async def _update_progress_and_task(
         self,
@@ -245,24 +253,29 @@ class DownloadPool(Singleton):
             return
 
         img_dir = gallery_path / str(info["id"])
-        with zipfile.ZipFile(file_path, "w") as cbz_zip:
-            total_images = 0
-            for img_file in img_dir.iterdir():
-                if img_file.is_file() and img_file.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES:
-                    cbz_zip.write(img_file, img_file.name)
-                    total_images += 1
-
-            with cbz_zip.open("ComicInfo.xml", "w") as f:
-                xml_writer = XMLIOWriter()
-                xml_writer.from_gallery_info(info, folder=img_dir.parent.name)
-                xml_writer.write_to_file(f)
-
-            if remove_images:
-                logger.info("Removing images after conversion to CBZ.")
+        try:
+            with zipfile.ZipFile(file_path, "w") as cbz_zip:
+                total_images = 0
                 for img_file in img_dir.iterdir():
-                    if img_file.is_file():
-                        img_file.unlink()
-                img_dir.rmdir()
+                    if img_file.is_file() and img_file.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES:
+                        cbz_zip.write(img_file, img_file.name)
+                        total_images += 1
+
+                with cbz_zip.open("ComicInfo.xml", "w") as f:
+                    xml_writer = XMLIOWriter()
+                    xml_writer.from_gallery_info(info, folder=img_dir.parent.name)
+                    xml_writer.write_to_file(f)
+        except Exception:
+            if file_path.exists():
+                file_path.unlink()
+            raise
+
+        if remove_images:
+            logger.info("Removing images after conversion to CBZ.")
+            for img_file in img_dir.iterdir():
+                if img_file.is_file():
+                    img_file.unlink()
+            img_dir.rmdir()
 
     async def save_cbz(self, info: GalleryDetailResponse, remove_images: bool = True):
         loop = asyncio.get_running_loop()
