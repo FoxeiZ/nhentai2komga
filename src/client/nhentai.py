@@ -1,11 +1,12 @@
 # pyright: reportUnnecessaryIsInstance=false
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, override
+from typing import TYPE_CHECKING, override
 
 import anyio
 import httpx
@@ -15,7 +16,8 @@ from pyrate_limiter import limiter_factory
 from pyrate_limiter.extras.httpx_limiter import AsyncRateLimiterTransport
 from sqlmodel import desc, select
 
-from .._types.nhentai import GalleryListItem
+from ..__about__ import __version__
+from .._types.nhentai import GalleryListItem, TagSort
 from ..config import Config
 from ..db import DatabaseManager
 from ..models.tag import Artist, Category, Character, Group, Language, Parody, Tag
@@ -46,13 +48,7 @@ class NhentaiClient(Singleton):
         limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
         self._client = httpx.AsyncClient(
             limits=limits,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                )
-            },
+            headers={"User-Agent": f"nhentai2komga/{__version__} (https://github.com/FoxeiZ/nhentai2komga)"},
             transport=RetryTransport(
                 transport=AsyncRateLimiterTransport(limiter_factory.create_inmemory_limiter()),
                 retry=Retry(
@@ -64,6 +60,9 @@ class NhentaiClient(Singleton):
             ),
             follow_redirects=True,
         )
+        if Config.api_key:
+            self._client.headers["Authorization"] = Config.api_key
+
         self._cdn_config: CdnConfigResponse | None = None
         self._cdn_config_updated_at: float = 0.0
 
@@ -147,16 +146,16 @@ class NhentaiClient(Singleton):
             logger.error("error fetching homepage galleries: %s", e)
             return []
 
-    async def _get_tags_by_type(
+    async def get_tags_by_type(
         self,
         tag_type: str,
         page: int = 1,
         per_page: int = 50,
-        sort: Literal["popular", "name"] = "name",
+        sort: TagSort = TagSort.NAME,
     ) -> TagPaginatedResponse | None:
         """retrieve taxonomy tags of a specific type (e.g. category, group, artist)"""
         url = f"{self.BASE_URL}/api/v2/tags/{tag_type}"
-        params = {"page": page, "sort": sort, "per_page": per_page}
+        params = {"page": page, "sort": sort.value, "per_page": per_page}
         logger.info("fetching tags of type %s on page %d", tag_type, page)
         headers = self._get_auth_headers()
         try:
@@ -192,11 +191,11 @@ class NhentaiClient(Singleton):
         page = 1
         total = -1
         while page <= max_pages:
-            data = await self._get_tags_by_type(
+            data = await self.get_tags_by_type(
                 tag_type,
                 page=page,
-                per_page=100,  # currently api don't accept per_page param, but we do know it uses 120 as default
-                sort="popular",
+                per_page=120,  # currently api don't accept per_page param, but we do know it uses 120 as default
+                sort=TagSort.POPULAR,
             )
             if not data:
                 break
@@ -272,6 +271,7 @@ class NhentaiClientWithCache(NhentaiClient):
         self._database = DatabaseManager()
         self._cache = MetadataCacheManager()
         self._kv = KeyValueCacheManager()
+        self._running_tag_updates: dict[str, asyncio.Task[None]] = {}
 
     @override
     async def get_cdn_config(self) -> CdnConfigResponse:
@@ -321,6 +321,66 @@ class NhentaiClientWithCache(NhentaiClient):
         self._kv.put(cache_key, result, ttl=300)
         return result
 
+    async def _background_update_tags(
+        self,
+        tag_type: str,
+        start_page: int = 1,
+        is_running_key: str | None = None,
+        last_page_key: str | None = None,
+    ) -> None:
+        logger.info("starting background tag update for type: %s", tag_type)
+        is_running_key = is_running_key or f"tags_{tag_type}_update_running"
+        last_page_key = last_page_key or f"tags_{tag_type}_last_page"
+        self._kv.put(is_running_key, "true", type="flag", ttl=-1)
+        try:
+            all_tags: list[TagResponse] = []
+            max_pages = 300
+            page = start_page
+            total = -1
+
+            while page <= max_pages:
+                data = await self.get_tags_by_type(
+                    tag_type,
+                    page=page,
+                    per_page=100,
+                    sort=TagSort.POPULAR,
+                )
+                if not data:
+                    break
+                if data.get("num_pages", 0) < page:
+                    break
+                if total == -1:
+                    total = data.get("total") or -1
+                    if total == 0:
+                        break
+
+                results = data.get("result", [])
+                if not results:
+                    break
+
+                try:
+                    self._cache._save_tags(results, tag_type)
+                    self._kv.put(last_page_key, str(page), type="counter", ttl=-1)
+                except Exception:
+                    logger.exception("failed to save fetched tags of type %s on page %d", tag_type, page)
+
+                all_tags.extend(results)
+                if total != -1 and len(all_tags) >= total:
+                    break
+
+                page += 1
+                await asyncio.sleep(5.0)
+
+            update_at_key = f"tags_{tag_type}_last_updated"
+            self._kv.put(update_at_key, str(time.time()), ttl=86400, type="timestamp")
+            self._kv.put(is_running_key, "false", type="flag", ttl=-1)
+            self._kv.remove(last_page_key)
+            logger.info(
+                "background tag update for type %s completed successfully. total tags: %d", tag_type, len(all_tags)
+            )
+        except Exception as e:
+            logger.error("error in background tag update for type %s: %s", tag_type, e)
+
     @override
     async def get_all_tags_by_type(self, tag_type: str, minimum_count: int = 5) -> list[TagResponse]:
         _map = {
@@ -332,30 +392,78 @@ class NhentaiClientWithCache(NhentaiClient):
             "category": Category,
             "tag": Tag,
         }
-        update_at_key = f"tags_{tag_type}_last_updated"
-        last_updated_at = float(self._kv.get(update_at_key, type="timestamp") or 0)  # type: ignore
-        if last_updated_at and time.time() - last_updated_at < 3600:
-            tag_cls = _map.get(tag_type, Tag)
-            with self._database.session_scope() as session:
-                # fmt: off
-                smtm = (
-                    select(tag_cls)
-                    .where(tag_cls.count >= minimum_count)
-                    .order_by(desc(tag_cls.count))
-                )
-                # fmt: on
-                tags = session.exec(smtm).all()
-                if tags:
-                    logger.info("fetched %d tags of type %s from SQLite database cache", len(tags), tag_type)
-                    return [t.to_json() for t in tags]
+        tag_cls = _map.get(tag_type, Tag)
 
-        result = await super().get_all_tags_by_type(tag_type, minimum_count)
-        try:
-            self._cache._save_tags(result, tag_type)
-            self._kv.put(update_at_key, str(time.time()), ttl=86400, type="timestamp")
-        except Exception as e:
-            logger.error("failed to save fetched tags of type %s to database: %s", tag_type, e)
-        return result
+        # query SQLite database cache first
+        with self._database.session_scope() as session:
+            # fmt: off
+            smtm = (
+                select(tag_cls)
+                .where(tag_cls.count >= minimum_count)
+                .order_by(desc(tag_cls.count))
+            )
+            # fmt: on
+            tags = session.exec(smtm).all()
+
+        _prefix_ = f"tags_{tag_type}"
+        is_running_key = f"{_prefix_}_update_running"
+        last_page_key = f"{_prefix_}_last_page"
+        update_at_key = f"{_prefix_}_last_updated"
+
+        last_updated_at = float(self._kv.get(update_at_key, type="timestamp") or 0)  # type: ignore
+
+        # if database is empty, fetch page 1 synchronously for immediate results
+        if not tags:
+            logger.info("cold tag cache for type %s, fetching page 1 synchronously", tag_type)
+            try:
+                data = await self.get_tags_by_type(
+                    tag_type,
+                    page=1,
+                    per_page=100,
+                    sort=TagSort.POPULAR,
+                )
+                if data:
+                    results = data.get("result", [])
+                    self._cache._save_tags(results, tag_type)
+                    with self._database.session_scope() as session:
+                        tags = session.exec(smtm).all()
+            except Exception as e:
+                logger.error("failed to fetch page 1 synchronously for type %s: %s", tag_type, e)
+
+        # trigger background refresh if cache is expired or missing
+        if (not last_updated_at or (time.time() - last_updated_at >= 3600)) and (
+            tag_type not in self._running_tag_updates or self._running_tag_updates[tag_type].done()
+        ):
+            is_running = self._kv.get(is_running_key, type="flag") == "true"
+            last_page = int(self._kv.get(last_page_key, type="counter") or 0)  # type: ignore
+            if is_running:
+                if self._running_tag_updates.get(tag_type) and not self._running_tag_updates[tag_type].done():
+                    logger.info("tag update for type %s is already running in background", tag_type)
+                    return [t.to_json() for t in tags]
+                else:
+                    logger.info("resume tag update for type %s from last page %d", tag_type, last_page)
+                    task = asyncio.create_task(
+                        self._background_update_tags(
+                            tag_type,
+                            start_page=last_page + 1,
+                            is_running_key=is_running_key,
+                            last_page_key=last_page_key,
+                        )
+                    )
+            else:
+                task = asyncio.create_task(
+                    self._background_update_tags(
+                        tag_type,
+                        is_running_key=is_running_key,
+                        last_page_key=last_page_key,
+                    )
+                )
+
+            task.add_done_callback(lambda _: self._running_tag_updates.pop(tag_type, None))
+            self._running_tag_updates[tag_type] = task
+
+        logger.info("fetched %d tags of type %s from SQLite database cache", len(tags), tag_type)
+        return [t.to_json() for t in tags]
 
     @override
     async def search_tags(self, query: str, tag_type: str | None = None, limit: int = 10) -> list[TagResponse]:

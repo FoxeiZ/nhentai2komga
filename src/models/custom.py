@@ -9,5 +9,6 @@ class KeyValueData(SQLModel, table=True):
     key: str = Field(primary_key=True)
     value: str = Field(default="")
     type: str = Field(default="generic")
-    ttl: float = Field(default=0.0)
+    ttl: float | None = Field(default=None, nullable=True)
     created_at: float = Field(default_factory=time.time)
+

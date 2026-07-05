@@ -1,6 +1,7 @@
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 
 from sqlalchemy import Engine
 from sqlmodel import Session, SQLModel, create_engine
@@ -18,6 +19,7 @@ class DatabaseManager(Singleton):
         super().__init__()
         self._lock = threading.RLock()
         self._filepath = Config.database_path
+        Path(self._filepath).parent.mkdir(parents=True, exist_ok=True)
         self._engine = create_engine(
             f"sqlite:///{self._filepath}",
             echo=False,

@@ -1,4 +1,10 @@
+from enum import StrEnum
 from typing import NotRequired, TypedDict
+
+
+class TagSort(StrEnum):
+    POPULAR = "popular"
+    NAME = "name"
 
 
 class ParsedMangaTitle(TypedDict):

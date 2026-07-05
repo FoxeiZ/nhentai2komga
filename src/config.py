@@ -14,7 +14,26 @@ class ConfigSingleton(Singleton):
     and command-line arguments.
     """
 
+    _instance: "ConfigSingleton | None" = None
+
+    @classmethod
+    def get_instance(cls) -> "ConfigSingleton":
+        """Get the singleton instance of the ConfigSingleton class."""
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
     def __init__(self) -> None:
+        if self._instance is not None:
+            import warnings  # noqa: PLC0415
+
+            warnings.warn(
+                "ConfigSingleton instance already exists. Use get_instance() to access it. "
+                "Making a new instance is probably not what you want.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         self._config: dict[str, Any] = {}
         self._load_from_env()
 
@@ -29,6 +48,7 @@ class ConfigSingleton(Singleton):
             "CACHE_TTL_SECONDS": 3600,
             "CACHE_MAX_ITEM_SIZE_MB": 10,
             "METADATA_CACHE_TTL": 86400,
+            "API_KEY": None,
         }
 
         load_dotenv()
@@ -132,5 +152,10 @@ class ConfigSingleton(Singleton):
         except ValueError:
             return 86400
 
+    @property
+    def api_key(self) -> str | None:
+        """Get the API key for authentication."""
+        return self._config.get("API_KEY", None)
 
-Config = ConfigSingleton()
+
+Config = ConfigSingleton.get_instance()

@@ -205,7 +205,7 @@ class KeyValueCacheManager(Singleton):
         self,
         key: str,
         value: str | Mapping[Any, Any] | Sequence[Any],
-        ttl: float,
+        ttl: float | None = Config.cache_ttl_seconds,
         type: str = "generic",
     ) -> None:
         if isinstance(value, (Mapping, Sequence)) and not isinstance(value, str):
@@ -213,6 +213,7 @@ class KeyValueCacheManager(Singleton):
             if type == "generic":
                 type = "json"
 
+        _refresh = False
         with self._database.session_scope() as session:
             stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
             cache_entry = session.exec(stmt).first()
@@ -228,17 +229,20 @@ class KeyValueCacheManager(Singleton):
                 cache_entry.ttl = ttl
                 cache_entry.created_at = time.time()
                 cache_entry.type = type
-                session.refresh(cache_entry)
+                _refresh = True
             else:
-                cache_entry = KeyValueData(
+                entry = KeyValueData(
                     key=key,
                     value=value,
                     type=type,
                     ttl=ttl,
                     created_at=time.time(),
                 )
-                session.add(cache_entry)
+                session.add(entry)
+
             session.commit()
+            if _refresh and cache_entry:
+                session.refresh(cache_entry)
 
     def get(self, key: str, type: str = "generic", check_ttl: bool = True) -> str | dict[Any, Any] | list[Any] | None:
         with self._database.session_scope() as session:
@@ -246,9 +250,21 @@ class KeyValueCacheManager(Singleton):
             cache_entry = session.exec(stmt).first()
             if not cache_entry:
                 return None
-            if check_ttl and time.time() - cache_entry.created_at > Config.cache_ttl_seconds:
-                logger.debug("custom cache entry %s of type %s expired", key, type)
-                return None
+            if check_ttl:
+                ttl_to_use = cache_entry.ttl
+                # if ttl is -1 or None, it never expires
+                if ttl_to_use is None or ttl_to_use == -1:
+                    is_expired = False
+                elif ttl_to_use == 0.0:
+                    # fallback to global config ttl
+                    is_expired = time.time() - cache_entry.created_at > Config.cache_ttl_seconds
+                else:
+                    # use the entry's custom ttl
+                    is_expired = time.time() - cache_entry.created_at > ttl_to_use
+
+                if is_expired:
+                    logger.debug("custom cache entry %s of type %s expired", key, type)
+                    return None
 
             value = cache_entry.value
             if cache_entry.type == "json":
@@ -280,7 +296,15 @@ class KeyValueCacheManager(Singleton):
             cache_entries = session.exec(stmt).all()
             now = time.time()
             for entry in cache_entries:
-                if now - entry.created_at > Config.cache_ttl_seconds:
+                ttl_to_use = entry.ttl
+                if ttl_to_use is None or ttl_to_use == -1:
+                    continue
+                elif ttl_to_use == 0.0:
+                    is_expired = now - entry.created_at > Config.cache_ttl_seconds
+                else:
+                    is_expired = now - entry.created_at > ttl_to_use
+
+                if is_expired:
                     logger.debug("discarding expired custom cache entry %s of type %s", entry.key, type)
                     session.delete(entry)
             session.commit()
