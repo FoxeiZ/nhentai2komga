@@ -76,7 +76,6 @@ class DoHAsyncTransport(AsyncRateLimiterTransport):
                     return await super().handle_async_request(request, **kwargs)
 
             with contextlib.suppress(Exception):
-                print("a")
                 query = dns.message.make_query(original_host, dns.rdatatype.A)
                 response = await dns.asyncquery.https(query, self.DOH_URL, timeout=2.0)
 
