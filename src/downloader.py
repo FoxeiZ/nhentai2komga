@@ -4,12 +4,9 @@ import asyncio
 import zipfile
 from asyncio import Lock as AsyncLock
 from asyncio import Semaphore
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-
-from httpx import AsyncClient as Requests
 
 from .client.nhentai import NhentaiClient
 from .enums import DownloadStatus, FileStatus
@@ -81,8 +78,6 @@ class DownloadPool(Singleton):
         super().__init__()
         self._semaphore = Semaphore(max_workers)
         self._image_semaphore = Semaphore(max_image_workers)
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
-        self._requester = Requests()
         self._progress: dict[int, DownloadProgressWithLock] = {}
         self._lock = AsyncLock()
         self._tasks: dict[int, asyncio.Task[None]] = {}
@@ -278,7 +273,6 @@ class DownloadPool(Singleton):
             img_dir.rmdir()
 
     async def save_cbz(self, info: GalleryDetailResponse, remove_images: bool = True):
-        loop = asyncio.get_running_loop()
         title_dict = info.get("title", {})
         raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
         gallery_title_parsed = clean_and_parse_title(raw_title)
@@ -290,8 +284,7 @@ class DownloadPool(Singleton):
         gallery_path, scan_callback = await make_gallery_path(
             gallery_title=gallery_title_parsed, gallery_language=gallery_language, cache=True
         )
-        await loop.run_in_executor(
-            self._executor,
+        await asyncio.to_thread(
             self._sync_save_cbz,
             info,
             gallery_path,
