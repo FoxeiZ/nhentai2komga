@@ -254,7 +254,7 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
     series_title = parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Gallery"
 
     return BookDto(
-        id=f"{gallery['id']}-1",
+        id=f"{gallery['id']}",
         seriesId=str(gallery["id"]),
         seriesTitle=series_title,
         name="Oneshot",
