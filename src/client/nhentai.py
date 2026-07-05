@@ -192,10 +192,10 @@ class NhentaiClient(Singleton):
             logger.error("error fetching gallery %d: %s", gallery_id, e)
             return None
 
-    async def search(self, query: str, page: int = 1) -> list[GalleryListItem]:
+    async def search(self, query: str, sort: str = "date", page: int = 1) -> list[GalleryListItem]:
         url = f"{self.BASE_URL}/api/v2/search"
-        params = {"query": query, "page": page}
-        logger.info("searching with query '%s' on page %d", query, page)
+        params = {"query": query, "page": page, "sort": sort}
+        logger.info("searching with query '%s' on page %d with sort '%s'", query, page, sort)
         headers = self._get_auth_headers()
         try:
             response = await self._client.get(url, params=params, headers=headers, timeout=30)
@@ -404,13 +404,13 @@ class NhentaiClientWithCache(NhentaiClient):
         return series
 
     @override
-    async def search(self, query: str, page: int = 1) -> list[GalleryListItem]:
-        cache_key = f"search_{query}_page_{page}"
+    async def search(self, query: str, sort: str = "date", page: int = 1) -> list[GalleryListItem]:
+        cache_key = f"search_{query}_{sort}_page_{page}"
         cached_result = self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, list):
             return cached_result
 
-        result = await super().search(query, page)
+        result = await super().search(query, sort, page)
         self._kv.put(cache_key, result, ttl=300)
         return result
 
@@ -535,8 +535,10 @@ class NhentaiClientWithCache(NhentaiClient):
                 logger.error("failed to fetch page 1 synchronously for type %s: %s", tag_type, e)
 
         # trigger background refresh if cache is expired or missing
-        if (not last_updated_at or (time.time() - last_updated_at >= 3600)) and (
-            tag_type not in self._running_tag_updates
+        if (
+            Config.background_tag_fetch_enabled
+            and (not last_updated_at or (time.time() - last_updated_at >= 3600))
+            and (tag_type not in self._running_tag_updates)
         ):
             is_running = self._kv.get(is_running_key, type="flag") == "true"
             last_page = int(self._kv.get(last_page_key, type="counter") or 0)  # type: ignore

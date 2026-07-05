@@ -49,6 +49,7 @@ class ConfigSingleton(Singleton):
             "CACHE_MAX_ITEM_SIZE_MB": 10,
             "METADATA_CACHE_TTL": 86400,
             "API_KEY": None,
+            "BACKGROUND_TAG_FETCH_ENABLED": True,
         }
 
         load_dotenv()
@@ -156,6 +157,11 @@ class ConfigSingleton(Singleton):
     def api_key(self) -> str | None:
         """Get the API key for authentication."""
         return self._config.get("API_KEY", None)
+
+    @property
+    def background_tag_fetch_enabled(self) -> bool:
+        """Get whether background tag fetching is enabled."""
+        return self._config.get("BACKGROUND_TAG_FETCH_ENABLED", True)
 
 
 Config = ConfigSingleton.get_instance()

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, TypedDict
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -24,7 +25,17 @@ from ..manga import clean_and_parse_title
 from ..utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from .._types.nhentai import GalleryDetailResponse, GalleryListItem
+    from .._types.nhentai import GalleryDetailResponse, GalleryListItem, ParsedMangaTitle
+
+    class ParserResult(TypedDict):
+        created_iso: str
+        release_date: str
+        authors: list[AuthorDto]
+        tags: list[str]
+        lang_code: str
+        series_title: str
+        parsed_title: ParsedMangaTitle
+        raw_title: str
 
 
 logger = get_logger(__name__)
@@ -55,9 +66,11 @@ MOCK_PAGEABLE: Pageable = {
     "sort": MOCK_SORT,
     "unpaged": False,
 }
+WHITELISTED_TAGS_FILTER = ("tag", "artist", "parody", "language", "character")
+TAGS_PARSE_REGEX = rf"({'|'.join(WHITELISTED_TAGS_FILTER)}):\s*(\S+(?: (?!{':|'.join(WHITELISTED_TAGS_FILTER)}:)\S+)*)"
 
 
-def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
+def _parser(gallery: GalleryDetailResponse) -> ParserResult:
     try:
         created_dt = datetime.fromtimestamp(gallery["upload_date"], UTC)
         created_iso = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -69,7 +82,12 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
     tags_list = gallery.get("tags", [])
     artists = [t["name"] for t in tags_list if t.get("type") == "artist"]
     writers = [t["name"] for t in tags_list if t.get("type") == "group"]
-    tags = [t["name"] for t in tags_list if t.get("type") == "tag"]
+    tags: list[str] = [
+        f"{t['type'].lower()}: {t['name'].strip()}"
+        for t in tags_list
+        if t.get("type") in WHITELISTED_TAGS_FILTER
+        and not (t.get("type") == "language" and t.get("name") == "translated")
+    ]
 
     languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
     language = languages[0] if languages else "english"
@@ -92,16 +110,30 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
     parsed_title = clean_and_parse_title(raw_title)
     series_title = parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Gallery"
 
+    return {
+        "created_iso": created_iso,
+        "release_date": release_date,
+        "authors": authors,
+        "tags": tags,
+        "lang_code": lang_code,
+        "series_title": series_title,
+        "parsed_title": parsed_title,
+        "raw_title": raw_title,
+    }
+
+
+def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
+    parsed_data = _parser(gallery)
     metadata = SeriesMetadata(
         status="ENDED",
         statusLock=True,
-        created=created_iso,
-        lastModified=created_iso,
-        title=parsed_title["main_title"],
+        created=parsed_data["created_iso"],
+        lastModified=parsed_data["created_iso"],
+        title=parsed_data["parsed_title"]["main_title"],
         titleLock=True,
-        titleSort=series_title,
+        titleSort=parsed_data["series_title"],
         titleSortLock=True,
-        summary=f"Extracted from nHentai tags. Uploaded on {created_iso}.",
+        summary=f"Extracted from nHentai tags. Uploaded on {parsed_data['created_iso']}.",
         summaryLock=True,
         readingDirection="RIGHT_TO_LEFT",
         readingDirectionLock=True,
@@ -109,11 +141,11 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
         publisherLock=True,
         ageRating=18,
         ageRatingLock=True,
-        language=lang_code,
+        language=parsed_data["lang_code"],
         languageLock=True,
         genres=["doujinshi"],
         genresLock=True,
-        tags=tags,
+        tags=parsed_data["tags"],
         tagsLock=True,
         totalBookCount=1,
         totalBookCountLock=True,
@@ -126,22 +158,22 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
     )
 
     books_metadata = BookMetadataAggregationDto(
-        authors=authors,
-        tags=tags,
-        releaseDate=release_date,
+        authors=parsed_data["authors"],
+        tags=parsed_data["tags"],
+        releaseDate=parsed_data["release_date"],
         summary="",
         summaryNumber="",
-        created=created_iso,
-        lastModified=created_iso,
+        created=parsed_data["created_iso"],
+        lastModified=parsed_data["created_iso"],
     )
 
     return SeriesDto(
         id=str(gallery["id"]),
         libraryId="virtual-nhentai-lib",
-        name=series_title,
-        created=created_iso,
-        lastModified=created_iso,
-        fileLastModified=created_iso,
+        name=parsed_data["series_title"],
+        created=parsed_data["created_iso"],
+        lastModified=parsed_data["created_iso"],
+        fileLastModified=parsed_data["created_iso"],
         booksCount=1,
         deleted=False,
         oneshot=True,
@@ -229,39 +261,16 @@ def list_item_to_series_dto(item: GalleryListItem) -> SeriesDto:
 
 
 def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatus) -> BookDto:
-    try:
-        created_dt = datetime.fromtimestamp(gallery["upload_date"], UTC)
-        created_iso = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        release_date = created_dt.strftime("%Y-%m-%d")
-    except Exception:
-        created_iso = "2024-06-01T00:00:00Z"
-        release_date = "2024-06-01"
-
-    tags_list = gallery.get("tags", [])
-    artists = [t["name"] for t in tags_list if t.get("type") == "artist"]
-    writers = [t["name"] for t in tags_list if t.get("type") == "group"]
-    tags = [t["name"] for t in tags_list if t.get("type") == "tag"]
-
-    authors: list[AuthorDto] = [{"name": artist, "role": "writer"} for artist in artists]
-    authors.extend({"name": writer, "role": "writer"} for writer in writers)
-
-    if not authors:
-        authors.append({"name": "Unknown", "role": "writer"})
-
-    title_dict = gallery.get("title", {})
-    raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
-    parsed_title = clean_and_parse_title(raw_title)
-    series_title = parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Gallery"
-
+    parsed_data = _parser(gallery)
     return BookDto(
         id=f"{gallery['id']}",
         seriesId=str(gallery["id"]),
-        seriesTitle=series_title,
+        seriesTitle=parsed_data["series_title"],
         name="Oneshot",
         number=1.0,
-        created=created_iso,
-        lastModified=created_iso,
-        fileLastModified=created_iso,
+        created=parsed_data["created_iso"],
+        lastModified=parsed_data["created_iso"],
+        fileLastModified=parsed_data["created_iso"],
         sizeBytes=0,
         size="0 B",
         media=MediaDto(
@@ -280,11 +289,11 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
             numberLock=True,
             numberSort=1.0,
             numberSortLock=True,
-            releaseDate=release_date,
+            releaseDate=parsed_data["release_date"],
             releaseDateLock=True,
-            authors=authors,
+            authors=parsed_data["authors"],
             authorsLock=True,
-            tags=tags,
+            tags=parsed_data["tags"],
             tagsLock=True,
         ),
     )
@@ -293,6 +302,8 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
 @router.get("/")
 async def get_series(
     search: str = "",
+    library_id: Annotated[list[str] | None, Query()] = None,
+    collection_id: Annotated[str | None, Query()] = None,
     page: int = 0,
     deleted: bool = False,
     sort: Annotated[list[str] | None, Query()] = None,
@@ -304,21 +315,56 @@ async def get_series(
     """facade for nHentai search/list, supporting dynamic query translation"""
     _client = NhentaiClientWithCache()
 
-    genre_list = genre or []
     tag_list = tag or []
     author_list = author or []
-
     query_parts: list[str] = []
+
+    search = search.strip()
     if search:
-        query_parts.append(search)
-    query_parts.extend(f'tag:"{g}"' for g in genre_list)
+        for match in re.finditer(TAGS_PARSE_REGEX, search, re.IGNORECASE | re.MULTILINE | re.DOTALL):
+            key: str = match.group(1).lower()
+            value: str = match.group(2).strip()
+            if key == "tag":
+                query_parts.append(f'tag:"{value}"')
+            elif key == "artist":
+                author_list.append(value)
+            elif key == "parody":
+                query_parts.append(f'parody:"{value}"')
+            elif key == "language":
+                query_parts.append(f'language:"{value}"')
+            elif key == "character":
+                query_parts.append(f'character:"{value}"')
+
+        extra_query = re.sub(TAGS_PARSE_REGEX, "", search, flags=re.IGNORECASE | re.MULTILINE | re.DOTALL)
+        extra_query = re.sub(r"\s+", " ", extra_query).strip()
+        if extra_query:
+            query_parts.append(extra_query)
+
+    # query_parts.extend(f'tag:"{g}"' for g in genre_list)
     query_parts.extend(f'tag:"{t}"' for t in tag_list)
     query_parts.extend(f'artist:"{a}"' for a in author_list)
+
+    sort_type = "date"
+    if "language" not in query_parts:
+        if library_id:
+            if len(library_id) == 1 and "," in library_id[0]:
+                library_id = library_id[0].split(",")
+
+            for lib_id in library_id:
+                lt, lv = lib_id.split("-", maxsplit=1)
+                if lt == "lang":
+                    query_parts.append(f'language:"{lv}"')
+                elif lt == "sort":
+                    sort_type = lv
+        # else:
+        #     query_parts.append('language:"english"')
 
     query_str = " ".join(query_parts)
 
     if query_str:
-        list_items = await _client.search(query_str, page + 1)
+        list_items = await _client.search(query_str, sort_type, page + 1)
+    elif sort_type != "date":
+        list_items = await _client.search(" ", sort_type, page + 1)
     else:
         list_items = await _client.get_homepage(page + 1)
 

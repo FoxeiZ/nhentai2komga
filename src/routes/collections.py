@@ -16,7 +16,18 @@ router = APIRouter(
 @router.get("/")
 def get_collections() -> PageWrapperDto[CollectionDto]:
     return PageWrapperDto[CollectionDto](
-        content=[],
+        content=[
+            # {
+            #     "createdDate": "2024-06-05T00:00:00Z",
+            #     "lastModifiedDate": "2024-06-05T00:00:00Z",
+            #     "id": lang,
+            #     "name": lang.title(),
+            #     "filtered": False,
+            #     "ordered": False,
+            #     "seriesIds": [],
+            # }
+            # for lang in ["english", "japanese", "chinese", "korean"]
+        ],
         empty=True,
         first=True,
         last=True,
