@@ -978,15 +978,17 @@ async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> File
     )
 
     if result == FileStatus.MISSING and gallery_path.exists() and gallery_path.is_dir():
-        expected_files = [
-            gallery_path / f"{img_idx}.{image['path'].split('.')[-1].lower()}"
-            for img_idx, image in enumerate(gallery_info.get("pages", []), start=1)
-        ]
+        img_dir = gallery_path / str(gallery_info["id"])
+        if img_dir.exists() and img_dir.is_dir():
+            expected_files = [
+                img_dir / f"{img_idx}.{image['path'].split('.')[-1].lower()}"
+                for img_idx, image in enumerate(gallery_info.get("pages", []), start=1)
+            ]
 
-        if any(f.exists() for f in expected_files):
-            return FileStatus.MISSING
-        elif all(f.exists() for f in expected_files):
-            return FileStatus.COMPLETED
+            if all(f.exists() for f in expected_files):
+                return FileStatus.COMPLETED
+            elif any(f.exists() for f in expected_files):
+                return FileStatus.MISSING
 
     elif (
         result == FileStatus.NOT_FOUND
