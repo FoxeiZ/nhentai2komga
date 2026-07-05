@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
 import os
 import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, ClassVar, override
 
 import anyio
+import dns.asyncquery
+import dns.message
+import dns.rdatatype
 import httpx
 from fastapi import HTTPException
 from httpx_retries import Retry, RetryTransport
@@ -27,6 +32,7 @@ from ..utils.singleton import Singleton
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from typing import Any
 
     from .._types.nhentai import (
         CdnConfigResponse,
@@ -40,6 +46,62 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def is_ip(host: str) -> bool:
+    """Check if the string is already a valid IP address to avoid loops."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+class DoHAsyncTransport(AsyncRateLimiterTransport):
+    DOH_URL = "https://1.1.1.1/dns-query"
+
+    _dns_cache: ClassVar[dict[str, tuple[str, float]]] = {}
+
+    async def handle_async_request(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        original_host = request.url.host
+        doh_host = httpx.URL(self.DOH_URL).host
+
+        if not (is_ip(original_host) or original_host == doh_host):
+            now = time.time()
+
+            if original_host in self._dns_cache:
+                ip, expires_at = self._dns_cache[original_host]
+                if now < expires_at:
+                    request.headers["Host"] = original_host
+                    request.extensions["sni_hostname"] = original_host
+                    request.url = request.url.copy_with(host=ip)
+                    return await super().handle_async_request(request, **kwargs)
+
+            with contextlib.suppress(Exception):
+                print("a")
+                query = dns.message.make_query(original_host, dns.rdatatype.A)
+                response = await dns.asyncquery.https(query, self.DOH_URL, timeout=2.0)
+
+                resolved_ip = None
+                record_ttl = 60.0
+
+                for section in response.answer:
+                    if section.rdtype == dns.rdatatype.A:
+                        record_ttl = float(getattr(section, "ttl", 60.0))
+                        for rr in section:
+                            resolved_ip = str(rr.address)
+                            break
+                    if resolved_ip:
+                        break
+
+                if resolved_ip:
+                    self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
+
+                    request.headers["Host"] = original_host
+                    request.extensions["sni_hostname"] = original_host
+                    request.url = request.url.copy_with(host=resolved_ip)
+
+        return await super().handle_async_request(request, **kwargs)
+
+
 class NhentaiClient(Singleton):
     BASE_URL = "https://nhentai.net"
 
@@ -50,7 +112,7 @@ class NhentaiClient(Singleton):
             limits=limits,
             headers={"User-Agent": f"nhentai2komga/{__version__} (https://github.com/FoxeiZ/nhentai2komga)"},
             transport=RetryTransport(
-                transport=AsyncRateLimiterTransport(limiter_factory.create_inmemory_limiter()),
+                transport=DoHAsyncTransport(limiter_factory.create_inmemory_limiter()),
                 retry=Retry(
                     total=3,
                     backoff_factor=1,
@@ -65,6 +127,7 @@ class NhentaiClient(Singleton):
 
         self._cdn_config: CdnConfigResponse | None = None
         self._cdn_config_updated_at: float = 0.0
+        self._cdn_lock = asyncio.Lock()
 
     def _get_auth_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -81,24 +144,40 @@ class NhentaiClient(Singleton):
         if self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
             return self._cdn_config
 
-        url = f"{self.BASE_URL}/api/v2/cdn"
-        headers = self._get_auth_headers()
-        try:
-            logger.info("fetching cdn configuration from %s", url)
-            response = await self._client.get(url, headers=headers, timeout=10)
-            if response.status_code == 200:
-                cdn_data: CdnConfigResponse = response.json()
-                self._cdn_config = cdn_data
-                self._cdn_config_updated_at = now
-                return cdn_data
-        except Exception as e:
-            logger.error("failed to fetch cdn config: %s", e)
+        async with self._cdn_lock:
+            if self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
+                return self._cdn_config
 
-        # fallback defaults
-        return {
-            "image_servers": ["i1.nhentai.net", "i2.nhentai.net", "i3.nhentai.net", "i4.nhentai.net", "i5.nhentai.net"],
-            "thumb_servers": ["t1.nhentai.net", "t2.nhentai.net", "t3.nhentai.net", "t4.nhentai.net", "t5.nhentai.net"],
-        }
+            url = f"{self.BASE_URL}/api/v2/cdn"
+            headers = self._get_auth_headers()
+            try:
+                logger.info("fetching cdn configuration from %s", url)
+                response = await self._client.get(url, headers=headers, timeout=10)
+                if response.status_code == 200:
+                    cdn_data: CdnConfigResponse = response.json()
+                    self._cdn_config = cdn_data
+                    self._cdn_config_updated_at = now
+                    return cdn_data
+            except Exception as e:
+                logger.error("failed to fetch cdn config: %s", e)
+
+            # fallback defaults
+            return {
+                "image_servers": [
+                    "i1.nhentai.net",
+                    "i2.nhentai.net",
+                    "i3.nhentai.net",
+                    "i4.nhentai.net",
+                    "i5.nhentai.net",
+                ],
+                "thumb_servers": [
+                    "t1.nhentai.net",
+                    "t2.nhentai.net",
+                    "t3.nhentai.net",
+                    "t4.nhentai.net",
+                    "t5.nhentai.net",
+                ],
+            }
 
     async def get_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
         url = f"{self.BASE_URL}/api/v2/galleries/{gallery_id}"
@@ -271,7 +350,33 @@ class NhentaiClientWithCache(NhentaiClient):
         self._database = DatabaseManager()
         self._cache = MetadataCacheManager()
         self._kv = KeyValueCacheManager()
-        self._running_tag_updates: dict[str, asyncio.Task[None]] = {}
+        self._running_tag_updates: set[str] = set()
+        self._tag_update_queue: asyncio.Queue[tuple[str, int, str, str]] = asyncio.Queue()
+        self._tag_worker_task: asyncio.Task[None] | None = None
+
+    def _start_tag_worker_if_needed(self) -> None:
+        if self._tag_worker_task is None or self._tag_worker_task.done():
+            self._tag_worker_task = asyncio.create_task(self._tag_queue_worker())
+
+    async def _tag_queue_worker(self) -> None:
+        try:
+            while True:
+                item = await self._tag_update_queue.get()
+                tag_type, start_page, is_running_key, last_page_key = item
+                try:
+                    await self._background_update_tags(
+                        tag_type,
+                        start_page=start_page,
+                        is_running_key=is_running_key,
+                        last_page_key=last_page_key,
+                    )
+                except Exception as e:
+                    logger.error("error in background tag update worker for type %s: %s", tag_type, e)
+                finally:
+                    self._running_tag_updates.discard(tag_type)
+                    self._tag_update_queue.task_done()
+        except asyncio.CancelledError:
+            pass
 
     @override
     async def get_cdn_config(self) -> CdnConfigResponse:
@@ -432,35 +537,16 @@ class NhentaiClientWithCache(NhentaiClient):
 
         # trigger background refresh if cache is expired or missing
         if (not last_updated_at or (time.time() - last_updated_at >= 3600)) and (
-            tag_type not in self._running_tag_updates or self._running_tag_updates[tag_type].done()
+            tag_type not in self._running_tag_updates
         ):
             is_running = self._kv.get(is_running_key, type="flag") == "true"
             last_page = int(self._kv.get(last_page_key, type="counter") or 0)  # type: ignore
-            if is_running:
-                if self._running_tag_updates.get(tag_type) and not self._running_tag_updates[tag_type].done():
-                    logger.info("tag update for type %s is already running in background", tag_type)
-                    return [t.to_json() for t in tags]
-                else:
-                    logger.info("resume tag update for type %s from last page %d", tag_type, last_page)
-                    task = asyncio.create_task(
-                        self._background_update_tags(
-                            tag_type,
-                            start_page=last_page + 1,
-                            is_running_key=is_running_key,
-                            last_page_key=last_page_key,
-                        )
-                    )
-            else:
-                task = asyncio.create_task(
-                    self._background_update_tags(
-                        tag_type,
-                        is_running_key=is_running_key,
-                        last_page_key=last_page_key,
-                    )
-                )
+            start_page = last_page + 1 if is_running else 1
 
-            task.add_done_callback(lambda _: self._running_tag_updates.pop(tag_type, None))
-            self._running_tag_updates[tag_type] = task
+            logger.info("enqueuing background tag update for type %s from page %d", tag_type, start_page)
+            self._running_tag_updates.add(tag_type)
+            self._tag_update_queue.put_nowait((tag_type, start_page, is_running_key, last_page_key))
+            self._start_tag_worker_if_needed()
 
         logger.info("fetched %d tags of type %s from SQLite database cache", len(tags), tag_type)
         return [t.to_json() for t in tags]

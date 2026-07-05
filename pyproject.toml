@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "beautifulsoup4>=4.14.3",
+    "dnspython[doh]>=2.8.0",
     "fastapi[standard]>=0.136.1",
     "httpx-retries>=0.5.0",
     "httpx[socks]>=0.28.1",
