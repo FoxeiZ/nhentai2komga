@@ -3,6 +3,10 @@ from fastapi.responses import StreamingResponse
 
 from .._types.komga import PageDto
 from ..client.nhentai import NhentaiClientWithCache
+from ..manga import GalleryScanner
+from ..utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 IMAGE_MIME_MAPPING = {
     "jpg": "image/jpeg",
@@ -66,6 +70,21 @@ async def get_book_page(
     _client = NhentaiClientWithCache()
 
     gallery_id = _get_gallery_id_from_book_id(book_id)
+
+    # check if CBZ exists
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if cbz_file:
+        try:
+            logger.info("serving page %d of book %s from local CBZ", page_number, book_id)
+            cbz_page = await cbz_file.read_page(page_number)
+
+            async def stream_cbz_page():
+                yield cbz_page.data
+
+            return StreamingResponse(stream_cbz_page(), media_type=cbz_page.mime)
+        except Exception as e:
+            logger.error("failed to read page %d from CBZ: %s", page_number, e)
+
     gallery = await _client.get_gallery(gallery_id)
     if not gallery:
         raise HTTPException(status_code=404, detail="Book not found")

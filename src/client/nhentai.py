@@ -14,6 +14,7 @@ import anyio
 import dns.asyncquery
 import dns.message
 import dns.rdatatype
+import dns.rdtypes.IN.A
 import httpx
 from fastapi import HTTPException
 from httpx_retries import Retry, RetryTransport
@@ -57,46 +58,57 @@ def is_ip(host: str) -> bool:
 
 class DoHAsyncTransport(AsyncRateLimiterTransport):
     DOH_URL = "https://1.1.1.1/dns-query"
+    DOH_HOST = httpx.URL(DOH_URL).host
 
     _dns_cache: ClassVar[dict[str, tuple[str, float]]] = {}
+    _dns_lock: ClassVar[dict[str, asyncio.Lock]] = {}
+
+    def _modify_request_for_doh(self, request: httpx.Request, original_host: str, resolved_ip: str) -> None:
+        request.headers["Host"] = original_host
+        request.extensions["sni_hostname"] = original_host
+        request.url = request.url.copy_with(host=resolved_ip)
 
     async def handle_async_request(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         original_host = request.url.host
-        doh_host = httpx.URL(self.DOH_URL).host
 
-        if not (is_ip(original_host) or original_host == doh_host):
+        if not (is_ip(original_host) or original_host == self.DOH_HOST):
+            if original_host not in self._dns_lock:
+                self._dns_lock[original_host] = asyncio.Lock()
+
             now = time.time()
+            lock = self._dns_lock[original_host]
 
+            await lock.acquire()
             if original_host in self._dns_cache:
+                logger.debug("found cached DNS entry for %s", original_host)
                 ip, expires_at = self._dns_cache[original_host]
                 if now < expires_at:
-                    request.headers["Host"] = original_host
-                    request.extensions["sni_hostname"] = original_host
-                    request.url = request.url.copy_with(host=ip)
+                    lock.release()
+                    self._modify_request_for_doh(request, original_host, ip)
                     return await super().handle_async_request(request, **kwargs)
+            lock.release()
 
-            with contextlib.suppress(Exception):
-                query = dns.message.make_query(original_host, dns.rdatatype.A)
-                response = await dns.asyncquery.https(query, self.DOH_URL, timeout=2.0)
+            async with lock:
+                logger.info("resolving DNS for %s via DoH", original_host)
+                with contextlib.suppress(Exception):
+                    query = dns.message.make_query(original_host, dns.rdatatype.A)
+                    response = await dns.asyncquery.https(query, self.DOH_URL, timeout=2.0)
+                    resolved_ip = None
+                    record_ttl = 60.0
 
-                resolved_ip = None
-                record_ttl = 60.0
-
-                for section in response.answer:
-                    if section.rdtype == dns.rdatatype.A:
-                        record_ttl = float(getattr(section, "ttl", 60.0))
-                        for rr in section:
-                            resolved_ip = str(rr.address)
+                    for section in response.answer:
+                        if section.rdtype == dns.rdatatype.A:
+                            record_ttl = float(getattr(section, "ttl", 60.0))
+                            for rr in section:  # type: ignore
+                                if isinstance(rr, dns.rdtypes.IN.A.A):
+                                    resolved_ip = str(rr.address)
+                                break
+                        if resolved_ip:
                             break
+
                     if resolved_ip:
-                        break
-
-                if resolved_ip:
-                    self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
-
-                    request.headers["Host"] = original_host
-                    request.extensions["sni_hostname"] = original_host
-                    request.url = request.url.copy_with(host=resolved_ip)
+                        self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
+                        self._modify_request_for_doh(request, original_host, resolved_ip)
 
         return await super().handle_async_request(request, **kwargs)
 

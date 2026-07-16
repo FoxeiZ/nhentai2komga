@@ -1,6 +1,7 @@
 # pyright: reportPrivateUsage=false
 import asyncio
 import contextlib
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +12,7 @@ from src.app import app
 from src.client.nhentai import NhentaiClient, NhentaiClientWithCache
 from src.config import Config
 from src.db import DatabaseManager
-from src.utils.cache import MetadataCacheManager
+from src.utils.cache import KeyValueCacheManager, MetadataCacheManager
 
 db_manager = DatabaseManager()
 db_manager._filepath = "test_db.db"
@@ -27,111 +28,147 @@ client = TestClient(app)
 
 print("Starting route endpoint smoke tests...")
 
-# 1. test cold cache genres fallback
+# wrap all smoke tests to mock out the background tag updater task
 with patch.object(
-    NhentaiClient,
-    "get_tags_by_type",
+    NhentaiClientWithCache,
+    "_background_update_tags",
     new_callable=AsyncMock,
-) as mock_get_tags:
-    mock_get_tags.return_value = [
-        {
-            "id": 1,
-            "type": "category",
-            "name": "doujinshi",
-            "slug": "doujinshi",
-            "url": "/category/doujinshi/",
-            "count": 100,
-        },
-        {"id": 2, "type": "category", "name": "manga", "slug": "manga", "url": "/category/manga/", "count": 50},
-    ]
+) as mock_bg:
+    # 1. test cold cache genres fallback
+    with patch.object(
+        NhentaiClient,
+        "get_tags_by_type",
+        new_callable=AsyncMock,
+    ) as mock_get_tags:
+        mock_get_tags.return_value = {
+            "result": [
+                {
+                    "id": 1,
+                    "type": "category",
+                    "name": "doujinshi",
+                    "slug": "doujinshi",
+                    "url": "/category/doujinshi/",
+                    "count": 300,
+                },
+                {
+                    "id": 2,
+                    "type": "category",
+                    "name": "manga",
+                    "slug": "manga",
+                    "url": "/category/manga/",
+                    "count": 250,
+                },
+            ],
+            "num_pages": 1,
+            "total": 2,
+        }
 
-    response = client.get("/api/v1/genres")
-    print(f"Cold GET /api/v1/genres status: {response.status_code}")
-    print(f"Response: {response.json()}")
-    assert response.status_code == 200
-    assert set(response.json()) == {"doujinshi", "manga"}
-    mock_get_tags.assert_called_once_with("category", 1, 50, 5, "name")
+        response = client.get("/api/v1/genres")
+        print(f"Cold GET /api/v1/genres status: {response.status_code}")
+        print(f"Response: {response.json()}")
+        assert response.status_code == 200
+        assert set(response.json()) == {"doujinshi", "manga"}
+        mock_get_tags.assert_called_once_with("category", page=1, per_page=100, sort="popular")
 
-# 2. test cached genres (no api call)
-with patch.object(
-    NhentaiClient,
-    "get_tags_by_type",
-    new_callable=AsyncMock,
-) as mock_get_tags:
-    response = client.get("/api/v1/genres")
-    print(f"Cached GET /api/v1/genres status: {response.status_code}")
-    print(f"Response: {response.json()}")
-    assert response.status_code == 200
-    assert set(response.json()) == {"doujinshi", "manga"}
-    mock_get_tags.assert_not_called()
+    # 2. test cached genres (no api call)
+    with patch.object(
+        NhentaiClient,
+        "get_tags_by_type",
+        new_callable=AsyncMock,
+    ) as mock_get_tags:
+        response = client.get("/api/v1/genres")
+        print(f"Cached GET /api/v1/genres status: {response.status_code}")
+        print(f"Response: {response.json()}")
+        assert response.status_code == 200
+        assert set(response.json()) == {"doujinshi", "manga"}
+        mock_get_tags.assert_not_called()
 
-# 3. test cold cache publishers fallback
-with patch.object(
-    NhentaiClient,
-    "get_tags_by_type",
-    new_callable=AsyncMock,
-) as mock_get_tags:
-    mock_get_tags.return_value = [
-        {
-            "id": 10,
-            "type": "group",
-            "name": "alice books",
-            "slug": "alice-books",
-            "url": "/group/alice-books/",
-            "count": 5,
-        },
-    ]
+    # 3. test cold cache publishers fallback
+    with patch.object(
+        NhentaiClient,
+        "get_tags_by_type",
+        new_callable=AsyncMock,
+    ) as mock_get_tags:
+        mock_get_tags.return_value = {
+            "result": [
+                {
+                    "id": 10,
+                    "type": "group",
+                    "name": "alice books",
+                    "slug": "alice-books",
+                    "url": "/group/alice-books/",
+                    "count": 250,
+                },
+            ],
+            "num_pages": 1,
+            "total": 1,
+        }
 
-    response = client.get("/api/v1/publishers")
-    print(f"Cold GET /api/v1/publishers status: {response.status_code}")
-    print(f"Response: {response.json()}")
-    assert response.status_code == 200
-    assert response.json() == ["alice books"]
-    mock_get_tags.assert_called_once_with("group", 1, 50, 5, "name")
+        response = client.get("/api/v1/publishers")
+        print(f"Cold GET /api/v1/publishers status: {response.status_code}")
+        print(f"Response: {response.json()}")
+        assert response.status_code == 200
+        assert response.json() == ["alice books"]
+        mock_get_tags.assert_called_once_with("group", page=1, per_page=100, sort="popular")
 
-# 4. test tags endpoint
-with patch.object(
-    NhentaiClient,
-    "get_tags_by_type",
-    new_callable=AsyncMock,
-) as mock_get_tags:
-    mock_get_tags.return_value = [
-        {
-            "id": 100,
-            "type": "tag",
-            "name": "sole female",
-            "slug": "sole-female",
-            "url": "/tag/sole-female/",
-            "count": 1000,
-        },
-    ]
+    # 4. test tags endpoint
+    with patch.object(
+        NhentaiClient,
+        "get_tags_by_type",
+        new_callable=AsyncMock,
+    ) as mock_get_tags:
+        mock_get_tags.return_value = {
+            "result": [
+                {
+                    "id": 100,
+                    "type": "tag",
+                    "name": "sole female",
+                    "slug": "sole-female",
+                    "url": "/tag/sole-female/",
+                    "count": 1000,
+                },
+            ],
+            "num_pages": 1,
+            "total": 1,
+        }
 
-    response = client.get("/api/v1/tags")
-    print(f"GET /api/v1/tags status: {response.status_code}")
-    print(f"Response: {response.json()}")
-    assert response.status_code == 200
-    assert response.json() == ["sole female"]
-    mock_get_tags.assert_called_once_with("tag", 1, 50, 5, "name")
+        response = client.get("/api/v1/tags")
+        print(f"GET /api/v1/tags status: {response.status_code}")
+        print(f"Response: {response.json()}")
+        assert response.status_code == 200
+        assert response.json() == ["sole female"]
+        mock_get_tags.assert_called_once_with("tag", page=1, per_page=100, sort="popular")
 
-# 5. test authors endpoints
-with patch.object(
-    NhentaiClient,
-    "get_tags_by_type",
-    new_callable=AsyncMock,
-) as mock_get_tags:
-    mock_get_tags.return_value = [
-        {"id": 50, "type": "artist", "name": "shindol", "slug": "shindol", "url": "/artist/shindol/", "count": 12},
-    ]
+    # 5. test authors endpoints
+    with patch.object(
+        NhentaiClient,
+        "get_tags_by_type",
+        new_callable=AsyncMock,
+    ) as mock_get_tags:
+        mock_get_tags.return_value = {
+            "result": [
+                {
+                    "id": 50,
+                    "type": "artist",
+                    "name": "shindol",
+                    "slug": "shindol",
+                    "url": "/artist/shindol/",
+                    "count": 12,
+                },
+            ],
+            "num_pages": 1,
+            "total": 1,
+        }
 
-    response = client.get("/api/v1/authors")
-    print(f"GET /api/v1/authors status: {response.status_code}")
-    print(f"Response: {response.json()}")
-    assert response.status_code == 200
-    assert response.json() == [{"name": "shindol", "role": "writer"}]
+        response = client.get("/api/v1/authors")
+        print(f"GET /api/v1/authors status: {response.status_code}")
+        print(f"Response: {response.json()}")
+        assert response.status_code == 200
+        assert response.json() == [{"name": "shindol", "role": "writer"}]
 
-    response_names = client.get("/api/v1/authors/names")
-    print(f"GET /api/v1/authors/names response: {response_names.json()}")
-    assert response_names.json() == ["shindol"]
+        response_names = client.get("/api/v1/authors/names")
+        print(f"GET /api/v1/authors/names response: {response_names.json()}")
+        assert response_names.json() == ["shindol"]
 
 # 6. test collections endpoint
 response = client.get("/api/v1/collections/123/series")
@@ -231,7 +268,46 @@ async def test_harvesting():
         print("Successfully verified SQLite database transparent cache hit!")
 
 
+def test_kv_cache():
+    print("Testing KeyValueCacheManager with -1 and None TTLs...")
+
+    kv = KeyValueCacheManager()
+
+    # put with ttl=-1 (permanent)
+    kv.put("permanent_neg_one", "val1", ttl=-1)
+
+    # put with ttl=None (permanent)
+    kv.put("permanent_none", "val2", ttl=None)
+
+    # put with short ttl (expiring)
+    kv.put("expiring_soon", "val3", ttl=0.1)
+
+    # verify initially all are present
+    assert kv.get("permanent_neg_one") == "val1"
+    assert kv.get("permanent_none") == "val2"
+    assert kv.get("expiring_soon") == "val3"
+
+    # wait/simulate time passing
+    with patch("time.time", return_value=time.time() + 10.0):
+        # permanent_neg_one and permanent_none should not be expired
+        assert kv.get("permanent_neg_one") == "val1"
+        assert kv.get("permanent_none") == "val2"
+        # expiring_soon should be expired
+        assert kv.get("expiring_soon") is None
+
+        # discard_expired should remove expiring_soon but keep permanent entries
+        kv.discard_expired()
+
+    # verify permanent ones still exist in database, expired one is discarded
+    assert kv.get("permanent_neg_one") == "val1"
+    assert kv.get("permanent_none") == "val2"
+
+    print("Successfully verified KeyValueCacheManager -1 and None TTL support!")
+
+
+test_kv_cache()
 asyncio.run(test_harvesting())
+
 
 # Clean up
 db_path = Path(Config.database_path)

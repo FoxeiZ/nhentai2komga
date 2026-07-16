@@ -235,16 +235,15 @@ class GalleryCbzFile:
         return self._thumbnail_dir
 
     async def get_thumbnail(self) -> Path:
-        """Get the thumbnail image path."""
-        if self._thumbnail is None:
-            thumb = next(self.thumbnail_dir.glob(f"{self.id}.*"), None)
-            if thumb is None:
-                thumb = await self._extract_thumbnail()
-            self._thumbnail = thumb
-        return self._thumbnail
+        """Get or extract the thumbnail image path."""
+        thumbnail = self.thumbnail
+        if not thumbnail.exists():
+            self._thumbnail = await self._extract_thumbnail()
+        return self._thumbnail or thumbnail
 
     @property
     def thumbnail(self) -> Path:
+        """Get the thumbnail image path."""
         if self._thumbnail is not None:
             return self._thumbnail
 
@@ -960,15 +959,11 @@ async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> File
     gallery_title = clean_and_parse_title(raw_title)
 
     languages = [
-        t["name"]
-        for t in gallery_info.get("tags", [])
-        if t.get("type") == "language" and t.get("name") != "translated"
+        t["name"] for t in gallery_info.get("tags", []) if t.get("type") == "language" and t.get("name") != "translated"
     ]
     gallery_language = languages[0] if languages else "english"
 
-    gallery_path = await make_gallery_path(
-        gallery_title=gallery_title, gallery_language=gallery_language
-    )
+    gallery_path = await make_gallery_path(gallery_title=gallery_title, gallery_language=gallery_language)
 
     result = await _check_file_status(
         gallery_info["id"],

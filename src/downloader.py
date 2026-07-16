@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import zipfile
 from asyncio import Lock as AsyncLock
 from asyncio import Semaphore
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .client.nhentai import NhentaiClient
+from .config import Config
 from .enums import DownloadStatus, FileStatus
 from .manga import (
     SUPPORTED_IMAGE_TYPES,
@@ -22,7 +25,6 @@ from .utils.xml import XMLIOWriter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-    from pathlib import Path
     from typing import Any
 
     from ._types.nhentai import GalleryDetailResponse
@@ -190,6 +192,16 @@ class DownloadPool(Singleton):
                 logger.debug("image already exists: %s", path)
                 await self._on_download_image_complete(gallery_id)
                 return
+
+            cache_file = Path(Config.cache_path) / "galleries" / str(gallery_id) / f"{page_number}.{ext}"
+            if await asyncio.to_thread(cache_file.exists):
+                try:
+                    logger.info("utilizing cached image for gallery %d page %d", gallery_id, page_number)
+                    await asyncio.to_thread(shutil.copy2, cache_file, path)
+                    await self._on_download_image_complete(gallery_id)
+                    return
+                except Exception as e:
+                    logger.error("failed to copy image from cache: %s", e)
 
             try:
                 client = NhentaiClient()
