@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import ipaddress
 import os
 import time
@@ -57,11 +56,29 @@ def is_ip(host: str) -> bool:
 
 
 class DoHAsyncTransport(AsyncRateLimiterTransport):
+    DOH_URL_LIST: ClassVar[list[str]] = [
+        "https://1.1.1.1/dns-query",
+        "https://dns.google/dns-query",
+        "https://dns.quad9.net/dns-query",
+    ]
+    DOH_HOST_LIST: ClassVar[list[str]] = [httpx.URL(url).host for url in DOH_URL_LIST]
     DOH_URL = "https://1.1.1.1/dns-query"
     DOH_HOST = httpx.URL(DOH_URL).host
 
-    _dns_cache: ClassVar[dict[str, tuple[str, float]]] = {}
+    DNS_CACHE_TTL = 60.0  # seconds, default TTL if not provided by DNS response
+    DNS_NEGATIVE_CACHE_TTL = 15.0
+
+    _dns_cache: ClassVar[dict[str, tuple[str | None, float]]] = {}
+    # we probably don't need to clean up the locks,
+    # since the number of unique hosts is likely to be limited (those that related to nhentai.net and its CDNs)
     _dns_lock: ClassVar[dict[str, asyncio.Lock]] = {}
+    _http_client: ClassVar[httpx.AsyncClient | None] = None
+
+    @classmethod
+    def get_http_client(cls) -> httpx.AsyncClient:
+        if cls._http_client is None:
+            cls._http_client = httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=5, max_connections=10))
+        return cls._http_client
 
     def _modify_request_for_doh(self, request: httpx.Request, original_host: str, resolved_ip: str) -> None:
         request.headers["Host"] = original_host
@@ -72,43 +89,65 @@ class DoHAsyncTransport(AsyncRateLimiterTransport):
         original_host = request.url.host
 
         if not (is_ip(original_host) or original_host == self.DOH_HOST):
-            if original_host not in self._dns_lock:
-                self._dns_lock[original_host] = asyncio.Lock()
-
+            # check cache without lock first
             now = time.time()
-            lock = self._dns_lock[original_host]
-
-            await lock.acquire()
             if original_host in self._dns_cache:
-                logger.debug("found cached DNS entry for %s", original_host)
                 ip, expires_at = self._dns_cache[original_host]
                 if now < expires_at:
-                    lock.release()
-                    self._modify_request_for_doh(request, original_host, ip)
+                    if ip is not None:
+                        logger.debug("found cached DNS entry for %s: %s", original_host, ip)
+                        self._modify_request_for_doh(request, original_host, ip)
+                    else:
+                        logger.debug(
+                            "found cached negative DNS entry for %s, falling back to system DNS", original_host
+                        )
                     return await super().handle_async_request(request, **kwargs)
-            lock.release()
+
+            if original_host not in self._dns_lock:
+                self._dns_lock[original_host] = asyncio.Lock()
+            lock = self._dns_lock[original_host]
 
             async with lock:
+                # double-check cache after acquiring lock
+                now = time.time()
+                if original_host in self._dns_cache:
+                    ip, expires_at = self._dns_cache[original_host]
+                    if now < expires_at:
+                        if ip is not None:
+                            self._modify_request_for_doh(request, original_host, ip)
+                        return await super().handle_async_request(request, **kwargs)
+
                 logger.info("resolving DNS for %s via DoH", original_host)
-                with contextlib.suppress(Exception):
+                resolved_ip = None
+                record_ttl = self.DNS_CACHE_TTL
+
+                try:
                     query = dns.message.make_query(original_host, dns.rdatatype.A)
-                    response = await dns.asyncquery.https(query, self.DOH_URL, timeout=2.0)
-                    resolved_ip = None
-                    record_ttl = 60.0
+                    client = self.get_http_client()
+                    response = await dns.asyncquery.https(query, self.DOH_URL, client=client, timeout=2.0)
 
                     for section in response.answer:
                         if section.rdtype == dns.rdatatype.A:
-                            record_ttl = float(getattr(section, "ttl", 60.0))
+                            record_ttl = float(getattr(section, "ttl", self.DNS_CACHE_TTL))
                             for rr in section:  # type: ignore
                                 if isinstance(rr, dns.rdtypes.IN.A.A):
                                     resolved_ip = str(rr.address)
-                                break
+                                    break
                         if resolved_ip:
                             break
+                except Exception as e:
+                    logger.warning("DoH resolution failed for %s: %s", original_host, e)
 
-                    if resolved_ip:
-                        self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
-                        self._modify_request_for_doh(request, original_host, resolved_ip)
+                if resolved_ip:
+                    self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
+                    self._modify_request_for_doh(request, original_host, resolved_ip)
+                else:
+                    logger.info(
+                        "DoH resolution yielded no results for %s. Caching negative result for %d seconds.",
+                        original_host,
+                        int(self.DNS_NEGATIVE_CACHE_TTL),
+                    )
+                    self._dns_cache[original_host] = (None, now + self.DNS_NEGATIVE_CACHE_TTL)
 
         return await super().handle_async_request(request, **kwargs)
 
