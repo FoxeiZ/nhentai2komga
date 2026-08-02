@@ -1,18 +1,20 @@
 from __future__ import annotations
 
-import threading
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Engine, event
-from sqlmodel import Session, SQLModel, create_engine
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from .config import Config
+from .utils.logger import get_logger
 from .utils.singleton import Singleton
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import AsyncGenerator
     from sqlite3 import Connection
 
     from sqlalchemy.pool import ConnectionPoolEntry
@@ -21,58 +23,73 @@ if TYPE_CHECKING:
 class DatabaseManager(Singleton):
     """Singleton class to manage the database connection and sessions."""
 
-    _engine: Engine | None = None
+    _engine: AsyncEngine | None = None
 
     def __init__(self) -> None:
         super().__init__()
-        self._lock = threading.RLock()
+        self._logger = get_logger("DatabaseManager")
         self._filepath = Config.database_path
         Path(self._filepath).parent.mkdir(parents=True, exist_ok=True)
-        self._engine = create_engine(
-            f"sqlite:///{self._filepath}",
+        self._engine = self._build_engine()
+
+    def _build_engine(self) -> AsyncEngine:
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{self._filepath}",
             echo=False,
             connect_args={
                 "check_same_thread": False,
                 "timeout": 10,
             },
         )
-        event.listen(self._engine, "connect", self._pragma_params)
-        self.create_tables()
+        event.listen(engine, "connect", self._on_connect)
+        return engine
 
-    @staticmethod
-    def _pragma_params(dbapi_connection: Connection, _connection_record: ConnectionPoolEntry) -> None:
+    def _on_connect(self, dbapi_connection: Connection, _connection_record: ConnectionPoolEntry) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA busy_timeout=5000;")
         cursor.close()
 
-    def get_lock(self) -> threading.RLock:
-        return self._lock
+    async def ensure_initialized(self) -> None:
+        if self._engine is None:
+            self._engine = self._build_engine()
+        await self.create_tables()
 
-    def get_session(self) -> Session:
-        """get a new database session, make sure to close it after use"""
+    def get_session(self) -> AsyncSession:
         if self._engine is None:
             raise RuntimeError("Database engine is not initialized.")
-        return Session(self._engine)
+        return AsyncSession(self._engine)
 
-    @contextmanager
-    def session_scope(self) -> Generator[Session]:
-        """thread-safe context manager for database sessions"""
+    @asynccontextmanager
+    async def session_scope(self) -> AsyncGenerator[AsyncSession, None]:
         if self._engine is None:
             raise RuntimeError("Database engine is not initialized.")
-        with Session(self._engine) as session:
-            yield session
 
-    def create_tables(self) -> None:
-        with self._lock:
-            if self._engine is None:
-                raise RuntimeError("Database engine is not initialized.")
-            SQLModel.metadata.create_all(self._engine)
+        async with self.get_session() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                self._logger.exception("Session rollback due to exception.")
+                raise
 
-    def close(self) -> None:
-        with self._lock:
-            if self._engine is not None:
-                self._engine.dispose()
-                self._engine = None
+    async def create_tables(self) -> None:
+        if self._engine is None:
+            raise RuntimeError("Database engine is not initialized.")
 
+        async with self._engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+
+    async def close(self) -> None:
+        if self._engine is not None:
+            await self._engine.dispose()
+            self._engine = None
+
+    async def __aenter__(self) -> DatabaseManager:
+        await self.ensure_initialized()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        await self.close()

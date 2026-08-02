@@ -88,7 +88,7 @@ class DoHAsyncTransport(AsyncRateLimiterTransport):
     async def handle_async_request(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         original_host = request.url.host
 
-        if not (is_ip(original_host) or original_host == self.DOH_HOST):
+        if not (is_ip(original_host) or original_host in self.DOH_HOST_LIST):
             # check cache without lock first
             now = time.time()
             if original_host in self._dns_cache:
@@ -121,22 +121,26 @@ class DoHAsyncTransport(AsyncRateLimiterTransport):
                 resolved_ip = None
                 record_ttl = self.DNS_CACHE_TTL
 
-                try:
-                    query = dns.message.make_query(original_host, dns.rdatatype.A)
-                    client = self.get_http_client()
-                    response = await dns.asyncquery.https(query, self.DOH_URL, client=client, timeout=2.0)
+                for doh_url in self.DOH_URL_LIST:
+                    try:
+                        query = dns.message.make_query(original_host, dns.rdatatype.A)
+                        client = self.get_http_client()
+                        response = await dns.asyncquery.https(query, doh_url, client=client, timeout=2.0)
 
-                    for section in response.answer:
-                        if section.rdtype == dns.rdatatype.A:
-                            record_ttl = float(getattr(section, "ttl", self.DNS_CACHE_TTL))
-                            for rr in section:  # type: ignore
-                                if isinstance(rr, dns.rdtypes.IN.A.A):
-                                    resolved_ip = str(rr.address)
-                                    break
-                        if resolved_ip:
-                            break
-                except Exception as e:
-                    logger.warning("DoH resolution failed for %s: %s", original_host, e)
+                        for section in response.answer:
+                            if section.rdtype == dns.rdatatype.A:
+                                record_ttl = float(getattr(section, "ttl", self.DNS_CACHE_TTL))
+                                for rr in section:  # type: ignore
+                                    if isinstance(rr, dns.rdtypes.IN.A.A):
+                                        resolved_ip = str(rr.address)
+                                        break
+                            if resolved_ip:
+                                break
+                    except Exception as e:
+                        logger.warning("DoH resolution via %s failed for %s: %s", doh_url, original_host, e)
+
+                    if resolved_ip:
+                        break
 
                 if resolved_ip:
                     self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
@@ -148,6 +152,8 @@ class DoHAsyncTransport(AsyncRateLimiterTransport):
                         int(self.DNS_NEGATIVE_CACHE_TTL),
                     )
                     self._dns_cache[original_host] = (None, now + self.DNS_NEGATIVE_CACHE_TTL)
+
+                self._dns_lock.pop(original_host, None)
 
         return await super().handle_async_request(request, **kwargs)
 
@@ -296,6 +302,7 @@ class NhentaiClient(Singleton):
             return response.json()
         except Exception as e:
             logger.error("error fetching tags by type: %s", e)
+            return None
 
     async def search_tags(self, query: str, tag_type: str | None = None, limit: int = 10) -> list[TagResponse]:
         url = f"{self.BASE_URL}/api/v2/tags/search"
@@ -549,16 +556,19 @@ class NhentaiClientWithCache(NhentaiClient):
         }
         tag_cls = _map.get(tag_type, Tag)
 
-        # query SQLite database cache first
-        with self._database.session_scope() as session:
-            # fmt: off
-            smtm = (
-                select(tag_cls)
-                .where(tag_cls.count >= minimum_count)
-                .order_by(desc(tag_cls.count))
-            )
-            # fmt: on
-            tags = session.exec(smtm).all()
+        async def _fetch_tags_from_db() -> list[Any]:
+            async with self._database.session_scope() as session:
+                # fmt: off
+                smtm = (
+                    select(tag_cls)
+                    .where(tag_cls.count >= minimum_count)
+                    .order_by(desc(tag_cls.count))
+                )
+                # fmt: on
+                res = await session.exec(smtm)
+                return list(res.all())
+
+        tags = await _fetch_tags_from_db()
 
         _prefix_ = f"tags_{tag_type}"
         is_running_key = f"{_prefix_}_update_running"
@@ -580,8 +590,7 @@ class NhentaiClientWithCache(NhentaiClient):
                 if data:
                     results = data.get("result", [])
                     self._cache._save_tags(results, tag_type)
-                    with self._database.session_scope() as session:
-                        tags = session.exec(smtm).all()
+                    tags = await _fetch_tags_from_db()
             except Exception as e:
                 logger.error("failed to fetch page 1 synchronously for type %s: %s", tag_type, e)
 

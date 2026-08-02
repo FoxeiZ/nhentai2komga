@@ -17,9 +17,9 @@ from .manga import (
     SUPPORTED_IMAGE_TYPES,
     check_file_status_gallery,
     clean_and_parse_title,
-    get_logger,
     make_gallery_path,
 )
+from .utils.logger import get_logger
 from .utils.singleton import Singleton
 from .utils.xml import XMLIOWriter
 

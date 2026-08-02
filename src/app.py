@@ -1,9 +1,22 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 
+from .__about__ import __version__
+from .db import DatabaseManager
 from .routes import include_all_routes
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db = DatabaseManager()
+    await db.ensure_initialized()
+    yield
+    await db.close()
+
+
+app = FastAPI(lifespan=lifespan, title="nhentai2komga", version=__version__)
 
 
 @app.get("/series/{series_id}", response_class=RedirectResponse)
