@@ -5,10 +5,12 @@ import shutil
 import zipfile
 from asyncio import Lock as AsyncLock
 from asyncio import Semaphore
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import anyio
 
 from .client.nhentai import NhentaiClient
 from .config import Config
@@ -203,20 +205,30 @@ class DownloadPool(Singleton):
                 except Exception as e:
                     logger.error("failed to copy image from cache: %s", e)
 
+            tmp_path = path.with_suffix(path.suffix + ".tmp")
             try:
                 client = NhentaiClient()
                 page_path = f"galleries/{media_id}/{page_number}.{ext}"
-                chunks: list[bytes] = [chunk async for chunk in client.get_page_image_stream(page_path)]
+                written_bytes = 0
 
-                if chunks:
-                    data = b"".join(chunks)
-                    await asyncio.to_thread(path.write_bytes, data)
+                async with await anyio.open_file(tmp_path, "wb") as f:
+                    async for chunk in client.get_page_image_stream(page_path):
+                        await f.write(chunk)
+                        written_bytes += len(chunk)
+
+                if written_bytes > 0:
+                    await anyio.Path(tmp_path).rename(path)
                     logger.debug("successfully downloaded page %d for gallery %d", page_number, gallery_id)
                     await self._on_download_image_complete(gallery_id)
                     return
                 else:
+                    if await anyio.Path(tmp_path).exists():
+                        await anyio.Path(tmp_path).unlink()
                     raise Exception("received empty image stream")
             except Exception as e:
+                if await anyio.Path(tmp_path).exists():
+                    with suppress(Exception):
+                        await anyio.Path(tmp_path).unlink()
                 await self._on_download_image_error(gallery_id, e)
 
     async def _update_progress_and_task(
@@ -251,12 +263,12 @@ class DownloadPool(Singleton):
 
     def _sync_save_cbz(self, info: GalleryDetailResponse, gallery_path: Path, remove_images: bool = True):
         if not gallery_path.exists():
-            logger.error("Gallery path does not exist: %s", gallery_path)
+            logger.error("gallery path does not exist: %s", gallery_path)
             return
 
         file_path = gallery_path / f"{info['id']}.cbz"
         if file_path.exists():
-            logger.info("CBZ file already exists: %s", file_path)
+            logger.info("cbz file already exists: %s", file_path)
             return
 
         img_dir = gallery_path / str(info["id"])
@@ -278,7 +290,7 @@ class DownloadPool(Singleton):
             raise
 
         if remove_images:
-            logger.info("Removing images after conversion to CBZ.")
+            logger.info("removing images after conversion to cbz")
             for img_file in img_dir.iterdir():
                 if img_file.is_file():
                     img_file.unlink()
@@ -305,21 +317,8 @@ class DownloadPool(Singleton):
         await scan_callback()
 
     async def add(self, info: GalleryDetailResponse):
-        """Submit a download task for the given gallery information."""
+        """submit a download task for the given gallery information"""
         gallery_id = info["id"]
-
-        file_status = await check_file_status_gallery(gallery_info=info)
-        if file_status == FileStatus.CONVERTED:
-            logger.info(
-                "gallery ID %d is already converted to CBZ, skipping download",
-                gallery_id,
-            )
-            return
-
-        if file_status == FileStatus.COMPLETED:
-            logger.info("gallery ID %d is already downloaded, converting to CBZ", gallery_id)
-            await self.save_cbz(info)
-            return
 
         async with self._lock:
             if gallery_id in self._progress:
@@ -327,6 +326,19 @@ class DownloadPool(Singleton):
                     "gallery ID %d is already being downloaded, skipping submission",
                     gallery_id,
                 )
+                return
+
+            file_status = await check_file_status_gallery(gallery_info=info)
+            if file_status == FileStatus.CONVERTED:
+                logger.info(
+                    "gallery ID %d is already converted to CBZ, skipping download",
+                    gallery_id,
+                )
+                return
+
+            if file_status == FileStatus.COMPLETED:
+                logger.info("gallery ID %d is already downloaded, converting to CBZ", gallery_id)
+                await self.save_cbz(info)
                 return
 
             title_dict = info.get("title", {})
