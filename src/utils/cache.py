@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlparse
 
-from sqlmodel import Session, select
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
 
 from ..config import Config
 from ..db import DatabaseManager
@@ -34,6 +35,8 @@ from ..utils.logger import get_logger
 from .singleton import Singleton
 
 if TYPE_CHECKING:
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
     from .._types.nhentai import CoverInfo, GalleryDetailResponse, GalleryTitle, PageInfo, TagResponse
     from ..models.tag import TagBase
 
@@ -201,7 +204,7 @@ class KeyValueCacheManager(Singleton):
         super().__init__()
         self._database = DatabaseManager()
 
-    def put(
+    async def put(
         self,
         key: str,
         value: str | Mapping[Any, Any] | Sequence[Any],
@@ -214,9 +217,9 @@ class KeyValueCacheManager(Singleton):
                 type = "json"
 
         _refresh = False
-        with self._database.session_scope() as session:
+        async with self._database.session_scope() as session:
             stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
-            cache_entry = session.exec(stmt).first()
+            cache_entry = (await session.exec(stmt)).first()
             if cache_entry:
                 if cache_entry.type != type:
                     logger.warning(
@@ -240,14 +243,16 @@ class KeyValueCacheManager(Singleton):
                 )
                 session.add(entry)
 
-            session.commit()
+            await session.commit()
             if _refresh and cache_entry:
-                session.refresh(cache_entry)
+                await session.refresh(cache_entry)
 
-    def get(self, key: str, type: str = "generic", check_ttl: bool = True) -> str | dict[Any, Any] | list[Any] | None:
-        with self._database.session_scope() as session:
+    async def get(
+        self, key: str, type: str = "generic", check_ttl: bool = True
+    ) -> str | dict[Any, Any] | list[Any] | None:
+        async with self._database.session_scope() as session:
             stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
-            cache_entry = session.exec(stmt).first()
+            cache_entry = (await session.exec(stmt)).first()
             if not cache_entry:
                 return None
             if check_ttl:
@@ -274,26 +279,26 @@ class KeyValueCacheManager(Singleton):
                     logger.warning("failed to decode json cache entry %s of type %s", key, type)
             return value
 
-    def remove(self, key: str, type: str = "generic") -> None:
-        with self._database.session_scope() as session:
+    async def remove(self, key: str, type: str = "generic") -> None:
+        async with self._database.session_scope() as session:
             stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
-            cache_entry = session.exec(stmt).first()
+            cache_entry = (await session.exec(stmt)).first()
             if cache_entry:
-                session.delete(cache_entry)
-                session.commit()
+                await session.delete(cache_entry)
+                await session.commit()
 
-    def clear(self, type: str = "generic") -> None:
-        with self._database.session_scope() as session:
+    async def clear(self, type: str = "generic") -> None:
+        async with self._database.session_scope() as session:
             stmt = select(KeyValueData).where(KeyValueData.type == type)
-            cache_entries = session.exec(stmt).all()
+            cache_entries = (await session.exec(stmt)).all()
             for entry in cache_entries:
-                session.delete(entry)
-            session.commit()
+                await session.delete(entry)
+            await session.commit()
 
-    def discard_expired(self, type: str = "generic") -> None:
-        with self._database.session_scope() as session:
+    async def discard_expired(self, type: str = "generic") -> None:
+        async with self._database.session_scope() as session:
             stmt = select(KeyValueData).where(KeyValueData.type == type)
-            cache_entries = session.exec(stmt).all()
+            cache_entries = (await session.exec(stmt)).all()
             now = time.time()
             for entry in cache_entries:
                 ttl_to_use = entry.ttl
@@ -306,8 +311,8 @@ class KeyValueCacheManager(Singleton):
 
                 if is_expired:
                     logger.debug("discarding expired custom cache entry %s of type %s", entry.key, type)
-                    session.delete(entry)
-            session.commit()
+                    await session.delete(entry)
+            await session.commit()
 
 
 class MetadataCacheManager(Singleton):
@@ -317,9 +322,9 @@ class MetadataCacheManager(Singleton):
         super().__init__()
         self._database = DatabaseManager()
 
-    def _upsert_tag(
+    async def _upsert_tag(
         self,
-        session: Session,
+        session: AsyncSession,
         model_cls: type[TagBase],
         name: str,
         tag_id: int | None = None,
@@ -328,7 +333,7 @@ class MetadataCacheManager(Singleton):
         count: int = 0,
     ) -> TagBase:
         stmt = select(model_cls).where(model_cls.name == name)
-        tag_obj = session.exec(stmt).first()
+        tag_obj = (await session.exec(stmt)).first()
         if not tag_obj:
             tag_obj = model_cls(
                 id=tag_id,
@@ -350,7 +355,7 @@ class MetadataCacheManager(Singleton):
             tag_obj.updated_at = time.time()
         return tag_obj
 
-    def _harvest_tags_from_detail(self, session: Session, detail: GalleryDetailResponse) -> DbObjsByRelation:
+    async def _harvest_tags_from_detail(self, session: AsyncSession, detail: GalleryDetailResponse) -> DbObjsByRelation:
         db_objs_by_relation: DbObjsByRelation = {
             "tags": [],
             "artists": [],
@@ -367,7 +372,7 @@ class MetadataCacheManager(Singleton):
             if not t_name:
                 continue
             model_cls, relation_field = TYPE_MAP.get(t_type, (Tag, "tags"))
-            tag_obj = self._upsert_tag(
+            tag_obj = await self._upsert_tag(
                 session,
                 model_cls,
                 name=t_name,
@@ -379,12 +384,14 @@ class MetadataCacheManager(Singleton):
             db_objs_by_relation[relation_field].append(tag_obj)
         return db_objs_by_relation
 
-    def _replace_series_pages(self, session: Session, series_id: int, pages_list: list[PageInfo]) -> list[Page]:
+    async def _replace_series_pages(
+        self, session: AsyncSession, series_id: int, pages_list: list[PageInfo]
+    ) -> list[Page]:
         # delete existing pages and create new ones from the page list
         page_delete_stmt = select(Page).where(Page.series_id == series_id)
-        existing_pages = session.exec(page_delete_stmt).all()
+        existing_pages = (await session.exec(page_delete_stmt)).all()
         for ep in existing_pages:
-            session.delete(ep)
+            await session.delete(ep)
 
         db_pages: list[Page] = []
         for p in pages_list:
@@ -393,17 +400,30 @@ class MetadataCacheManager(Singleton):
             session.add(page_obj)
         return db_pages
 
-    def save_series(self, detail: GalleryDetailResponse) -> None:
-        with self._database.session_scope() as session:
+    async def save_series(self, detail: GalleryDetailResponse) -> None:
+        async with self._database.session_scope() as session:
             series_id = detail["id"]
 
-            # check if series already exists
-            stmt = select(Series).where(Series.id == series_id)
-            series = session.exec(stmt).first()
+            # check if series already exists with eager-loaded relationships
+            stmt = (
+                select(Series)
+                .where(Series.id == series_id)
+                .options(
+                    selectinload(Series.tags),
+                    selectinload(Series.artists),
+                    selectinload(Series.parodies),
+                    selectinload(Series.characters),
+                    selectinload(Series.groups),
+                    selectinload(Series.languages),
+                    selectinload(Series.categories),
+                    selectinload(Series.pages),
+                )
+            )
+            series = (await session.exec(stmt)).first()
 
             # harvest tags and replace pages
-            db_objs_by_relation = self._harvest_tags_from_detail(session, detail)
-            self._replace_series_pages(session, series_id, detail.get("pages", []))
+            db_objs_by_relation = await self._harvest_tags_from_detail(session, detail)
+            await self._replace_series_pages(session, series_id, detail.get("pages", []))
 
             if series:
                 series.update_metadata(detail)
@@ -412,12 +432,25 @@ class MetadataCacheManager(Singleton):
                 series = Series.from_json(detail, db_objs_by_relation)
                 session.add(series)
 
-            session.commit()
+            await session.commit()
 
-    def get_series(self, series_id: int, check_ttl: bool = True) -> GalleryDetailResponse | None:
-        with self._database.session_scope() as session:
-            stmt = select(Series).where(Series.id == series_id)
-            series = session.exec(stmt).first()
+    async def get_series(self, series_id: int, check_ttl: bool = True) -> GalleryDetailResponse | None:
+        async with self._database.session_scope() as session:
+            stmt = (
+                select(Series)
+                .where(Series.id == series_id)
+                .options(
+                    selectinload(Series.tags),
+                    selectinload(Series.artists),
+                    selectinload(Series.parodies),
+                    selectinload(Series.characters),
+                    selectinload(Series.groups),
+                    selectinload(Series.languages),
+                    selectinload(Series.categories),
+                    selectinload(Series.pages),
+                )
+            )
+            series = (await session.exec(stmt)).first()
             if not series:
                 return None
 
@@ -430,19 +463,19 @@ class MetadataCacheManager(Singleton):
             # reconstruct gallery detail response
             return _series_to_gallery_detail(series)
 
-    def _save_tags(self, tags: list[str] | list[TagResponse], tag_type: str) -> None:
+    async def _save_tags(self, tags: list[str] | list[TagResponse], tag_type: str) -> None:
         if not tags:
             return
-        with self._database.session_scope() as session:
+        async with self._database.session_scope() as session:
             model_cls, _ = TYPE_MAP.get(tag_type, (Tag, "tags"))
             for item in tags:
                 if isinstance(item, str):
-                    self._upsert_tag(session, model_cls, name=item)
+                    await self._upsert_tag(session, model_cls, name=item)
                 elif isinstance(item, dict):
                     name = item.get("name", "")
                     if not name:
                         continue
-                    self._upsert_tag(
+                    await self._upsert_tag(
                         session,
                         model_cls,
                         name=name,
@@ -451,12 +484,12 @@ class MetadataCacheManager(Singleton):
                         url=item.get("url", ""),
                         count=item.get("count", 0),
                     )
-            session.commit()
+            await session.commit()
 
-    def get_genres(self) -> list[str] | None:
-        with self._database.session_scope() as session:
+    async def get_genres(self) -> list[str] | None:
+        async with self._database.session_scope() as session:
             stmt = select(Category)
-            results = session.exec(stmt).all()
+            results = (await session.exec(stmt)).all()
             if not results:
                 return None
             max_updated = max(r.updated_at for r in results)
@@ -465,10 +498,10 @@ class MetadataCacheManager(Singleton):
                 return None
             return [r.name for r in results]
 
-    def get_publishers(self) -> list[str] | None:
-        with self._database.session_scope() as session:
+    async def get_publishers(self) -> list[str] | None:
+        async with self._database.session_scope() as session:
             stmt = select(Group)
-            results = session.exec(stmt).all()
+            results = (await session.exec(stmt)).all()
             if not results:
                 return None
             max_updated = max(r.updated_at for r in results)
@@ -477,29 +510,29 @@ class MetadataCacheManager(Singleton):
                 return None
             return [r.name for r in results]
 
-    def add_genres(self, genres: list[str] | list[TagResponse]) -> None:
-        self._save_tags(genres, "category")
+    async def add_genres(self, genres: list[str] | list[TagResponse]) -> None:
+        await self._save_tags(genres, "category")
 
-    def add_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
-        self._save_tags(publishers, "group")
+    async def add_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
+        await self._save_tags(publishers, "group")
 
-    def set_genres(self, genres: list[str] | list[TagResponse]) -> None:
-        with self._database.session_scope() as session:
+    async def set_genres(self, genres: list[str] | list[TagResponse]) -> None:
+        async with self._database.session_scope() as session:
             stmt = select(Category)
-            results = session.exec(stmt).all()
+            results = (await session.exec(stmt)).all()
             for r in results:
-                session.delete(r)
-            session.commit()
-        self._save_tags(genres, "category")
+                await session.delete(r)
+            await session.commit()
+        await self._save_tags(genres, "category")
 
-    def set_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
-        with self._database.session_scope() as session:
+    async def set_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
+        async with self._database.session_scope() as session:
             stmt = select(Group)
-            results = session.exec(stmt).all()
+            results = (await session.exec(stmt)).all()
             for r in results:
-                session.delete(r)
-            session.commit()
-        self._save_tags(publishers, "group")
+                await session.delete(r)
+            await session.commit()
+        await self._save_tags(publishers, "group")
 
 
 def _series_to_gallery_detail(series: Series) -> GalleryDetailResponse:

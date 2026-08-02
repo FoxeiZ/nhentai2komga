@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
-from sqlmodel import SQLModel
 
 from src.app import app
 from src.client.nhentai import NhentaiClient, NhentaiClientWithCache
@@ -14,17 +13,16 @@ from src.config import Config
 from src.db import DatabaseManager
 from src.utils.cache import KeyValueCacheManager, MetadataCacheManager
 
+db_file = Path(Config.database_path)
+if db_file.exists():
+    with contextlib.suppress(Exception):
+        db_file.unlink()
+
 db_manager = DatabaseManager()
-db_manager._filepath = "test_db.db"
-with db_manager.get_lock():
-    if db_manager._engine is not None:
-        SQLModel.metadata.drop_all(db_manager._engine)
-        SQLModel.metadata.create_all(db_manager._engine)
-
-
 cache_manager = MetadataCacheManager()
-
 client = TestClient(app)
+
+asyncio.run(db_manager.ensure_initialized())
 
 print("Starting route endpoint smoke tests...")
 
@@ -244,15 +242,15 @@ async def test_harvesting():
         print(f"Gallery Categories: {categories}")
 
         # check that newgenre and newpublisher were harvested to cache
-        genres = cache_manager.get_genres()
-        publishers = cache_manager.get_publishers()
+        genres = await cache_manager.get_genres()
+        publishers = await cache_manager.get_publishers()
         print(f"Harvested Genres in Cache: {genres}")
         print(f"Harvested Publishers in Cache: {publishers}")
         assert genres is not None and "newgenre" in genres
         assert publishers is not None and "newpublisher" in publishers
 
         # check that full series detail is cached in database
-        cached_series = cache_manager.get_series(123456)
+        cached_series = await cache_manager.get_series(123456)
         assert cached_series is not None
         assert cached_series["title"]["english"] == "Awesome Comic Book"
         assert len(cached_series.get("pages", [])) == 1
@@ -268,50 +266,50 @@ async def test_harvesting():
         print("Successfully verified SQLite database transparent cache hit!")
 
 
-def test_kv_cache():
+async def test_kv_cache():
     print("Testing KeyValueCacheManager with -1 and None TTLs...")
 
     kv = KeyValueCacheManager()
 
     # put with ttl=-1 (permanent)
-    kv.put("permanent_neg_one", "val1", ttl=-1)
+    await kv.put("permanent_neg_one", "val1", ttl=-1)
 
     # put with ttl=None (permanent)
-    kv.put("permanent_none", "val2", ttl=None)
+    await kv.put("permanent_none", "val2", ttl=None)
 
     # put with short ttl (expiring)
-    kv.put("expiring_soon", "val3", ttl=0.1)
+    await kv.put("expiring_soon", "val3", ttl=0.1)
 
     # verify initially all are present
-    assert kv.get("permanent_neg_one") == "val1"
-    assert kv.get("permanent_none") == "val2"
-    assert kv.get("expiring_soon") == "val3"
+    assert await kv.get("permanent_neg_one") == "val1"
+    assert await kv.get("permanent_none") == "val2"
+    assert await kv.get("expiring_soon") == "val3"
 
     # wait/simulate time passing
     with patch("time.time", return_value=time.time() + 10.0):
         # permanent_neg_one and permanent_none should not be expired
-        assert kv.get("permanent_neg_one") == "val1"
-        assert kv.get("permanent_none") == "val2"
+        assert await kv.get("permanent_neg_one") == "val1"
+        assert await kv.get("permanent_none") == "val2"
         # expiring_soon should be expired
-        assert kv.get("expiring_soon") is None
+        assert await kv.get("expiring_soon") is None
 
         # discard_expired should remove expiring_soon but keep permanent entries
-        kv.discard_expired()
+        await kv.discard_expired()
 
     # verify permanent ones still exist in database, expired one is discarded
-    assert kv.get("permanent_neg_one") == "val1"
-    assert kv.get("permanent_none") == "val2"
+    assert await kv.get("permanent_neg_one") == "val1"
+    assert await kv.get("permanent_none") == "val2"
 
     print("Successfully verified KeyValueCacheManager -1 and None TTL support!")
 
 
-test_kv_cache()
+asyncio.run(test_kv_cache())
 asyncio.run(test_harvesting())
 
 
 # Clean up
 db_path = Path(Config.database_path)
-DatabaseManager().close()
+asyncio.run(db_manager.close())
 if db_path.exists():
     with contextlib.suppress(Exception):
         db_path.unlink()

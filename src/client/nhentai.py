@@ -438,18 +438,18 @@ class NhentaiClientWithCache(NhentaiClient):
     @override
     async def get_cdn_config(self) -> CdnConfigResponse:
         cache_key = "cdn_config"
-        cached_config = self._kv.get(cache_key)
+        cached_config = await self._kv.get(cache_key)
         if cached_config and isinstance(cached_config, dict):
             return cached_config  # type: ignore
 
         config = await super().get_cdn_config()
-        self._kv.put(cache_key, config, ttl=3600)
+        await self._kv.put(cache_key, config, ttl=3600)
         return config
 
     @override
     async def get_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
         try:
-            cached_gallery = self._cache.get_series(gallery_id)
+            cached_gallery = await self._cache.get_series(gallery_id)
             if cached_gallery:
                 logger.info("found cached series %d in SQLite database", gallery_id)
                 return cached_gallery
@@ -458,29 +458,29 @@ class NhentaiClientWithCache(NhentaiClient):
 
         series = await super().get_gallery(gallery_id)
         if series:
-            self._cache.save_series(series)
+            await self._cache.save_series(series)
         return series
 
     @override
     async def search(self, query: str, sort: str = "date", page: int = 1) -> list[GalleryListItem]:
         cache_key = f"search_{query}_{sort}_page_{page}"
-        cached_result = self._kv.get(cache_key)
+        cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, list):
             return cached_result
 
         result = await super().search(query, sort, page)
-        self._kv.put(cache_key, result, ttl=300)
+        await self._kv.put(cache_key, result, ttl=300)
         return result
 
     @override
     async def get_homepage(self, page: int = 1) -> list[GalleryListItem]:
         cache_key = f"homepage_page_{page}"
-        cached_result = self._kv.get(cache_key)
+        cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, list):
             return cached_result
 
         result = await super().get_homepage(page)
-        self._kv.put(cache_key, result, ttl=300)
+        await self._kv.put(cache_key, result, ttl=300)
         return result
 
     async def _background_update_tags(
@@ -493,7 +493,7 @@ class NhentaiClientWithCache(NhentaiClient):
         logger.info("starting background tag update for type: %s", tag_type)
         is_running_key = is_running_key or f"tags_{tag_type}_update_running"
         last_page_key = last_page_key or f"tags_{tag_type}_last_page"
-        self._kv.put(is_running_key, "true", type="flag", ttl=-1)
+        await self._kv.put(is_running_key, "true", type="flag", ttl=-1)
         try:
             all_tags: list[TagResponse] = []
             max_pages = 300
@@ -521,8 +521,8 @@ class NhentaiClientWithCache(NhentaiClient):
                     break
 
                 try:
-                    self._cache._save_tags(results, tag_type)
-                    self._kv.put(last_page_key, str(page), type="counter", ttl=-1)
+                    await self._cache._save_tags(results, tag_type)
+                    await self._kv.put(last_page_key, str(page), type="counter", ttl=-1)
                 except Exception:
                     logger.exception("failed to save fetched tags of type %s on page %d", tag_type, page)
 
@@ -534,9 +534,9 @@ class NhentaiClientWithCache(NhentaiClient):
                 await asyncio.sleep(5.0)
 
             update_at_key = f"tags_{tag_type}_last_updated"
-            self._kv.put(update_at_key, str(time.time()), ttl=86400, type="timestamp")
-            self._kv.put(is_running_key, "false", type="flag", ttl=-1)
-            self._kv.remove(last_page_key)
+            await self._kv.put(update_at_key, str(time.time()), ttl=86400, type="timestamp")
+            await self._kv.put(is_running_key, "false", type="flag", ttl=-1)
+            await self._kv.remove(last_page_key)
             logger.info(
                 "background tag update for type %s completed successfully. total tags: %d", tag_type, len(all_tags)
             )
@@ -575,7 +575,7 @@ class NhentaiClientWithCache(NhentaiClient):
         last_page_key = f"{_prefix_}_last_page"
         update_at_key = f"{_prefix_}_last_updated"
 
-        last_updated_at = float(self._kv.get(update_at_key, type="timestamp") or 0)  # type: ignore
+        last_updated_at = float((await self._kv.get(update_at_key, type="timestamp")) or 0)  # type: ignore
 
         # if database is empty, fetch page 1 synchronously for immediate results
         if not tags:
@@ -589,7 +589,7 @@ class NhentaiClientWithCache(NhentaiClient):
                 )
                 if data:
                     results = data.get("result", [])
-                    self._cache._save_tags(results, tag_type)
+                    await self._cache._save_tags(results, tag_type)
                     tags = await _fetch_tags_from_db()
             except Exception as e:
                 logger.error("failed to fetch page 1 synchronously for type %s: %s", tag_type, e)
@@ -600,8 +600,8 @@ class NhentaiClientWithCache(NhentaiClient):
             and (not last_updated_at or (time.time() - last_updated_at >= 3600))
             and (tag_type not in self._running_tag_updates)
         ):
-            is_running = self._kv.get(is_running_key, type="flag") == "true"
-            last_page = int(self._kv.get(last_page_key, type="counter") or 0)  # type: ignore
+            is_running = (await self._kv.get(is_running_key, type="flag")) == "true"
+            last_page = int((await self._kv.get(last_page_key, type="counter")) or 0)  # type: ignore
             start_page = last_page + 1 if is_running else 1
 
             logger.info("enqueuing background tag update for type %s from page %d", tag_type, start_page)
@@ -615,16 +615,16 @@ class NhentaiClientWithCache(NhentaiClient):
     @override
     async def search_tags(self, query: str, tag_type: str | None = None, limit: int = 10) -> list[TagResponse]:
         cache_key = f"search_tags_{query}_{tag_type}_{limit}"
-        cached_result = self._kv.get(cache_key)
+        cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, list):
             return cached_result
 
         result = await super().search_tags(query, tag_type, limit)
         if result:
-            self._kv.put(cache_key, result, ttl=300)
+            await self._kv.put(cache_key, result, ttl=300)
             if tag_type:
                 try:
-                    self._cache._save_tags(result, tag_type)
+                    await self._cache._save_tags(result, tag_type)
                 except Exception as e:
                     logger.error("failed to save searched tags of type %s to database: %s", tag_type, e)
         return result
@@ -634,7 +634,7 @@ class NhentaiClientWithCache(NhentaiClient):
         cache_path = await anyio.Path(
             f"{Config.cache_path}/galleries/{media_id}/{page_num}{Path(page_path).suffix}"
         ).resolve()
-        if self._kv.get(cache_key, type="image") and await cache_path.exists():
+        if (await self._kv.get(cache_key, type="image")) and await cache_path.exists():
             async with await cache_path.open("rb") as f:
                 while True:
                     chunk = await f.read(8192)
@@ -650,11 +650,11 @@ class NhentaiClientWithCache(NhentaiClient):
             async for chunk in super().get_page_image_stream(page_path):
                 await f.write(chunk)
                 yield chunk
-        self._kv.put(cache_key, str(cache_path), 86400, "image")
+        await self._kv.put(cache_key, str(cache_path), 86400, "image")
 
     async def get_thumbnail_image_cache(self, media_id: str, cover_path: str) -> AsyncGenerator[bytes, None]:
         cache_path = await anyio.Path(f"{Config.cache_path}/galleries/{media_id}/{Path(cover_path).name}").resolve()
-        if self._kv.get(media_id, type="thumbnail") and await cache_path.exists():
+        if (await self._kv.get(media_id, type="thumbnail")) and await cache_path.exists():
             async with await cache_path.open("rb") as f:
                 while True:
                     chunk = await f.read(8192)
@@ -670,4 +670,4 @@ class NhentaiClientWithCache(NhentaiClient):
             async for chunk in super().get_thumbnail_image_stream(cover_path):
                 await f.write(chunk)
                 yield chunk
-        self._kv.put(media_id, str(cache_path), 86400, "thumbnail")
+        await self._kv.put(media_id, str(cache_path), 86400, "thumbnail")

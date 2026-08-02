@@ -167,7 +167,7 @@ class XMLIOWriter(XMLWriter):
 class XMLReader:
     def __init__(self):
         self.root: ET.Element[str] | None = None
-        self.root_tag: None | str = None
+        self.root_tag: str | None = None
         self.root_attributes: dict[str, str] = {}
         self.elements: list[XMLElement] = []
 

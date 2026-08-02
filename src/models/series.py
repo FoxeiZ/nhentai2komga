@@ -1,6 +1,7 @@
 import time
 from typing import TYPE_CHECKING, TypedDict
 
+from sqlalchemy.orm import Mapped
 from sqlmodel import Field, Relationship, SQLModel
 
 from .links import (
@@ -51,14 +52,14 @@ class Series(SQLModel, table=True):
     updated_at: float = Field(default_factory=time.time)
 
     # relationships
-    tags: list["Tag"] = Relationship(back_populates="series", link_model=SeriesTagLink)
-    artists: list["Artist"] = Relationship(back_populates="series", link_model=SeriesArtistLink)
-    parodies: list["Parody"] = Relationship(back_populates="series", link_model=SeriesParodyLink)
-    characters: list["Character"] = Relationship(back_populates="series", link_model=SeriesCharacterLink)
-    groups: list["Group"] = Relationship(back_populates="series", link_model=SeriesGroupLink)
-    languages: list["Language"] = Relationship(back_populates="series", link_model=SeriesLanguageLink)
-    categories: list["Category"] = Relationship(back_populates="series", link_model=SeriesCategoryLink)
-    pages: list["Page"] = Relationship(
+    tags: Mapped[list["Tag"]] = Relationship(back_populates="series", link_model=SeriesTagLink)
+    artists: Mapped[list["Artist"]] = Relationship(back_populates="series", link_model=SeriesArtistLink)
+    parodies: Mapped[list["Parody"]] = Relationship(back_populates="series", link_model=SeriesParodyLink)
+    characters: Mapped[list["Character"]] = Relationship(back_populates="series", link_model=SeriesCharacterLink)
+    groups: Mapped[list["Group"]] = Relationship(back_populates="series", link_model=SeriesGroupLink)
+    languages: Mapped[list["Language"]] = Relationship(back_populates="series", link_model=SeriesLanguageLink)
+    categories: Mapped[list["Category"]] = Relationship(back_populates="series", link_model=SeriesCategoryLink)
+    pages: Mapped[list["Page"]] = Relationship(
         back_populates="series", sa_relationship_kwargs={"cascade": "all, delete-orphan"}
     )
 
