@@ -23,13 +23,13 @@ if TYPE_CHECKING:
 
 
 class TagBase(SQLModel):
-    pk: int | None = Field(default=None, primary_key=True)
-    id: int | None = Field(default=None, index=True)
-    name: str = Field(index=True)
-    slug: str = Field(default="")
-    url: str = Field(default="")
-    count: int = Field(default=0)
-    updated_at: float = Field(default_factory=time.time)
+    pk: Mapped[int | None] = Field(default=None, primary_key=True)
+    id: Mapped[int | None] = Field(default=None, index=True)
+    name: Mapped[str] = Field(index=True)
+    slug: Mapped[str] = Field(default="")
+    url: Mapped[str] = Field(default="")
+    count: Mapped[int] = Field(default=0)
+    updated_at: Mapped[float] = Field(default_factory=time.time)
 
     def to_json(self) -> "TagResponse":
         return {

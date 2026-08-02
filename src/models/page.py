@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Optional
 
+from sqlalchemy.orm import Mapped
 from sqlmodel import Field, Relationship, SQLModel
 
 if TYPE_CHECKING:
@@ -10,15 +11,15 @@ if TYPE_CHECKING:
 class Page(SQLModel, table=True):
     __tablename__ = "page"  # type: ignore
 
-    id: int | None = Field(default=None, primary_key=True)
-    series_id: int = Field(foreign_key="series.id", index=True)
-    number: int
-    path: str
-    width: int
-    height: int
-    thumbnail: str
-    thumbnail_width: int
-    thumbnail_height: int
+    id: Mapped[int | None] = Field(default=None, primary_key=True)
+    series_id: Mapped[int] = Field(foreign_key="series.id", index=True)
+    number: Mapped[int]
+    path: Mapped[str]
+    width: Mapped[int]
+    height: Mapped[int]
+    thumbnail: Mapped[str]
+    thumbnail_width: Mapped[int]
+    thumbnail_height: Mapped[int]
 
     series: Optional["Series"] = Relationship(back_populates="pages")
 
