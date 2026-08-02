@@ -287,11 +287,15 @@ class KeyValueCacheManager(Singleton):
 
     async def remove(self, key: str, type: str = "generic") -> None:
         async with self._database.session_scope() as session:
-            await session.exec(delete(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type))
+            await session.exec(
+                delete(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)  # type: ignore[arg-type]
+            )
 
     async def clear(self, type: str = "generic") -> None:
         async with self._database.session_scope() as session:
-            await session.exec(delete(KeyValueData).where(KeyValueData.type == type))
+            await session.exec(
+                delete(KeyValueData).where(KeyValueData.type == type)  # type: ignore[arg-type]
+            )
 
     async def discard_expired(self, type: str = "generic") -> None:
         async with self._database.session_scope() as session:
@@ -314,7 +318,10 @@ class KeyValueCacheManager(Singleton):
 
             if expired_keys:
                 await session.exec(
-                    delete(KeyValueData).where(KeyValueData.type == type, KeyValueData.key.in_(expired_keys))
+                    delete(KeyValueData).where(
+                        KeyValueData.type == type,  # type: ignore[arg-type]
+                        KeyValueData.key.in_(expired_keys),  # type: ignore[arg-type]
+                    )
                 )
 
 
@@ -407,7 +414,7 @@ class MetadataCacheManager(Singleton):
         self, session: AsyncSession, series_id: int, pages_list: list[PageInfo]
     ) -> list[Page]:
         # delete existing pages and create new ones from the page list
-        await session.exec(delete(Page).where(Page.series_id == series_id))
+        await session.exec(delete(Page).where(Page.series_id == series_id))  # type: ignore[arg-type]
 
         db_pages: list[Page] = []
         for p in pages_list:

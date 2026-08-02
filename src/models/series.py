@@ -33,23 +33,23 @@ class DbObjsByRelation(TypedDict):
 class Series(SQLModel, table=True):
     __tablename__ = "series"  # type: ignore
 
-    id: Mapped[int] = Field(primary_key=True)
-    media_id: Mapped[str]
-    english_title: Mapped[str]
-    japanese_title: Mapped[str | None] = Field(default=None)
-    pretty_title: Mapped[str | None] = Field(default=None)
-    cover_path: Mapped[str]
-    cover_width: Mapped[int]
-    cover_height: Mapped[int]
-    thumbnail_path: Mapped[str]
-    thumbnail_width: Mapped[int]
-    thumbnail_height: Mapped[int]
-    scanlator: Mapped[str | None] = Field(default=None)
-    upload_date: Mapped[int]
-    num_pages: Mapped[int]
-    num_favorites: Mapped[int]
-    created_at: Mapped[float] = Field(default_factory=time.time)
-    updated_at: Mapped[float] = Field(default_factory=time.time)
+    id: int = Field(primary_key=True)
+    media_id: str
+    english_title: str
+    japanese_title: str | None = Field(default=None)
+    pretty_title: str | None = Field(default=None)
+    cover_path: str
+    cover_width: int
+    cover_height: int
+    thumbnail_path: str
+    thumbnail_width: int
+    thumbnail_height: int
+    scanlator: str | None = Field(default=None)
+    upload_date: int
+    num_pages: int
+    num_favorites: int
+    created_at: float = Field(default_factory=time.time)
+    updated_at: float = Field(default_factory=time.time)
 
     # relationships
     tags: Mapped[list["Tag"]] = Relationship(back_populates="series", link_model=SeriesTagLink)
