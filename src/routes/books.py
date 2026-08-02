@@ -73,7 +73,7 @@ async def get_book_page(
 
     # check if CBZ exists
     cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if cbz_file:
+    if cbz_file is not None:
         try:
             logger.info("serving page %d of book %s from local CBZ", page_number, book_id)
             cbz_page = await cbz_file.read_page(page_number)
