@@ -463,12 +463,16 @@ async def get_series_thumbnail(series_id: str):
         except Exception as e:
             logger.error("failed to read thumbnail from CBZ: %s", e)
 
-    gallery = await _client.get_gallery(gallery_id)
-    if not gallery:
-        raise HTTPException(status_code=404, detail="Series not found")
+    # resolve cover path without making a full get_gallery call if possible
+    cover_path = await _client.get_cover_path(gallery_id)
+    if not cover_path:
+        gallery = await _client.get_gallery(gallery_id)
+        if not gallery:
+            raise HTTPException(status_code=404, detail="Series not found")
 
-    cover = gallery.get("cover", {})
-    cover_path = cover.get("path", "cover.jpg")
+        cover = gallery.get("cover", {})
+        cover_path = cover.get("path", "cover.jpg")
+
     ext = cover_path.split(".")[-1].lower()
 
     stream = _client.get_thumbnail_image_cache(series_id, cover_path)

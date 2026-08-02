@@ -26,7 +26,7 @@ from .._types.nhentai import GalleryListItem, TagSort
 from ..config import Config
 from ..db import DatabaseManager
 from ..models.tag import Artist, Category, Character, Group, Language, Parody, Tag
-from ..utils.cache import KeyValueCacheManager, MetadataCacheManager
+from ..utils.cache import KeyValueCacheManager, LRUCache, MetadataCacheManager
 from ..utils.logger import get_logger
 from ..utils.singleton import Singleton
 
@@ -184,6 +184,9 @@ class NhentaiClient(Singleton):
         self._cdn_config: CdnConfigResponse | None = None
         self._cdn_config_updated_at: float = 0.0
         self._cdn_lock = asyncio.Lock()
+        self._gallery_in_flight: dict[int, asyncio.Future[GalleryDetailResponse | None]] = {}
+        self._gallery_in_flight_lock = asyncio.Lock()
+        self._gallery_semaphore = asyncio.Semaphore(5)
 
     def _get_auth_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -236,18 +239,39 @@ class NhentaiClient(Singleton):
             }
 
     async def get_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
-        url = f"{self.BASE_URL}/api/v2/galleries/{gallery_id}"
-        logger.info("fetching gallery %d from %s", gallery_id, url)
-        headers = self._get_auth_headers()
+        async with self._gallery_in_flight_lock:
+            if gallery_id in self._gallery_in_flight:
+                logger.debug("gallery %d fetch already in-flight, waiting for result", gallery_id)
+                return await self._gallery_in_flight[gallery_id]
+
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[GalleryDetailResponse | None] = loop.create_future()
+            self._gallery_in_flight[gallery_id] = fut
+
         try:
-            response = await self._client.get(url, headers=headers, timeout=30)
-            if response.status_code != 200:
-                logger.warning("failed to fetch gallery %d: status %d", gallery_id, response.status_code)
-                return None
-            return response.json()
-        except Exception as e:
-            logger.error("error fetching gallery %d: %s", gallery_id, e)
-            return None
+            async with self._gallery_semaphore:
+                url = f"{self.BASE_URL}/api/v2/galleries/{gallery_id}"
+                logger.info("fetching gallery %d from %s", gallery_id, url)
+                headers = self._get_auth_headers()
+                try:
+                    response = await self._client.get(url, headers=headers, timeout=30)
+                    if response.status_code != 200:
+                        logger.warning("failed to fetch gallery %d: status %d", gallery_id, response.status_code)
+                        res = None
+                    else:
+                        res = response.json()
+                except Exception as e:
+                    logger.error("error fetching gallery %d: %s", gallery_id, e)
+                    res = None
+            fut.set_result(res)
+            return res
+        except Exception as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            async with self._gallery_in_flight_lock:
+                self._gallery_in_flight.pop(gallery_id, None)
 
     async def search(self, query: str, sort: str = "date", page: int = 1) -> list[GalleryListItem]:
         url = f"{self.BASE_URL}/api/v2/search"
@@ -407,6 +431,7 @@ class NhentaiClientWithCache(NhentaiClient):
         self._database = DatabaseManager()
         self._cache = MetadataCacheManager()
         self._kv = KeyValueCacheManager()
+        self._cover_cache = LRUCache[int, str](max_size=1000)
         self._running_tag_updates: set[str] = set()
         self._tag_update_queue: asyncio.Queue[tuple[str, int, str, str]] = asyncio.Queue()
         self._tag_worker_task: asyncio.Task[None] | None = None
@@ -414,6 +439,29 @@ class NhentaiClientWithCache(NhentaiClient):
     def _start_tag_worker_if_needed(self) -> None:
         if self._tag_worker_task is None or self._tag_worker_task.done():
             self._tag_worker_task = asyncio.create_task(self._tag_queue_worker())
+
+    def _cache_cover_paths_from_items(self, items: list[GalleryListItem]) -> None:
+        for item in items:
+            gid = item.get("id")
+            thumb = item.get("thumbnail")
+            if gid and thumb:
+                self._cover_cache.put(gid, thumb)
+
+    async def get_cover_path(self, gallery_id: int) -> str | None:
+        if cover_path := self._cover_cache.get(gallery_id):
+            return cover_path
+
+        try:
+            cached_gallery = await self._cache.get_series(gallery_id)
+            if cached_gallery:
+                cover = cached_gallery.get("cover", {})
+                if path := cover.get("path"):
+                    self._cover_cache.put(gallery_id, path)
+                    return path
+        except Exception as e:
+            logger.error("failed to check sqlite database cache for cover path: %s", e)
+
+        return None
 
     async def _tag_queue_worker(self) -> None:
         try:
@@ -452,6 +500,9 @@ class NhentaiClientWithCache(NhentaiClient):
             cached_gallery = await self._cache.get_series(gallery_id)
             if cached_gallery:
                 logger.info("found cached series %d in SQLite database", gallery_id)
+                cover = cached_gallery.get("cover", {})
+                if path := cover.get("path"):
+                    self._cover_cache.put(gallery_id, path)
                 return cached_gallery
         except Exception as e:
             logger.error("failed to check sqlite database cache: %s", e)
@@ -459,6 +510,9 @@ class NhentaiClientWithCache(NhentaiClient):
         series = await super().get_gallery(gallery_id)
         if series:
             await self._cache.save_series(series)
+            cover = series.get("cover", {})
+            if path := cover.get("path"):
+                self._cover_cache.put(gallery_id, path)
         return series
 
     @override
@@ -466,10 +520,13 @@ class NhentaiClientWithCache(NhentaiClient):
         cache_key = f"search_{query}_{sort}_page_{page}"
         cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, list):
+            self._cache_cover_paths_from_items(cached_result)
             return cached_result
 
         result = await super().search(query, sort, page)
-        await self._kv.put(cache_key, result, ttl=300)
+        if result:
+            self._cache_cover_paths_from_items(result)
+            await self._kv.put(cache_key, result, ttl=300)
         return result
 
     @override
@@ -477,10 +534,13 @@ class NhentaiClientWithCache(NhentaiClient):
         cache_key = f"homepage_page_{page}"
         cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, list):
+            self._cache_cover_paths_from_items(cached_result)
             return cached_result
 
         result = await super().get_homepage(page)
-        await self._kv.put(cache_key, result, ttl=300)
+        if result:
+            self._cache_cover_paths_from_items(result)
+            await self._kv.put(cache_key, result, ttl=300)
         return result
 
     async def _background_update_tags(
