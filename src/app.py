@@ -6,10 +6,12 @@ from fastapi.responses import RedirectResponse
 from .__about__ import __version__
 from .db import DatabaseManager
 from .routes import include_all_routes
+from .utils.logger import configure_uvicorn_logging
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_uvicorn_logging()
     db = DatabaseManager()
     await db.ensure_initialized()
     yield
