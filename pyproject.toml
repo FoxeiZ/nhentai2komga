@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.22.1",
     "beautifulsoup4>=4.14.3",
-    "dnspython[doh]>=2.8.0",
+    "dnspython[doh]>=2.8.0,<2.9.0",
     "fastapi[standard]>=0.136.1",
     "httpx-retries>=0.5.0",
     "httpx[socks]>=0.28.1",
@@ -19,11 +19,20 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pyright>=1.1.409",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "ruff>=0.15.13",
 ]
 
 [tool.fastapi]
 entrypoint = "src.app:app"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
 
 [tool.pyright]
 pythonVersion = "3.12"
