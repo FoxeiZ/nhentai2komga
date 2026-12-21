@@ -2,13 +2,24 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, TypedDict
+
+from .logger import get_logger
 
 if TYPE_CHECKING:
     from typing import IO, Self
 
     from .._types.nhentai import GalleryDetailResponse
+
+
+logger = get_logger(__name__)
+
+LANGUAGE_ISO_MAP: dict[str, str] = {
+    "english": "en",
+    "japanese": "ja",
+    "chinese": "zh",
+    "korean": "ko",
+}
 
 
 class XMLElement(TypedDict):
@@ -40,7 +51,7 @@ class XMLWriter:
         """Add a child element"""
         element: XMLElement = {
             "tag": tag_name,
-            "text": text or "",
+            "text": "" if text is None else text,
             "attributes": attributes or {},
         }
         self.elements.append(element)
@@ -73,7 +84,7 @@ class XMLWriter:
         def _build_element(element: XMLElement, indent: str = "") -> str:
             """Helper to build element string"""
             attrs = _build_attrs(element["attributes"])
-            if element["text"]:
+            if element["text"] is not None and element["text"] != "":
                 escaped_text = _escape_xml(str(element["text"]))
                 return f"{indent}<{element['tag']}{attrs}>{escaped_text}</{element['tag']}>"
             else:
@@ -92,7 +103,12 @@ class XMLWriter:
             elements = "".join(_build_element(element) for element in self.elements)
             return f"{header}<{self.root_tag}{root_attrs}>{elements}</{self.root_tag}>"
 
-    def from_gallery_info(self, gallery_info: GalleryDetailResponse, folder: str):
+    def from_gallery_info(
+        self,
+        gallery_info: GalleryDetailResponse,
+        folder: str,
+        page_count: int | None = None,
+    ):
         from ..manga import clean_and_parse_title  # noqa: PLC0415
 
         self.create_root(
@@ -112,6 +128,7 @@ class XMLWriter:
         writers = [t["name"] for t in tags_list if t.get("type") == "group"]
         parodies = [t["name"] for t in tags_list if t.get("type") == "parody"]
         characters = [t["name"] for t in tags_list if t.get("type") == "character"]
+        categories = [t["name"] for t in tags_list if t.get("type") == "category"]
         tags = [t["name"] for t in tags_list if t.get("type") == "tag"]
 
         languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
@@ -119,36 +136,36 @@ class XMLWriter:
 
         translated = any(t["name"] == "translated" for t in tags_list if t.get("type") == "language")
 
-        self.add_element("Title", parsed_title["chapter_title"])
-        self.add_element(
-            "Series",
-            parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Series",
-        )
+        metadata_page_count = gallery_info["num_pages"]
+        actual_page_count = page_count if page_count is not None else metadata_page_count
+        if page_count is not None and page_count != metadata_page_count:
+            logger.warning(
+                "archived page count (%d) differs from gallery %d metadata num_pages (%d)",
+                page_count,
+                gallery_info["id"],
+                metadata_page_count,
+            )
+
+        series_title = parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Series"
+        chapter_title = parsed_title["chapter_title"] or series_title
+        normalized_tags = {tag.lower() for tag in tags}
+
+        self.add_element("Title", chapter_title)
+        self.add_element("Series", series_title)
         self.add_element("Number", parsed_title["chapter_number"])
-        self.add_element(
-            "LanguageISO",
-            (
-                "ja"
-                if language == "japanese"
-                else "zh"
-                if language == "chinese"
-                else "en"
-            ),
-        )
-        self.add_element("PageCount", gallery_info["num_pages"])
+        self.add_element("LanguageISO", LANGUAGE_ISO_MAP.get(language.lower(), ""))
+        self.add_element("PageCount", actual_page_count)
         self.add_element("Penciller", ", ".join(artists))
         self.add_element("Writer", ", ".join(writers))
         self.add_element("Translator", gallery_info.get("scanlator", ""))
         self.add_element("Tags", ", ".join(tags))
         self.add_element("SeriesGroup", ", ".join(parodies))
-        xml_characters = ["#field-characters", *characters, "#end-field-characters"] if characters else []
-        self.add_element(
-            "Genre", ", ".join(xml_characters)
-        )  # this is purposefully set to characters DONT CHANGE
-        self.add_element("Characters", ", ".join(xml_characters))
+        # canonical Komga mapping: categories -> Genre, characters -> Characters without synthetic markers
+        self.add_element("Genre", ", ".join(categories))
+        self.add_element("Characters", ", ".join(characters))
         self.add_element("Web", f"https://nhentai.net/g/{gallery_info['id']}")
         self.add_element("Translated", "Yes" if translated else "No")
-        self.add_element("BlackAndWhite", "No" if "full color" in tags else "Yes")
+        self.add_element("BlackAndWhite", "No" if "full color" in normalized_tags else "Yes")
         self.add_element("Folder", folder)
 
 
@@ -157,11 +174,6 @@ class XMLIOWriter(XMLWriter):
         """Write XML to a file-like object"""
         xml_string = self.to_string(pretty_print=pretty_print)
         file.write(xml_string.encode("utf-8"))
-
-    def save(self, file_path: str, pretty_print: bool = False):
-        """Save XML to a file"""
-        with Path(file_path).open("wb") as file:
-            self.write_to_file(file, pretty_print=pretty_print)
 
 
 class XMLReader:
@@ -176,29 +188,6 @@ class XMLReader:
         self = cls()
 
         self.root = ET.fromstring(xml_string)  # noqa
-        self.root_tag = self._strip_namespace(self.root.tag)
-        self.root_attributes = self.root.attrib
-        self.elements = []
-
-        for child in self.root:
-            tag = self._strip_namespace(child.tag)
-            self.elements.append(
-                {
-                    "tag": tag,
-                    "text": child.text.strip() if child.text else "",
-                    "attributes": child.attrib,
-                }
-            )
-
-        return self
-
-    @classmethod
-    def parse_file(cls, file_path: str | Path) -> XMLReader:
-        """Parse XML content from a file."""
-        self = cls()
-        path = Path(file_path)
-        tree = ET.parse(path)  # noqa
-        self.root = tree.getroot()
         self.root_tag = self._strip_namespace(self.root.tag)
         self.root_attributes = self.root.attrib
         self.elements = []
@@ -247,22 +236,6 @@ class XMLReader:
             return []
         return [item.strip() for item in text.split(separator) if item.strip()]
 
-    def dump(self) -> dict[str, Any]:
-        """Convert parsed XML to a dictionary."""
-        result: dict[str, Any] = {
-            "root_tag": self.root_tag,
-            "root_attributes": self.root_attributes,
-            "elements": {},
-        }
-
-        for element in self.elements:
-            result["elements"][element["tag"]] = {
-                "text": element["text"],
-                "attributes": element["attributes"],
-            }
-
-        return result
-
 
 class ComicInfoDict(TypedDict, total=False):
     """Type definition for ComicInfo XML data."""
@@ -280,7 +253,9 @@ class ComicInfoDict(TypedDict, total=False):
     characters: list[str]
     series_group: list[str]
     web: str | None
-    folder: str
+    translated: bool
+    black_and_white: bool
+    folder: str | None
 
 
 class ComicInfoXML(XMLReader):
@@ -367,12 +342,9 @@ class ComicInfoXML(XMLReader):
         return text.lower() == "yes" if text else True
 
     @property
-    def folder(self) -> str:
+    def folder(self) -> str | None:
         """Get the folder name."""
-        folder = self.get_element_text("Folder")
-        if folder is None:
-            raise ValueError("Folder element is missing in the ComicInfo XML.")
-        return folder
+        return self.get_element_text("Folder")
 
     def to_dict(self) -> ComicInfoDict:
         return {
@@ -389,5 +361,7 @@ class ComicInfoXML(XMLReader):
             "characters": self.characters,
             "series_group": self.series_group,
             "web": self.web,
+            "translated": self.translated,
+            "black_and_white": self.black_and_white,
             "folder": self.folder,
         }

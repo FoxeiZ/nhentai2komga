@@ -14,3 +14,7 @@ galleries/
 .python-version
 .env
 token.*
+
+# Documentation and reference material live outside app history
+/docs/
+/references/

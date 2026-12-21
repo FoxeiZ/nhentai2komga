@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 from datetime import UTC, datetime
 from enum import StrEnum
+from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, TypedDict
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from .._types.komga import (
     AuthorDto,
@@ -26,17 +28,22 @@ from .._types.komga import (
 from ..client.nhentai import NhentaiClientWithCache
 from ..config import Config
 from ..downloader import DownloadPool
-from ..enums import FileStatus
+from ..enums import DownloadStatus, FileStatus
 from ..manga import (
     SUPPORTED_IMAGE_TYPES,
+    SUPPORTED_LANGUAGES,
     GalleryScanner,
     check_file_status_gallery,
     clean_and_parse_title,
     make_gallery_path,
 )
+from ..utils.cache import MetadataCacheManager
 from ..utils.logger import get_logger
+from ..utils.xml import LANGUAGE_ISO_MAP
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from .._types.nhentai import GalleryDetailResponse, GalleryListItem, ParsedMangaTitle
 
     class ParserResult(TypedDict):
@@ -44,6 +51,7 @@ if TYPE_CHECKING:
         release_date: str
         authors: list[AuthorDto]
         tags: list[str]
+        genres: list[str]
         lang_code: str
         series_title: str
         parsed_title: ParsedMangaTitle
@@ -66,20 +74,87 @@ class MediaStatus(StrEnum):
     OUTDATED = "OUTDATED"
 
 
-# ---------------------------------------------------------
-# REUSABLE MOCK OBJECTS
-# ---------------------------------------------------------
-MOCK_SORT: Sort = {"empty": True, "sorted": False, "unsorted": True}
-MOCK_PAGEABLE: Pageable = {
-    "offset": 0,
-    "pageNumber": 0,
-    "pageSize": 20,
-    "paged": True,
-    "sort": MOCK_SORT,
-    "unpaged": False,
+VIRTUAL_LIBRARY_ID = "virtual-nhentai-lib"
+UNKNOWN_TIMESTAMP_ISO = "1970-01-01T00:00:00Z"
+UNKNOWN_RELEASE_DATE = "1970-01-01"
+VALID_SORT_VALUES = ("date", "popular", "popular-today", "popular-week", "popular-month")
+VALID_READ_STATUSES = ("UNREAD", "READ", "IN_PROGRESS")
+# deterministic fallback mapping for nhentai list results; extended from cached Language table at request time
+KNOWN_LANGUAGE_TAG_IDS: dict[int, str] = {
+    6346: "ja",
+    29963: "zh",
 }
+EMPTY_SORT: Sort = {"empty": True, "sorted": False, "unsorted": True}
 WHITELISTED_TAGS_FILTER = ("tag", "artist", "parody", "language", "character")
 TAGS_PARSE_REGEX = rf"({'|'.join(WHITELISTED_TAGS_FILTER)}):\s*(\S+(?: (?!{':|'.join(WHITELISTED_TAGS_FILTER)}:)\S+)*)"
+
+
+def _make_pageable(page: int, size: int, *, paged: bool = True) -> Pageable:
+    return {
+        "offset": page * size if paged else 0,
+        "pageNumber": page,
+        "pageSize": size,
+        "paged": paged,
+        "sort": EMPTY_SORT,
+        "unpaged": not paged,
+    }
+
+
+def _empty_series_page(page: int = 0, size: int = 25) -> PageWrapperDto[SeriesDto]:
+    return PageWrapperDto[SeriesDto](
+        content=[],
+        empty=True,
+        first=page == 0,
+        last=True,
+        number=page,
+        numberOfElements=0,
+        size=size,
+        totalElements=0,
+        totalPages=0,
+        pageable=_make_pageable(page, size),
+        sort=EMPTY_SORT,
+    )
+
+
+def _resolve_list_item_language(tag_ids: list[int], language_id_map: Mapping[int, str] | None = None) -> str:
+    for tag_id in tag_ids:
+        if language_id_map and tag_id in language_id_map:
+            lang_name = language_id_map[tag_id]
+            iso = LANGUAGE_ISO_MAP.get(lang_name.lower(), "")
+            if iso:
+                return iso
+        if tag_id in KNOWN_LANGUAGE_TAG_IDS:
+            return KNOWN_LANGUAGE_TAG_IDS[tag_id]
+    return ""
+
+
+def _parse_library_filters(library_id: list[str]) -> tuple[list[str], str]:
+    languages: list[str] = []
+    sort_type = "date"
+    raw_entries: list[str] = []
+    for entry in library_id:
+        raw_entries.extend(part.strip() for part in entry.split(","))
+
+    for lib_id in raw_entries:
+        if not lib_id:
+            continue
+        if "-" not in lib_id:
+            raise HTTPException(status_code=400, detail=f"Invalid library_id format: {lib_id}")
+        prefix, value = lib_id.split("-", maxsplit=1)
+        if not prefix or not value:
+            raise HTTPException(status_code=400, detail=f"Invalid library_id format: {lib_id}")
+        if prefix == "lang":
+            lang = value.lower()
+            if lang not in SUPPORTED_LANGUAGES:
+                raise HTTPException(status_code=400, detail=f"Unsupported language library: {lib_id}")
+            languages.append(lang)
+        elif prefix == "sort":
+            if value not in VALID_SORT_VALUES:
+                raise HTTPException(status_code=400, detail=f"Unsupported sort library: {lib_id}")
+            sort_type = value
+        else:
+            raise HTTPException(status_code=400, detail=f"Unknown library_id prefix: {lib_id}")
+    return languages, sort_type
 
 
 def _parser(gallery: GalleryDetailResponse) -> ParserResult:
@@ -88,12 +163,13 @@ def _parser(gallery: GalleryDetailResponse) -> ParserResult:
         created_iso = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         release_date = created_dt.strftime("%Y-%m-%d")
     except Exception:
-        created_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        release_date = datetime.now(UTC).strftime("%Y-%m-%d")
+        created_iso = UNKNOWN_TIMESTAMP_ISO
+        release_date = UNKNOWN_RELEASE_DATE
 
     tags_list = gallery.get("tags", [])
     artists = [t["name"] for t in tags_list if t.get("type") == "artist"]
     writers = [t["name"] for t in tags_list if t.get("type") == "group"]
+    categories = [t["name"] for t in tags_list if t.get("type") == "category"]
     tags: list[str] = [
         f"{t['type'].lower()}: {t['name'].strip()}"
         for t in tags_list
@@ -104,29 +180,25 @@ def _parser(gallery: GalleryDetailResponse) -> ParserResult:
     languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
     language = languages[0] if languages else "english"
 
-    authors: list[AuthorDto] = [{"name": artist, "role": "writer"} for artist in artists]
+    authors: list[AuthorDto] = [{"name": artist, "role": "penciller"} for artist in artists]
     authors.extend({"name": writer, "role": "writer"} for writer in writers)
 
     if not authors:
         authors.append({"name": "Unknown", "role": "writer"})
 
-    lang_map = {
-        "english": "en",
-        "japanese": "ja",
-        "chinese": "zh",
-    }
-    lang_code = lang_map.get(language.lower(), "en")
+    lang_code = LANGUAGE_ISO_MAP.get(language.lower(), "")
 
     title_dict = gallery.get("title", {})
     raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
     parsed_title = clean_and_parse_title(raw_title)
-    series_title = parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Gallery"
+    series_title = parsed_title.get("english_title") or parsed_title.get("main_title") or "Unknown Series"
 
     return {
         "created_iso": created_iso,
         "release_date": release_date,
         "authors": authors,
         "tags": tags,
+        "genres": categories or ["doujinshi"],
         "lang_code": lang_code,
         "series_title": series_title,
         "parsed_title": parsed_title,
@@ -141,7 +213,7 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
         statusLock=True,
         created=parsed_data["created_iso"],
         lastModified=parsed_data["created_iso"],
-        title=parsed_data["parsed_title"]["main_title"],
+        title=parsed_data["series_title"],
         titleLock=True,
         titleSort=parsed_data["series_title"],
         titleSortLock=True,
@@ -155,7 +227,7 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
         ageRatingLock=True,
         language=parsed_data["lang_code"],
         languageLock=True,
-        genres=["doujinshi"],
+        genres=parsed_data["genres"],
         genresLock=True,
         tags=parsed_data["tags"],
         tagsLock=True,
@@ -177,16 +249,20 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
         summaryNumber="",
         created=parsed_data["created_iso"],
         lastModified=parsed_data["created_iso"],
+        notableEntities=[],
     )
 
     return SeriesDto(
         id=str(gallery["id"]),
-        libraryId="virtual-nhentai-lib",
+        libraryId=VIRTUAL_LIBRARY_ID,
         name=parsed_data["series_title"],
         created=parsed_data["created_iso"],
         lastModified=parsed_data["created_iso"],
         fileLastModified=parsed_data["created_iso"],
         booksCount=1,
+        booksInProgressCount=0,
+        booksReadCount=0,
+        booksUnreadCount=1,
         deleted=False,
         oneshot=True,
         url=f"/api/v1/series/{gallery['id']}",
@@ -195,19 +271,18 @@ def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
     )
 
 
-def list_item_to_series_dto(item: GalleryListItem) -> SeriesDto:
-    created_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    release_date = datetime.now(UTC).strftime("%Y-%m-%d")
+def list_item_to_series_dto(
+    item: GalleryListItem,
+    language_id_map: Mapping[int, str] | None = None,
+) -> SeriesDto:
+    # GalleryListItem from nhentai API v2 omits upload_date; emit stable epoch timestamps
+    created_iso = UNKNOWN_TIMESTAMP_ISO
+    release_date = UNKNOWN_RELEASE_DATE
 
     authors: list[AuthorDto] = [{"name": "Unknown", "role": "writer"}]
 
     tag_ids = item.get("tag_ids", [])
-    if 6346 in tag_ids:
-        lang_code = "ja"
-    elif 29963 in tag_ids:
-        lang_code = "zh"
-    else:
-        lang_code = "en"
+    lang_code = _resolve_list_item_language(tag_ids, language_id_map)
 
     raw_title = item.get("english_title") or item.get("japanese_title") or ""
     parsed_title = clean_and_parse_title(raw_title)
@@ -254,16 +329,20 @@ def list_item_to_series_dto(item: GalleryListItem) -> SeriesDto:
         summaryNumber="",
         created=created_iso,
         lastModified=created_iso,
+        notableEntities=[],
     )
 
     return SeriesDto(
         id=str(item["id"]),
-        libraryId="virtual-nhentai-lib",
+        libraryId=VIRTUAL_LIBRARY_ID,
         name=series_title,
         created=created_iso,
         lastModified=created_iso,
         fileLastModified=created_iso,
         booksCount=1,
+        booksInProgressCount=0,
+        booksReadCount=0,
+        booksUnreadCount=1,
         deleted=False,
         oneshot=True,
         url=f"/api/v1/series/{item['id']}",
@@ -279,7 +358,7 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
         seriesId=str(gallery["id"]),
         seriesTitle=parsed_data["series_title"],
         name="Oneshot",
-        number=1.0,
+        number=1,
         created=parsed_data["created_iso"],
         lastModified=parsed_data["created_iso"],
         fileLastModified=parsed_data["created_iso"],
@@ -290,7 +369,9 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
             mediaType="application/zip",
             pagesCount=gallery["num_pages"],
             mediaProfile="DIVINA",
+            comment="",
             epubDivinaCompatible=False,
+            epubIsKepub=False,
         ),
         metadata=BookMetadataDto(
             title="Oneshot",
@@ -307,11 +388,24 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
             authorsLock=True,
             tags=parsed_data["tags"],
             tagsLock=True,
+            created=parsed_data["created_iso"],
+            isbn="",
+            isbnLock=True,
+            lastModified=parsed_data["created_iso"],
+            links=[{"label": "nHentai", "url": f"https://nhentai.net/g/{gallery['id']}/"}],
+            linksLock=True,
+            notableEntities=[],
+            notableEntitiesLock=True,
         ),
+        deleted=False,
+        fileHash="",
+        libraryId=VIRTUAL_LIBRARY_ID,
+        oneshot=True,
+        url=f"/api/v1/books/{gallery['id']}",
     )
 
 
-@router.get("/")
+@router.get("")
 async def get_series(
     search: str = "",
     library_id: Annotated[list[str] | None, Query()] = None,
@@ -325,8 +419,32 @@ async def get_series(
     read_status: Annotated[list[str] | None, Query()] = None,
 ) -> PageWrapperDto[SeriesDto]:
     """facade for nHentai search/list, supporting dynamic query translation"""
+    if page < 0:
+        raise HTTPException(status_code=400, detail="page must be >= 0")
+
+    requested_languages: list[str] = []
+    sort_type = "date"
+    if library_id:
+        requested_languages, sort_type = _parse_library_filters(library_id)
+
+    if read_status:
+        normalized_read_statuses = {status.strip().upper() for status in read_status if status.strip()}
+        invalid_statuses = normalized_read_statuses - set(VALID_READ_STATUSES)
+        if invalid_statuses:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported read_status value(s): {', '.join(sorted(invalid_statuses))}",
+            )
+        # all nhentai books are reported unread; return empty when caller excludes UNREAD
+        if normalized_read_statuses and "UNREAD" not in normalized_read_statuses:
+            return _empty_series_page(page=page)
+
+    if deleted or collection_id:
+        return _empty_series_page(page=page)
+
     _client = NhentaiClientWithCache()
 
+    genre_list = genre or []
     tag_list = tag or []
     author_list = author or []
     query_parts: list[str] = []
@@ -336,6 +454,8 @@ async def get_series(
         for match in re.finditer(TAGS_PARSE_REGEX, search, re.IGNORECASE | re.MULTILINE | re.DOTALL):
             key: str = match.group(1).lower()
             value: str = match.group(2).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
             if key == "tag":
                 query_parts.append(f'tag:"{value}"')
             elif key == "artist":
@@ -352,48 +472,56 @@ async def get_series(
         if extra_query:
             query_parts.append(extra_query)
 
-    # query_parts.extend(f'tag:"{g}"' for g in genre_list)
+    query_parts.extend(f'category:"{g}"' for g in genre_list)
     query_parts.extend(f'tag:"{t}"' for t in tag_list)
     query_parts.extend(f'artist:"{a}"' for a in author_list)
 
-    sort_type = "date"
-    if "language" not in query_parts:  # noqa: SIM102
-        if library_id:
-            if len(library_id) == 1 and "," in library_id[0]:
-                library_id = library_id[0].split(",")
-
-            for lib_id in library_id:
-                lt, lv = lib_id.split("-", maxsplit=1)
-                if lt == "lang":
-                    query_parts.append(f'language:"{lv}"')
-                elif lt == "sort":
-                    sort_type = lv
-        # else:
-        #     query_parts.append('language:"english"')
+    has_language_filter = any(part.startswith("language:") for part in query_parts)
+    if not has_language_filter and requested_languages:
+        query_parts.extend(f'language:"{lang}"' for lang in requested_languages)
 
     query_str = " ".join(query_parts)
 
     if query_str:
-        list_items = await _client.search(query_str, sort_type, page + 1)
+        page_data = await _client.search_paginated(query_str, sort_type, page + 1)
     elif sort_type != "date":
-        list_items = await _client.search(" ", sort_type, page + 1)
+        page_data = await _client.search_paginated(" ", sort_type, page + 1)
     else:
-        list_items = await _client.get_homepage(page + 1)
+        page_data = await _client.get_homepage_paginated(page + 1)
 
-    content = [list_item_to_series_dto(item) for item in list_items]
+    list_items = page_data.get("result", [])
+    language_id_map = await MetadataCacheManager().get_language_tag_map() if list_items else None
+    content = [list_item_to_series_dto(item, language_id_map=language_id_map) for item in list_items]
+
+    raw_per_page = page_data.get("per_page")
+    page_size = raw_per_page if isinstance(raw_per_page, int) and raw_per_page > 0 else 25
+    raw_num_pages = page_data.get("num_pages", 0)
+    total_pages = max(raw_num_pages, 0)
+    if not content and total_pages == 0:
+        total_elements = 0
+    else:
+        raw_total = page_data.get("total")
+        if isinstance(raw_total, int) and raw_total >= 0:
+            total_elements = raw_total
+        elif total_pages > 0:
+            total_elements = total_pages * page_size
+        else:
+            total_elements = page * page_size + len(content)
+            total_pages = page + 1
+    is_last = page + 1 >= total_pages if total_pages > 0 else True
 
     return PageWrapperDto[SeriesDto](
         content=content,
         empty=len(content) == 0,
         first=page == 0,
-        last=len(content) < 25,
+        last=is_last,
         number=page,
         numberOfElements=len(content),
-        size=25,
-        totalElements=len(content) + (25 if len(content) >= 25 else 0),
-        totalPages=page + 1 + (1 if len(content) >= 25 else 0),
-        pageable=MOCK_PAGEABLE,
-        sort=MOCK_SORT,
+        size=page_size,
+        totalElements=total_elements,
+        totalPages=total_pages,
+        pageable=_make_pageable(page, page_size),
+        sort=EMPTY_SORT,
     )
 
 
@@ -503,6 +631,7 @@ async def get_series_books(
 
     book_dto = gallery_to_book_dto(gallery, media_status)
 
+    page_size = 1 if unpaged else 20
     return PageWrapperDto[BookDto](
         content=[book_dto],
         empty=False,
@@ -510,11 +639,11 @@ async def get_series_books(
         last=True,
         number=0,
         numberOfElements=1,
-        size=20,
+        size=page_size,
         totalElements=1,
         totalPages=1,
-        pageable=MOCK_PAGEABLE,
-        sort=MOCK_SORT,
+        pageable=_make_pageable(0, page_size, paged=not unpaged),
+        sort=EMPTY_SORT,
     )
 
 
@@ -529,12 +658,21 @@ def render_html_page(gallery: GalleryDetailResponse, series_id: str) -> str:
     languages = ", ".join([t["name"] for t in tags_list if t.get("type") == "language"]) or "English"
     categories = ", ".join([t["name"] for t in tags_list if t.get("type") == "category"]) or "None"
 
+    safe_title = escape(title)
+    safe_series_id = escape(series_id, quote=True)
+    safe_series_id_js = json.dumps(series_id)
+    safe_artists = escape(artists)
+    safe_groups = escape(groups)
+    safe_languages = escape(languages)
+    safe_categories = escape(categories)
+    safe_pages = escape(str(pages))
+
     html = f"""<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{title}</title>
+<title>{safe_title}</title>
 <style>
   :root {{
     --bg-color: #ffffff;
@@ -655,16 +793,16 @@ def render_html_page(gallery: GalleryDetailResponse, series_id: str) -> str:
 <body>
 <div class="container">
   <div class="header">
-    <img class="cover" src="/api/v1/series/{series_id}/thumbnail" alt="Cover">
+    <img class="cover" src="/api/v1/series/{safe_series_id}/thumbnail" alt="Cover">
     <div class="details">
-      <h1>{title}</h1>
+      <h1>{safe_title}</h1>
       <table>
-        <tr><th>ID</th><td>{series_id}</td></tr>
-        <tr><th>Artist</th><td>{artists}</td></tr>
-        <tr><th>Group</th><td>{groups}</td></tr>
-        <tr><th>Category</th><td>{categories}</td></tr>
-        <tr><th>Languages</th><td>{languages}</td></tr>
-        <tr><th>Pages</th><td>{pages}</td></tr>
+        <tr><th>ID</th><td>{safe_series_id}</td></tr>
+        <tr><th>Artist</th><td>{safe_artists}</td></tr>
+        <tr><th>Group</th><td>{safe_groups}</td></tr>
+        <tr><th>Category</th><td>{safe_categories}</td></tr>
+        <tr><th>Languages</th><td>{safe_languages}</td></tr>
+        <tr><th>Pages</th><td>{safe_pages}</td></tr>
         <tr><th>Status</th><td id="status-val">Loading...</td></tr>
       </table>
     </div>
@@ -686,7 +824,7 @@ def render_html_page(gallery: GalleryDetailResponse, series_id: str) -> str:
 </div>
 
 <script>
-  const seriesId = "{series_id}";
+  const seriesId = {safe_series_id_js};
   
   async function updateStatus() {{
     try {{
@@ -772,8 +910,9 @@ async def get_download_status(series_id: str):
     progress_ctx = await pool.get_progress(gallery_id)
     if progress_ctx:
         async with progress_ctx.context_lock() as p:
+            status = "partial" if p.status == DownloadStatus.MISSING else p.status.value
             return {
-                "status": p.status.value,
+                "status": status,
                 "downloaded": p.downloaded_images,
                 "failed": p.failed_images,
                 "total": p.total_images,
@@ -785,7 +924,10 @@ async def get_download_status(series_id: str):
     if not gallery:
         raise HTTPException(status_code=404, detail="Series not found")
 
-    file_status = await check_file_status_gallery(gallery)
+    try:
+        file_status = await check_file_status_gallery(gallery)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     total_pages = len(gallery.get("pages", []))
 
     if file_status in (FileStatus.CONVERTED, FileStatus.COMPLETED):
@@ -830,6 +972,21 @@ async def get_download_status(series_id: str):
         }
 
 
+def _remove_cbz_artifacts(gallery_id: int, cbz_path: Path, info_file: Path) -> None:
+    if cbz_path.exists():
+        cbz_path.unlink()
+    if info_file.exists():
+        info_file.unlink()
+    thumb_dir = Path(Config.cache_path) / "thumbnails"
+    for thumb in thumb_dir.glob(f"{gallery_id}.*"):
+        thumb.unlink()
+
+
+def _remove_dir_if_exists(target_dir: Path) -> None:
+    if target_dir.exists() and target_dir.is_dir():
+        shutil.rmtree(target_dir)
+
+
 @router.post("/{series_id}/download")
 async def start_download(series_id: str):
     if not series_id.isdigit():
@@ -842,8 +999,23 @@ async def start_download(series_id: str):
         raise HTTPException(status_code=404, detail="Series not found")
 
     pool = DownloadPool()
-    await pool.add(gallery)
-    return {"message": "download started"}
+    result = await pool.add(gallery)
+    if result == "no_pages":
+        raise HTTPException(status_code=422, detail="Gallery has no pages metadata")
+    if result == "no_images":
+        raise HTTPException(status_code=422, detail="No supported image files found for gallery")
+    if result == "unsupported_language":
+        raise HTTPException(status_code=400, detail="Unsupported gallery language")
+    if result == "cancelled":
+        raise HTTPException(status_code=409, detail="Download cancelled")
+
+    messages = {
+        "started": "download started",
+        "converted": "gallery converted to CBZ",
+        "already_downloading": "download already in progress",
+        "already_downloaded": "gallery already downloaded",
+    }
+    return {"status": result, "message": messages.get(result, result)}
 
 
 @router.post("/{series_id}/delete")
@@ -853,19 +1025,12 @@ async def delete_series(series_id: str):
     gallery_id = int(series_id)
 
     pool = DownloadPool()
-    await pool.cancel(gallery_id)
+    await pool.cancel(gallery_id, wait=True)
 
     cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
     if cbz_file:
         try:
-            cbz_path = cbz_file.path
-            if cbz_path.exists():
-                cbz_path.unlink()
-            if cbz_file._info_file.exists():
-                cbz_file._info_file.unlink()
-            thumb_dir = Path(Config.cache_path) / "thumbnails"
-            for thumb in thumb_dir.glob(f"{gallery_id}.*"):
-                thumb.unlink()
+            await asyncio.to_thread(_remove_cbz_artifacts, gallery_id, cbz_file.path, cbz_file._info_file)
         except Exception as e:
             logger.error("failed to delete CBZ file: %s", e)
 
@@ -881,20 +1046,20 @@ async def delete_series(series_id: str):
         ]
         gallery_language = languages[0] if languages else "english"
 
-        gallery_path = await make_gallery_path(gallery_title=gallery_title, gallery_language=gallery_language)
-        img_dir = gallery_path / str(gallery_id)
-        if img_dir.exists() and img_dir.is_dir():
-            try:
-                shutil.rmtree(img_dir)
-            except Exception as e:
-                logger.error("failed to delete raw directory: %s", e)
+        try:
+            gallery_path = await make_gallery_path(gallery_title=gallery_title, gallery_language=gallery_language)
+            img_dir = gallery_path / str(gallery_id)
+            await asyncio.to_thread(_remove_dir_if_exists, img_dir)
+        except ValueError as e:
+            logger.warning("skipping raw directory cleanup for gallery %d: %s", gallery_id, e)
+        except Exception as e:
+            logger.error("failed to delete raw directory: %s", e)
 
     cache_dir = Path(Config.cache_path) / "galleries" / str(gallery_id)
-    if cache_dir.exists() and cache_dir.is_dir():
-        try:
-            shutil.rmtree(cache_dir)
-        except Exception as e:
-            logger.error("failed to delete cache directory: %s", e)
+    try:
+        await asyncio.to_thread(_remove_dir_if_exists, cache_dir)
+    except Exception as e:
+        logger.error("failed to delete cache directory: %s", e)
 
     GalleryScanner.clear_gallery_dirs()
     return {"message": "deleted"}
@@ -905,4 +1070,4 @@ async def redownload_series(series_id: str):
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
     await delete_series(series_id)
-    return RedirectResponse(url=f"/api/v1/series/{series_id}/download", status_code=303)
+    return await start_download(series_id)

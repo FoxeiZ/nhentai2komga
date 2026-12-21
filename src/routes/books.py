@@ -28,8 +28,9 @@ def _get_gallery_id_from_book_id(book_id: str) -> int:
     return int(gallery_id_str)
 
 
-@router.get("/")
+@router.get("")
 def get_books() -> Response:
+    """intentional stub: top-level book listing is not supported by this bridge"""
     return Response(status_code=404, content="Won't be implemented")
 
 
@@ -51,13 +52,15 @@ async def get_book_pages(book_id: str) -> list[PageDto]:
     for i, page_data in enumerate(pages, start=1):
         ext = page_data["path"].split(".")[-1].lower() if page_data.get("path") else "jpg"
         mime = IMAGE_MIME_MAPPING.get(f"{ext}", "image/jpeg")
-        page_dtos.append(
-            PageDto(
-                number=i,
-                fileName=f"{i}.{ext}",
-                mediaType=mime,
-            )
-        )
+        page_dto: PageDto = {
+            "number": i,
+            "fileName": f"{i}.{ext}",
+            "mediaType": mime,
+            "size": "0 B",
+        }
+        page_dto["width"] = page_data["width"]
+        page_dto["height"] = page_data["height"]
+        page_dtos.append(page_dto)
     return page_dtos
 
 
@@ -95,8 +98,10 @@ async def get_book_page(
 
     page_data = pages[page_number - 1]
     page_path = page_data.get("path")
-    ext = page_path.split(".")[-1].lower() if page_path else "jpg"
+    if not page_path:
+        raise HTTPException(status_code=404, detail="Page path not available")
+    ext = page_path.split(".")[-1].lower()
     mime = IMAGE_MIME_MAPPING.get(f"{ext}", "image/jpeg")
 
-    stream = _client.get_page_image_cache(page_number, book_id, page_path)
+    stream = _client.get_page_image_cache(page_number, str(gallery_id), page_path)
     return StreamingResponse(stream, media_type=mime)

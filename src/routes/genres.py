@@ -20,12 +20,11 @@ async def get_genres(
     library_id: Annotated[list[str] | None, Query()] = None,
     collection_id: Annotated[str | None, Query()] = None,
 ) -> list[str]:
-    """list genres from dynamic persistent cache or taxonomy api fallback"""
+    """list popular genres from the kv-cached taxonomy catalog"""
+    if collection_id:
+        return []
     client = NhentaiClientWithCache()
-    logger.info("genres cache cold or expired, querying popular categories from api")
     tags = await client.get_all_tags_by_type("category", minimum_count=200)
     if tags:
-        genres_list = [t["name"] for t in tags]
-        return genres_list
-
+        return [t["name"] for t in tags]
     return ["doujinshi", "manga"]

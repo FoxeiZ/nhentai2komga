@@ -6,8 +6,6 @@ from dotenv import find_dotenv, load_dotenv
 
 from .utils.singleton import Singleton
 
-ONION_BASE_URL = "http://nhentaithbeuysdaiiqf6nkxey6qzlbtb5wlwheq22abjfehlzghtgid.onion"
-
 
 class ConfigSingleton(Singleton):
     """A singleton class for managing configuration values from environment variables
@@ -40,6 +38,7 @@ class ConfigSingleton(Singleton):
     def _load_from_env(self) -> None:
         """Load configuration from environment variables (if not already set by args)."""
         env_vars: dict[str, Any] = {
+            "ADDR": "0.0.0.0:5000",
             "LOG_LEVEL": "INFO",
             "LOG_FUNCTION_CALL": False,
             "GALLERY_PATH": "galleries",
@@ -49,7 +48,6 @@ class ConfigSingleton(Singleton):
             "CACHE_MAX_ITEM_SIZE_MB": 10,
             "METADATA_CACHE_TTL": 86400,
             "API_KEY": None,
-            "BACKGROUND_TAG_FETCH_ENABLED": True,
         }
 
         load_dotenv()
@@ -157,11 +155,6 @@ class ConfigSingleton(Singleton):
     def api_key(self) -> str | None:
         """Get the API key for authentication."""
         return self._config.get("API_KEY", None)
-
-    @property
-    def background_tag_fetch_enabled(self) -> bool:
-        """Get whether background tag fetching is enabled."""
-        return self._config.get("BACKGROUND_TAG_FETCH_ENABLED", True)
 
 
 Config = ConfigSingleton.get_instance()

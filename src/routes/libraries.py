@@ -1,45 +1,63 @@
 from fastapi import APIRouter, HTTPException
 
 from .._types.komga import LibraryDto
+from ..config import Config
 
 router = APIRouter(
     prefix="/libraries",
     tags=["libraries"],
 )
 
-DEFAULT_LANGS_LIBRARY: list[LibraryDto] = [
-    {
-        "id": f"lang-{lang.lower()}",
-        "name": f"Language: {lang.title()}",
+
+def _make_library(library_id: str, name: str) -> LibraryDto:
+    return {
+        "id": library_id,
+        "name": name,
+        "root": Config.gallery_path,
+        "analyzeDimensions": False,
+        "convertToCbz": False,
+        "emptyTrashAfterScan": False,
+        "hashFiles": False,
+        "hashKoreader": False,
+        "hashPages": False,
+        "importBarcodeIsbn": False,
+        "importComicInfoBook": False,
+        "importComicInfoCollection": False,
+        "importComicInfoReadList": False,
+        "importComicInfoSeries": False,
+        "importComicInfoSeriesAppendVolume": False,
+        "importEpubBook": False,
+        "importEpubSeries": False,
+        "importLocalArtwork": False,
+        "importMylarSeries": False,
+        "repairExtensions": False,
+        "scanCbx": False,
+        "scanDirectoryExclusions": [],
+        "scanEpub": False,
+        "scanForceModifiedTime": False,
+        "scanInterval": "DISABLED",
+        "scanOnStartup": False,
+        "scanPdf": False,
+        "seriesCover": "FIRST",
+        "unavailable": False,
     }
+
+
+DEFAULT_LANGS_LIBRARY: list[LibraryDto] = [
+    _make_library(f"lang-{lang.lower()}", f"Language: {lang.title()}")
     for lang in ["english", "japanese", "chinese", "korean"]
 ]
 DEFAULT_SORTING: list[LibraryDto] = [
-    {
-        "id": "sort-date",
-        "name": "Sorting: Recent",
-    },
-    {
-        "id": "sort-popular-today",
-        "name": "Sorting: Today",
-    },
-    {
-        "id": "sort-popular-week",
-        "name": "Sorting: Week",
-    },
-    {
-        "id": "sort-popular-month",
-        "name": "Sorting: Month",
-    },
-    {
-        "id": "sort-popular",
-        "name": "Sorting: All Time",
-    },
+    _make_library("sort-date", "Sorting: Recent"),
+    _make_library("sort-popular-today", "Sorting: Today"),
+    _make_library("sort-popular-week", "Sorting: Week"),
+    _make_library("sort-popular-month", "Sorting: Month"),
+    _make_library("sort-popular", "Sorting: All Time"),
 ]
 DEFAULT_LIBRARY = DEFAULT_LANGS_LIBRARY + DEFAULT_SORTING
 
 
-@router.get("/")
+@router.get("")
 async def get_libraries() -> list[LibraryDto]:
     return DEFAULT_LIBRARY
 

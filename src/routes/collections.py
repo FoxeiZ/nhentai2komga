@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from .._types.komga import CollectionDto, PageWrapperDto, SeriesDto
 from ..utils.logger import get_logger
@@ -13,36 +13,28 @@ router = APIRouter(
 )
 
 
-@router.get("/")
-def get_collections() -> PageWrapperDto[CollectionDto]:
+@router.get("")
+def get_collections(page: int = 0, size: int = 20, unpaged: bool = False) -> PageWrapperDto[CollectionDto]:
+    """collections are not implemented in this bridge; always returns an empty page"""
+    if page < 0 or size < 1:
+        raise HTTPException(status_code=400, detail="page must be >= 0 and size must be >= 1")
     return PageWrapperDto[CollectionDto](
-        content=[
-            # {
-            #     "createdDate": "2024-06-05T00:00:00Z",
-            #     "lastModifiedDate": "2024-06-05T00:00:00Z",
-            #     "id": lang,
-            #     "name": lang.title(),
-            #     "filtered": False,
-            #     "ordered": False,
-            #     "seriesIds": [],
-            # }
-            # for lang in ["english", "japanese", "chinese", "korean"]
-        ],
+        content=[],
         empty=True,
-        first=True,
+        first=page == 0,
         last=True,
-        number=0,
+        number=page,
         numberOfElements=0,
-        size=20,
+        size=size,
         totalElements=0,
         totalPages=0,
         pageable={
-            "offset": 0,
-            "pageNumber": 0,
-            "pageSize": 20,
-            "paged": True,
+            "offset": 0 if unpaged else page * size,
+            "pageNumber": page,
+            "pageSize": size,
+            "paged": not unpaged,
             "sort": {"empty": True, "sorted": False, "unsorted": True},
-            "unpaged": False,
+            "unpaged": unpaged,
         },
         sort={"empty": True, "sorted": False, "unsorted": True},
     )
@@ -67,11 +59,14 @@ async def get_collection_series(
     size: int = 20,
     author: Annotated[list[str] | None, Query()] = None,
 ) -> PageWrapperDto[SeriesDto]:
-    logger.debug("fetching series for collection %s", collection_id)
+    """collections are not implemented in this bridge; always returns an empty page"""
+    if page < 0 or size < 1:
+        raise HTTPException(status_code=400, detail="page must be >= 0 and size must be >= 1")
+    logger.debug("fetching series for collection %s (unimplemented, returning empty page)", collection_id)
     return PageWrapperDto[SeriesDto](
         content=[],
         empty=True,
-        first=True,
+        first=page == 0,
         last=True,
         number=page,
         numberOfElements=0,
@@ -79,7 +74,7 @@ async def get_collection_series(
         totalElements=0,
         totalPages=0,
         pageable={
-            "offset": 0,
+            "offset": 0 if unpaged else page * size,
             "pageNumber": page,
             "pageSize": size,
             "paged": not unpaged,

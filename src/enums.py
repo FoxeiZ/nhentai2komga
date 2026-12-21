@@ -17,7 +17,4 @@ class FileStatus(Enum):
     NOT_FOUND = "not_found"  # file not found in manga directory
     IN_DIFF_LANG = "in_diff_lang"  # found but in different language
     AVAILABLE = "available"  # has title match but maybe id different
-    MAYBE_AVALIABLE = (
-        "fuzzy"  # has similar title but different id or maybe different chapter
-    )
-    PLACEHOLDER = "placeholder"  # debug
+    MAYBE_AVALIABLE = "fuzzy"  # has similar title but different id or maybe different chapter

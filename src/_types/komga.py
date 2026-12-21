@@ -1,4 +1,4 @@
-from typing import TypedDict, TypeVar
+from typing import NotRequired, TypedDict, TypeVar
 
 T = TypeVar("T")
 
@@ -35,6 +35,16 @@ class PageWrapperDto[T](TypedDict):
 class AuthorDto(TypedDict):
     name: str
     role: str
+
+
+class WebLinkDto(TypedDict):
+    label: str
+    url: str
+
+
+class NotableEntityDto(TypedDict):
+    kind: str
+    name: str
 
 
 # ---------------------------------------------------------
@@ -91,6 +101,7 @@ class BookMetadataAggregationDto(TypedDict):
     summaryNumber: str
     created: str
     lastModified: str
+    notableEntities: list[NotableEntityDto]
 
 
 class SeriesDto(TypedDict):
@@ -101,6 +112,9 @@ class SeriesDto(TypedDict):
     lastModified: str | None
     fileLastModified: str
     booksCount: int
+    booksInProgressCount: int
+    booksReadCount: int
+    booksUnreadCount: int
     metadata: SeriesMetadata
     booksMetadata: BookMetadataAggregationDto
     deleted: bool
@@ -116,7 +130,9 @@ class MediaDto(TypedDict):
     mediaType: str
     pagesCount: int
     mediaProfile: str
+    comment: str
     epubDivinaCompatible: bool
+    epubIsKepub: bool
 
 
 class BookMetadataDto(TypedDict):
@@ -134,6 +150,14 @@ class BookMetadataDto(TypedDict):
     authorsLock: bool
     tags: list[str]
     tagsLock: bool
+    created: str
+    isbn: str
+    isbnLock: bool
+    lastModified: str
+    links: list[WebLinkDto]
+    linksLock: bool
+    notableEntities: list[NotableEntityDto]
+    notableEntitiesLock: bool
 
 
 class BookDto(TypedDict):
@@ -141,7 +165,7 @@ class BookDto(TypedDict):
     seriesId: str
     seriesTitle: str
     name: str
-    number: float
+    number: int
     created: str | None
     lastModified: str | None
     fileLastModified: str
@@ -149,6 +173,11 @@ class BookDto(TypedDict):
     size: str
     media: MediaDto
     metadata: BookMetadataDto
+    deleted: bool
+    fileHash: str
+    libraryId: str
+    oneshot: bool
+    url: str
 
 
 # ---------------------------------------------------------
@@ -158,14 +187,45 @@ class PageDto(TypedDict):
     number: int
     fileName: str
     mediaType: str
+    size: str
+    width: NotRequired[int]
+    height: NotRequired[int]
+    sizeBytes: NotRequired[int]
 
 
 # ---------------------------------------------------------
-# STUB SCHEMAS (For Filter Initialization)
+# LIBRARY SCHEMAS
 # ---------------------------------------------------------
 class LibraryDto(TypedDict):
     id: str
     name: str
+    root: str
+    analyzeDimensions: bool
+    convertToCbz: bool
+    emptyTrashAfterScan: bool
+    hashFiles: bool
+    hashKoreader: bool
+    hashPages: bool
+    importBarcodeIsbn: bool
+    importComicInfoBook: bool
+    importComicInfoCollection: bool
+    importComicInfoReadList: bool
+    importComicInfoSeries: bool
+    importComicInfoSeriesAppendVolume: bool
+    importEpubBook: bool
+    importEpubSeries: bool
+    importLocalArtwork: bool
+    importMylarSeries: bool
+    repairExtensions: bool
+    scanCbx: bool
+    scanDirectoryExclusions: list[str]
+    scanEpub: bool
+    scanForceModifiedTime: bool
+    scanInterval: str
+    scanOnStartup: bool
+    scanPdf: bool
+    seriesCover: str
+    unavailable: bool
 
 
 class CollectionDto(TypedDict):

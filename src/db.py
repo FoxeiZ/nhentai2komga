@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-from sqlmodel import Session, SQLModel
+from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from .config import Config
@@ -14,7 +14,7 @@ from .utils.logger import get_logger
 from .utils.singleton import Singleton
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator
     from sqlite3 import Connection
 
     from sqlalchemy.pool import ConnectionPoolEntry
@@ -60,30 +60,6 @@ class DatabaseManager(Singleton):
         if self._engine is None:
             raise RuntimeError("Database engine is not initialized.")
         return AsyncSession(self._engine, expire_on_commit=False)
-
-    def get_sync_session(self) -> Session:
-        if self._engine is None:
-            raise RuntimeError("Database engine is not initialized.")
-        return Session(self._engine.sync_engine, expire_on_commit=False)
-
-    @contextmanager
-    def session_scope_sync(
-        self, commit: bool = True, raise_on_error: bool = True, rollback_on_error: bool = True
-    ) -> Generator[Session, None, None]:
-        if self._engine is None:
-            raise RuntimeError("Database engine is not initialized.")
-
-        with self.get_sync_session() as session:
-            try:
-                yield session
-                if commit:
-                    session.commit()
-            except Exception:
-                if rollback_on_error:
-                    session.rollback()
-                self._logger.exception("Session rollback due to exception.")
-                if raise_on_error:
-                    raise
 
     @asynccontextmanager
     async def session_scope(

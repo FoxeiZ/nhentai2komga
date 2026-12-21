@@ -12,7 +12,7 @@ from datetime import datetime
 from difflib import SequenceMatcher
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypeVar, overload
+from typing import TYPE_CHECKING, Self, TypeVar, cast, overload
 
 from .config import Config
 from .enums import FileStatus
@@ -25,15 +25,17 @@ if TYPE_CHECKING:
 
     from ._types.nhentai import GalleryDetailResponse, ParsedMangaTitle
 
-    _Language = Literal["english", "japanese", "chinese"] | str
+    _Language = Literal["english", "japanese", "chinese", "korean"] | str
     _TitleDir = str
 
 
 __all__ = (
     "IMAGE_TYPE_MAPPING",
     "SUPPORTED_IMAGE_TYPES",
+    "SUPPORTED_LANGUAGES",
     "GalleryCbzFile",
     "GalleryScanner",
+    "UnsupportedLanguageError",
     "check_file_status",
     "check_file_status_gallery",
     "clean_and_parse_title",
@@ -43,6 +45,15 @@ __all__ = (
     "remove_special_characters",
     "split_and_clean",
 )
+
+logger = get_logger(__name__)
+
+SUPPORTED_LANGUAGES = ("english", "japanese", "chinese", "korean")
+
+
+class UnsupportedLanguageError(ValueError):
+    """Raised when a gallery language is not in SUPPORTED_LANGUAGES."""
+
 
 IMAGE_TYPE_MAPPING = {
     "j": "jpg",
@@ -74,18 +85,29 @@ class _GalleryPaginate:
     total: int
 
 
+def _is_supported_image(name: str) -> bool:
+    path = Path(name)
+    return not name.endswith("/") and path.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES
+
+
+def _image_sort_key(name: str) -> tuple[int, int, str]:
+    stem = Path(name).stem
+    if stem.isdigit():
+        return (0, int(stem), name.lower())
+    return (1, 0, name.lower())
+
+
 class CbzPage:
     def __init__(self, name: str, data: bytes):
         p = Path(name)
-        self.page: int = int(p.stem) if p.stem.isdigit() else 0
-        self.mime = IMAGE_MIME_MAPPING.get(p.suffix, "application/octet-stream")
+        if not p.stem.isdigit():
+            raise ValueError(f"Page filename stem '{p.stem}' is not numeric.")
+        self.page: int = int(p.stem)
+        self.mime = IMAGE_MIME_MAPPING.get(p.suffix.lower(), "application/octet-stream")
         self.data: bytes = data
 
     def __len__(self) -> int:
         return len(self.data)
-
-    def __del__(self):
-        del self.data
 
 
 T = TypeVar("T")
@@ -112,7 +134,7 @@ class AutoDiscard[T, V]:
         self._last_access = time.time()
 
         self._instances.add(self)
-        if not self._task_started or not self._task:
+        if not self._task_started or not self._task or self._task.done():
             self._start_background_task()
 
     @property
@@ -145,37 +167,51 @@ class AutoDiscard[T, V]:
 
     @classmethod
     def _start_background_task(cls) -> None:
-        if cls._task_started and cls._task:
+        if cls._task_started and cls._task and not cls._task.done():
             return
         cls._task_started = True
 
         async def run():
             cls._logger.info("AutoDiscard task started.")
-            await asyncio.sleep(cls._sleeping_time)  # wait for the first run to avoid immediate discard
-            while True:
-                await asyncio.sleep(cls._sleeping_time)
-                total_instances = len(cls._instances)
-                if total_instances == 0:
-                    cls._logger.info("no instances to discard.")
-                    continue
+            try:
+                await asyncio.sleep(cls._sleeping_time)  # wait for the first run to avoid immediate discard
+                while True:
+                    await asyncio.sleep(cls._sleeping_time)
+                    total_instances = len(cls._instances)
+                    if total_instances == 0:
+                        cls._logger.info("no instances to discard.")
+                        continue
 
-                total_discarded = 0
-                now = time.time()
-                async with cls._lock:
-                    for inst in list(cls._instances):
-                        if (
-                            getattr(inst._target, inst._attr, None) is not None
-                            and now - inst._last_access > inst._threshold
-                        ):
-                            inst.discard()
-                            # dereference to not keep track of the instance anymore
-                            cls._instances.discard(inst)
-                            total_discarded += 1
+                    total_discarded = 0
+                    now = time.time()
+                    async with cls._lock:
+                        for inst in list(cls._instances):
+                            if (
+                                getattr(inst._target, inst._attr, None) is not None
+                                and now - inst._last_access > inst._threshold
+                            ):
+                                inst.discard()
+                                # dereference to not keep track of the instance anymore
+                                cls._instances.discard(inst)
+                                total_discarded += 1
 
-                if total_discarded > 0:
-                    cls._logger.info("discarded %d/%d instances.", total_discarded, total_instances)
+                    if total_discarded > 0:
+                        cls._logger.info("discarded %d/%d instances.", total_discarded, total_instances)
+            except asyncio.CancelledError:
+                cls._logger.info("AutoDiscard task cancelled.")
+                raise
 
         cls._task = asyncio.create_task(run(), name="AutoDiscardThread")
+
+    @classmethod
+    async def shutdown_all(cls) -> None:
+        cls._instances.clear()
+        task = cls._task
+        cls._task = None
+        cls._task_started = False
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def shutdown(self):
         self._logger.info(
@@ -187,15 +223,12 @@ class AutoDiscard[T, V]:
         if self._task:
             self._task.cancel()
             self._task = None
+            self._task_started = False
 
     def __del__(self):
-        self._logger.warning(
-            "AutoDiscard instance %s/%d is being deleted. This should not happen, please check your code.",
-            self,
-            id(self),
-        )
-        # This is acceptable as __del__ shouldn't be called during normal operation
-        self._instances.discard(self)
+        instances = getattr(type(self), "_instances", None)
+        if instances is not None:
+            instances.discard(self)
 
 
 class GalleryCbzFile:
@@ -212,14 +245,20 @@ class GalleryCbzFile:
         self._thumbnail: Path | None = None
         self._info_file: Path = self.path.with_suffix(".info.json")
         self._info: ComicInfoDict | None = None
+        self._info_archive_sig: tuple[int, int] | None = None
         self._pages: list[CbzPage] | None = None
         self._pages_discard: AutoDiscard[Self, list[CbzPage]] | None = None
         self._force_extract: bool = force_extract
 
+    def _archive_signature(self) -> tuple[int, int]:
+        stat = self.path.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+
     async def get_info(self) -> ComicInfoDict:
         """Get the info dictionary."""
-        if self._info is None or self._force_extract:
-            self._info = await self._extract_info()
+        current_sig = await asyncio.to_thread(self._archive_signature)
+        if self._info is None or self._force_extract or self._info_archive_sig != current_sig:
+            self._info = await self._extract_info(force=self._force_extract)
         return self._info
 
     @property
@@ -271,19 +310,54 @@ class GalleryCbzFile:
             raise ValueError(f"Page {page} is out of range for this CBZ file.")
         return pages[page - 1]
 
+    def _read_fresh_info_cache(self, archive_sig: tuple[int, int]) -> ComicInfoDict | None:
+        if not self._info_file.exists():
+            return None
+        try:
+            cache_stat = self._info_file.stat()
+            with open(self._info_file, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("ignoring unreadable info cache %s: %s", self._info_file, e)
+            return None
+
+        if isinstance(raw, dict) and "_archive_mtime_ns" in raw and "info" in raw:
+            info_obj: object = raw.get("info")  # type: ignore[reportUnknownVariableType]
+            if (
+                raw.get("_archive_mtime_ns") == archive_sig[0]
+                and raw.get("_archive_size") == archive_sig[1]
+                and isinstance(info_obj, dict)
+            ):
+                return cast("ComicInfoDict", info_obj)
+            return None
+
+        # legacy flat ComicInfoDict cache: valid only when not older than archive mtime
+        if isinstance(raw, dict) and cache_stat.st_mtime_ns >= archive_sig[0]:
+            return raw  # type: ignore[return-value]
+        return None
+
     async def _extract(self, only_if_missing: bool = True, force: bool = False) -> None:
         """Extract necessary files from the archive. Only called if all the files are missing."""
         if not self.path.exists():
             raise FileNotFoundError(f"File {self.path} does not exist.")
 
+        should_force = force or self._force_extract
+        archive_sig = await asyncio.to_thread(self._archive_signature)
+        cached_info = None if should_force else await asyncio.to_thread(self._read_fresh_info_cache, archive_sig)
+
         thumbnail = await self.get_thumbnail()
-        if (only_if_missing and not force) and self._info_file.exists() and thumbnail.exists():
+        if (only_if_missing and not should_force) and cached_info is not None and thumbnail.exists():
+            self._info = cached_info
+            self._info_archive_sig = archive_sig
             return
 
         zip_file = await asyncio.to_thread(zipfile.ZipFile, self.path, "r")
         try:
-            if not self._info_file.exists():
-                await self._extract_info(zip_file=zip_file)
+            if cached_info is None or should_force:
+                self._info = await self._extract_info(zip_file=zip_file, force=should_force)
+            else:
+                self._info = cached_info
+                self._info_archive_sig = archive_sig
 
             if not thumbnail.exists():
                 await self._extract_thumbnail(zip_file=zip_file)
@@ -305,43 +379,47 @@ class GalleryCbzFile:
             zip_file = await asyncio.to_thread(zipfile.ZipFile, self.path, "r")
             zip_close = True
 
-        def _get_names():
-            namelist = zip_file.namelist()
-            return sorted(name for name in namelist if name.endswith(SUPPORTED_IMAGE_TYPES))
+        try:
 
-        names = await asyncio.to_thread(_get_names)
-        if not names:
-            raise FileNotFoundError(
-                f"No supported image files found in {self.path}. Supported types: {SUPPORTED_IMAGE_TYPES}"
-            )
+            def _get_names():
+                namelist = zip_file.namelist()
+                return sorted((name for name in namelist if _is_supported_image(name)), key=_image_sort_key)
 
-        p = Path(names[0])
-        thumbnail_path = self.thumbnail_dir / f"{self.id}{p.suffix}"
+            names = await asyncio.to_thread(_get_names)
+            if not names:
+                raise FileNotFoundError(
+                    f"No supported image files found in {self.path}. Supported types: {SUPPORTED_IMAGE_TYPES}"
+                )
 
-        def _write_thumbnail():
-            with (
-                zip_file.open(names[0]) as source,
-                open(thumbnail_path, "wb") as target,
-            ):
-                target.write(source.read())
+            p = Path(names[0])
+            thumbnail_path = self.thumbnail_dir / f"{self.id}{p.suffix.lower()}"
 
-        await asyncio.to_thread(_write_thumbnail)
+            def _write_thumbnail():
+                with (
+                    zip_file.open(names[0]) as source,
+                    open(thumbnail_path, "wb") as target,
+                ):
+                    target.write(source.read())
 
-        if zip_close:
-            await asyncio.to_thread(zip_file.close)
-        return thumbnail_path
+            await asyncio.to_thread(_write_thumbnail)
+            return thumbnail_path
+        finally:
+            if zip_close:
+                await asyncio.to_thread(zip_file.close)
 
-    async def _extract_info(self, *, zip_file: zipfile.ZipFile | None = None) -> ComicInfoDict:
-        if self._info:
-            return self._info
+    async def _extract_info(self, *, zip_file: zipfile.ZipFile | None = None, force: bool = False) -> ComicInfoDict:
+        should_force = force or self._force_extract
+        archive_sig = await asyncio.to_thread(self._archive_signature)
 
-        if self._info_file.exists():
+        if not should_force:
+            if self._info is not None and self._info_archive_sig == archive_sig:
+                return self._info
 
-            def _read_json():
-                with open(self._info_file, encoding="utf-8") as f:
-                    return json.load(f)
-
-            return await asyncio.to_thread(_read_json)
+            cached_info = await asyncio.to_thread(self._read_fresh_info_cache, archive_sig)
+            if cached_info is not None:
+                self._info = cached_info
+                self._info_archive_sig = archive_sig
+                return cached_info
 
         close_zip = False
         if not zip_file:
@@ -350,27 +428,36 @@ class GalleryCbzFile:
             zip_file = await asyncio.to_thread(zipfile.ZipFile, self.path, "r")
             close_zip = True
 
-        def _read_xml():
-            info: ComicInfoDict = {}
-            if "ComicInfo.xml" in zip_file.namelist():
-                with zip_file.open("ComicInfo.xml") as source:
-                    xml_content = source.read().decode("utf-8")
-                comic_info = ComicInfoXML.from_string(xml_content)
-                info = comic_info.to_dict()
-            return info
+        try:
 
-        info = await asyncio.to_thread(_read_xml)
+            def _read_xml():
+                info: ComicInfoDict = {}
+                if "ComicInfo.xml" in zip_file.namelist():
+                    with zip_file.open("ComicInfo.xml") as source:
+                        xml_content = source.read().decode("utf-8")
+                    comic_info = ComicInfoXML.from_string(xml_content)
+                    info = comic_info.to_dict()
+                return info
 
-        if close_zip:
-            await asyncio.to_thread(zip_file.close)
+            info = await asyncio.to_thread(_read_xml)
+        finally:
+            if close_zip:
+                await asyncio.to_thread(zip_file.close)
 
         if info:
+            payload = {
+                "_archive_mtime_ns": archive_sig[0],
+                "_archive_size": archive_sig[1],
+                "info": info,
+            }
 
             def _write_json():
                 with open(self._info_file, "w", encoding="utf-8") as f:
-                    json.dump(info, f, indent=4)
+                    json.dump(payload, f, indent=4)
 
             await asyncio.to_thread(_write_json)
+            self._info = info
+            self._info_archive_sig = archive_sig
             return info
 
         raise FileNotFoundError(
@@ -384,8 +471,16 @@ class GalleryCbzFile:
         def _read_pages():
             with zipfile.ZipFile(self.path, "r") as zip_file:
                 namelist = zip_file.namelist()
-                namelist.remove("ComicInfo.xml")
-                pages = [CbzPage(n, zip_file.read(n)) for n in namelist if n.endswith(SUPPORTED_IMAGE_TYPES)]
+                if "ComicInfo.xml" in namelist:
+                    namelist.remove("ComicInfo.xml")
+                pages: list[CbzPage] = []
+                for name in namelist:
+                    if not _is_supported_image(name):
+                        continue
+                    if not Path(name).stem.isdigit():
+                        logger.warning("skipping non-numeric page entry '%s' in %s", name, self.path)
+                        continue
+                    pages.append(CbzPage(name, zip_file.read(name)))
                 return sorted(pages, key=lambda p: p.page)
 
         self._pages = await asyncio.to_thread(_read_pages)
@@ -474,12 +569,16 @@ class _GalleryScanner:
             return []
 
         def _scan():
-            return [entry.path for entry in os.scandir(path) if entry.is_file() and entry.name.endswith(".cbz")]
+            return [entry.path for entry in os.scandir(path) if entry.is_file() and entry.name.lower().endswith(".cbz")]
 
         paths = await asyncio.to_thread(_scan)
         cbz_files: list[GalleryCbzFile] = []
         for entry_path in paths:
-            cbz = GalleryCbzFile(entry_path)
+            try:
+                cbz = GalleryCbzFile(entry_path)
+            except (ValueError, OSError) as e:
+                logger.warning("skipping invalid CBZ entry '%s': %s", entry_path, e)
+                continue
             self._chapter_files[cbz.id] = cbz
             cbz_files.append(cbz)
         return cbz_files
@@ -511,13 +610,18 @@ class _GalleryScanner:
         async def _sort_info(
             chapter_files: list[GalleryCbzFile],
         ) -> list[GalleryCbzFile]:
-            infos = await asyncio.gather(*(g.get_info() for g in chapter_files))
-            gallery_info_pairs = list(zip(chapter_files, infos, strict=False))
+            results = await asyncio.gather(*(g.get_info() for g in chapter_files), return_exceptions=True)
+            gallery_info_pairs: list[tuple[GalleryCbzFile, ComicInfoDict]] = []
+            for chapter, result in zip(chapter_files, results, strict=False):
+                if isinstance(result, BaseException):
+                    logger.warning("failed to read info for CBZ '%s': %s", chapter.path, result)
+                    gallery_info_pairs.append((chapter, {}))
+                else:
+                    gallery_info_pairs.append((chapter, result))
             gallery_info_pairs.sort(key=lambda pair: pair[1].get("number") or pair[0].id or 0)
             return [pair[0] for pair in gallery_info_pairs]
 
         chapter_files = await _sort_info(chapter_files)
-        # chapter_files = sorted(chapter_files, key=lambda g: g.id or 0)
         self._gallery_dirs[lang][dir_name] = chapter_files
 
         if sort:
@@ -555,28 +659,36 @@ class _GalleryScanner:
                 entries: list[tuple[str, str]] = []
                 for lang_entry in os.scandir(path):
                     le_name = lang_entry.name.lower()
-                    if lang_entry.is_dir() and le_name in (
-                        "english",
-                        "japanese",
-                        "chinese",
-                    ):
+                    if lang_entry.is_dir() and le_name in SUPPORTED_LANGUAGES:
                         entries.append((le_name, lang_entry.path))
                 return entries
 
             lang_entries = await asyncio.to_thread(_scan_languages)
+            seen_langs = {le_name for le_name, _ in lang_entries}
+
+            for existing_lang in list(self._gallery_dirs.keys()):
+                if existing_lang not in seen_langs:
+                    for existing_dir in list(self._gallery_dirs[existing_lang].keys()):
+                        self.remove_gallery_dir(existing_lang, existing_dir)
+                    self._gallery_dirs.pop(existing_lang, None)
 
             for le_name, le_path in lang_entries:
                 try:
-                    # Wrap subdirectory scanning
+                    # preserve actual on-disk directory names
                     def _scan_subdirs(lang_path: str) -> list[tuple[str, float]]:
                         entries: list[tuple[str, float]] = []
                         for sub_entry in os.scandir(lang_path):
-                            se_name = sub_entry.name.lower()
+                            se_name = sub_entry.name
                             if sub_entry.is_dir() and not se_name.startswith("."):
                                 entries.append((se_name, sub_entry.stat().st_mtime))
                         return entries
 
                     sub_entries = await asyncio.to_thread(_scan_subdirs, le_path)
+                    seen_dirs = {se_name for se_name, _ in sub_entries}
+
+                    for existing_dir in list(self._gallery_dirs.get(le_name, {}).keys()):
+                        if existing_dir not in seen_dirs:
+                            self.remove_gallery_dir(le_name, existing_dir)
 
                     for se_name, mtime in sub_entries:
                         if se_name in self._gallery_dirs.get(le_name, {}) and (
@@ -609,12 +721,14 @@ class _GalleryScanner:
         if not gallery_dirs or lang not in gallery_dirs:
             return None
 
-        for dir_name_variant in (dir_name, dir_name.lower()):
-            if gallery_dir := gallery_dirs[lang].get(dir_name_variant):
-                return _GalleryDir(
-                    path=Path(self.path) / lang / dir_name_variant,
-                    files=gallery_dir,
-                )
+        lang_dirs = gallery_dirs[lang]
+        if gallery_dir := lang_dirs.get(dir_name):
+            return _GalleryDir(path=Path(self.path) / lang / dir_name, files=gallery_dir)
+
+        target_lower = dir_name.lower()
+        for existing_name, files in lang_dirs.items():
+            if existing_name.lower() == target_lower and files:
+                return _GalleryDir(path=Path(self.path) / lang / existing_name, files=files)
         return None
 
     async def fuzzy_contains(
@@ -693,10 +807,14 @@ class _GalleryScanner:
         if not name:
             return []
 
-        name = name.lower().strip()
+        target = name.strip()
+        target_lower = target.lower()
         for dirs in (await self.gallery_dirs()).values():
-            if series := dirs.get(name):
+            if series := dirs.get(target):
                 return series
+            for existing_name, series in dirs.items():
+                if existing_name.lower() == target_lower:
+                    return series
 
         return []
 
@@ -718,9 +836,7 @@ class _GalleryScanner:
         if not series or gallery not in series:
             raise ValueError
 
-        # we already sorted when import, so we can just find the index
-        # and not worry about sorting again
-        # series = sorted(series, key=lambda g: g.info.get("number") or g.id or 0)
+        # already sorted during import
         current_index = series.index(gallery)
         return series, current_index
 
@@ -756,13 +872,6 @@ def clean_title(manga_title: str) -> str:
     edited_title = re.sub(r"\[.*?]", "", manga_title).strip()
     edited_title = re.sub(r"\(.*?\)", "", edited_title).strip()
     edited_title = re.sub(r"\{.*?\}", "", edited_title).strip()
-
-    # while True:
-    #     if "|" in edited_title:
-    #         edited_title = re.sub(r".*\|", "", edited_title).strip()
-    #     else:
-    #         break
-
     return edited_title
 
 
@@ -820,9 +929,10 @@ async def _make_gallery_path(
     base_path = Path(Config.gallery_path) / gallery_language
     main_title = gallery_title["main_title"]
 
-    if gallery_language not in ("english", "japanese", "chinese"):
-        raise ValueError(
-            f"Unsupported gallery language: {gallery_language}. Supported languages are: english, japanese, chinese."
+    if gallery_language not in SUPPORTED_LANGUAGES:
+        raise UnsupportedLanguageError(
+            f"Unsupported gallery language: {gallery_language}. "
+            f"Supported languages are: {', '.join(SUPPORTED_LANGUAGES)}."
         )
 
     clean_title = remove_special_characters(main_title).lower()
@@ -878,20 +988,27 @@ async def _check_file_status(
     if not gallery_path.exists():
         return FileStatus.NOT_FOUND
 
-    cbz_path = gallery_path / f"{gallery_id}.cbz"
+    series_dir = gallery_path
+    cbz_path = series_dir / f"{gallery_id}.cbz"
     if cbz_path.exists():
         return FileStatus.CONVERTED
 
-    gallery_path = gallery_path / str(gallery_id)
-    if not gallery_path.exists():
+    raw_dir = series_dir / str(gallery_id)
+    if not raw_dir.exists():
         if gallery_title and gallery_language:
             main_title = gallery_title["main_title"]
             clean_title = remove_special_characters(main_title).lower()
+            current_resolved = os.path.normcase(str(series_dir.resolve()))
 
             matched = await GalleryScanner.fuzzy_contains(gallery_language, clean_title, match_threshold=0.78)
-            # print([f"{clean_title} / {a[0]}, {a[1].path}" for a in matched])
+            for _ratio, gallery_dir in matched:
+                if any(f.id == gallery_id for f in gallery_dir.files):
+                    return FileStatus.CONVERTED
 
             for ratio, gallery_dir in matched:
+                matched_resolved = os.path.normcase(str(gallery_dir.path.resolve()))
+                if matched_resolved == current_resolved:
+                    continue
                 if gallery_dir.files:
                     if ratio >= 0.9:
                         return FileStatus.AVAILABLE
@@ -975,9 +1092,13 @@ async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> File
     if result == FileStatus.MISSING and gallery_path.exists() and gallery_path.is_dir():
         img_dir = gallery_path / str(gallery_info["id"])
         if img_dir.exists() and img_dir.is_dir():
+            pages = gallery_info.get("pages", [])
+            if not pages or not all(image.get("path") for image in pages):
+                return FileStatus.MISSING
+
             expected_files = [
-                img_dir / f"{img_idx}.{image['path'].split('.')[-1].lower()}"
-                for img_idx, image in enumerate(gallery_info.get("pages", []), start=1)
+                img_dir / f"{img_idx}.{Path(image['path']).suffix.lstrip('.').lower() or 'jpg'}"
+                for img_idx, image in enumerate(pages, start=1)
             ]
 
             if all(f.exists() for f in expected_files):
@@ -1002,7 +1123,7 @@ async def _check_other_languages(gallery_title: ParsedMangaTitle, current_langua
     clean_title = remove_special_characters(main_title).lower()
     main_title_lower = main_title.lower()
 
-    other_languages = [lang for lang in ("english", "japanese", "chinese") if lang != current_language]
+    other_languages = [lang for lang in SUPPORTED_LANGUAGES if lang != current_language]
 
     for lang in other_languages:
         if await GalleryScanner.contains(lang, clean_title) or await GalleryScanner.contains(lang, main_title_lower):

@@ -1,17 +1,52 @@
 # pyright: reportPrivateUsage=false
 import asyncio
 import contextlib
+import gc
+import json
+import logging
+import os
+import shutil
+import threading
 import time
+import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
+import src.app as app_module
+import src.config as config_module
 from src.app import app
-from src.client.nhentai import NhentaiClient, NhentaiClientWithCache
-from src.config import Config
+from src.client.nhentai import DoHAsyncTransport, NhentaiClient, NhentaiClientWithCache
+from src.config import Config, ConfigSingleton
 from src.db import DatabaseManager
+from src.downloader import DownloadPool, DownloadProgress, DownloadProgressWithLock
+from src.enums import DownloadStatus, FileStatus
+from src.manga import (
+    AutoDiscard,
+    CbzPage,
+    GalleryCbzFile,
+    GalleryScanner,
+    _GalleryScanner,
+    check_file_status,
+    check_file_status_gallery,
+    make_gallery_path,
+)
+from src.routes.series import (
+    UNKNOWN_RELEASE_DATE,
+    UNKNOWN_TIMESTAMP_ISO,
+    MediaStatus,
+    _parser,
+    delete_series,
+    gallery_to_book_dto,
+    gallery_to_series_dto,
+    list_item_to_series_dto,
+    render_html_page,
+)
+from src.utils import cache as cache_module
 from src.utils.cache import KeyValueCacheManager, MetadataCacheManager
+from src.utils.xml import ComicInfoXML, XMLIOWriter, XMLReader, XMLWriter
 
 db_file = Path(Config.database_path)
 if db_file.exists():
@@ -26,147 +61,149 @@ asyncio.run(db_manager.ensure_initialized())
 
 print("Starting route endpoint smoke tests...")
 
-# wrap all smoke tests to mock out the background tag updater task
+# 1. test cold cache genres via KV taxonomy catalog
 with patch.object(
-    NhentaiClientWithCache,
-    "_background_update_tags",
+    NhentaiClient,
+    "get_tags_by_type",
     new_callable=AsyncMock,
-) as mock_bg:
-    # 1. test cold cache genres fallback
-    with patch.object(
-        NhentaiClient,
-        "get_tags_by_type",
-        new_callable=AsyncMock,
-    ) as mock_get_tags:
-        mock_get_tags.return_value = {
-            "result": [
-                {
-                    "id": 1,
-                    "type": "category",
-                    "name": "doujinshi",
-                    "slug": "doujinshi",
-                    "url": "/category/doujinshi/",
-                    "count": 300,
-                },
-                {
-                    "id": 2,
-                    "type": "category",
-                    "name": "manga",
-                    "slug": "manga",
-                    "url": "/category/manga/",
-                    "count": 250,
-                },
-            ],
-            "num_pages": 1,
-            "total": 2,
-        }
+) as mock_get_tags:
+    mock_get_tags.return_value = {
+        "result": [
+            {
+                "id": 1,
+                "type": "category",
+                "name": "doujinshi",
+                "slug": "doujinshi",
+                "url": "/category/doujinshi/",
+                "count": 300,
+            },
+            {
+                "id": 2,
+                "type": "category",
+                "name": "manga",
+                "slug": "manga",
+                "url": "/category/manga/",
+                "count": 250,
+            },
+            {
+                "id": 3,
+                "type": "category",
+                "name": "misc",
+                "slug": "misc",
+                "url": "/category/misc/",
+                "count": 50,
+            },
+        ],
+        "num_pages": 1,
+        "total": 3,
+    }
 
-        response = client.get("/api/v1/genres")
-        print(f"Cold GET /api/v1/genres status: {response.status_code}")
-        print(f"Response: {response.json()}")
-        assert response.status_code == 200
-        assert set(response.json()) == {"doujinshi", "manga"}
-        mock_get_tags.assert_called_once_with("category", page=1, per_page=100, sort="popular")
+    response = client.get("/api/v1/genres")
+    print(f"Cold GET /api/v1/genres status: {response.status_code}")
+    print(f"Response: {response.json()}")
+    assert response.status_code == 200
+    assert response.json() == ["doujinshi", "manga"]
+    mock_get_tags.assert_called_once_with("category", page=1, per_page=100, sort="popular")
 
-    # 2. test cached genres (no api call)
-    with patch.object(
-        NhentaiClient,
-        "get_tags_by_type",
-        new_callable=AsyncMock,
-    ) as mock_get_tags:
-        response = client.get("/api/v1/genres")
-        print(f"Cached GET /api/v1/genres status: {response.status_code}")
-        print(f"Response: {response.json()}")
-        assert response.status_code == 200
-        assert set(response.json()) == {"doujinshi", "manga"}
-        mock_get_tags.assert_not_called()
+# 2. test cached genres (no api call, identical filtered output)
+with patch.object(
+    NhentaiClient,
+    "get_tags_by_type",
+    new_callable=AsyncMock,
+) as mock_get_tags:
+    response = client.get("/api/v1/genres")
+    print(f"Cached GET /api/v1/genres status: {response.status_code}")
+    print(f"Response: {response.json()}")
+    assert response.status_code == 200
+    assert response.json() == ["doujinshi", "manga"]
+    mock_get_tags.assert_not_called()
 
-    # 3. test cold cache publishers fallback
-    with patch.object(
-        NhentaiClient,
-        "get_tags_by_type",
-        new_callable=AsyncMock,
-    ) as mock_get_tags:
-        mock_get_tags.return_value = {
-            "result": [
-                {
-                    "id": 10,
-                    "type": "group",
-                    "name": "alice books",
-                    "slug": "alice-books",
-                    "url": "/group/alice-books/",
-                    "count": 250,
-                },
-            ],
-            "num_pages": 1,
-            "total": 1,
-        }
+# 3. test cold cache publishers via KV taxonomy catalog
+with patch.object(
+    NhentaiClient,
+    "get_tags_by_type",
+    new_callable=AsyncMock,
+) as mock_get_tags:
+    mock_get_tags.return_value = {
+        "result": [
+            {
+                "id": 10,
+                "type": "group",
+                "name": "alice books",
+                "slug": "alice-books",
+                "url": "/group/alice-books/",
+                "count": 250,
+            },
+        ],
+        "num_pages": 1,
+        "total": 1,
+    }
 
-        response = client.get("/api/v1/publishers")
-        print(f"Cold GET /api/v1/publishers status: {response.status_code}")
-        print(f"Response: {response.json()}")
-        assert response.status_code == 200
-        assert response.json() == ["alice books"]
-        mock_get_tags.assert_called_once_with("group", page=1, per_page=100, sort="popular")
+    response = client.get("/api/v1/publishers")
+    print(f"Cold GET /api/v1/publishers status: {response.status_code}")
+    print(f"Response: {response.json()}")
+    assert response.status_code == 200
+    assert response.json() == ["alice books"]
+    mock_get_tags.assert_called_once_with("group", page=1, per_page=100, sort="popular")
 
-    # 4. test tags endpoint
-    with patch.object(
-        NhentaiClient,
-        "get_tags_by_type",
-        new_callable=AsyncMock,
-    ) as mock_get_tags:
-        mock_get_tags.return_value = {
-            "result": [
-                {
-                    "id": 100,
-                    "type": "tag",
-                    "name": "sole female",
-                    "slug": "sole-female",
-                    "url": "/tag/sole-female/",
-                    "count": 1000,
-                },
-            ],
-            "num_pages": 1,
-            "total": 1,
-        }
+# 4. test tags endpoint
+with patch.object(
+    NhentaiClient,
+    "get_tags_by_type",
+    new_callable=AsyncMock,
+) as mock_get_tags:
+    mock_get_tags.return_value = {
+        "result": [
+            {
+                "id": 100,
+                "type": "tag",
+                "name": "sole female",
+                "slug": "sole-female",
+                "url": "/tag/sole-female/",
+                "count": 1000,
+            },
+        ],
+        "num_pages": 1,
+        "total": 1,
+    }
 
-        response = client.get("/api/v1/tags")
-        print(f"GET /api/v1/tags status: {response.status_code}")
-        print(f"Response: {response.json()}")
-        assert response.status_code == 200
-        assert response.json() == ["sole female"]
-        mock_get_tags.assert_called_once_with("tag", page=1, per_page=100, sort="popular")
+    response = client.get("/api/v1/tags", follow_redirects=False)
+    print(f"GET /api/v1/tags status: {response.status_code}")
+    print(f"Response: {response.json()}")
+    assert response.status_code == 200
+    assert response.json() == ["sole female"]
+    mock_get_tags.assert_called_once_with("tag", page=1, per_page=100, sort="popular")
 
-    # 5. test authors endpoints
-    with patch.object(
-        NhentaiClient,
-        "get_tags_by_type",
-        new_callable=AsyncMock,
-    ) as mock_get_tags:
-        mock_get_tags.return_value = {
-            "result": [
-                {
-                    "id": 50,
-                    "type": "artist",
-                    "name": "shindol",
-                    "slug": "shindol",
-                    "url": "/artist/shindol/",
-                    "count": 12,
-                },
-            ],
-            "num_pages": 1,
-            "total": 1,
-        }
+# 5. test authors endpoints
+with patch.object(
+    NhentaiClient,
+    "get_tags_by_type",
+    new_callable=AsyncMock,
+) as mock_get_tags:
+    mock_get_tags.return_value = {
+        "result": [
+            {
+                "id": 50,
+                "type": "artist",
+                "name": "shindol",
+                "slug": "shindol",
+                "url": "/artist/shindol/",
+                "count": 12,
+            },
+        ],
+        "num_pages": 1,
+        "total": 1,
+    }
 
-        response = client.get("/api/v1/authors")
-        print(f"GET /api/v1/authors status: {response.status_code}")
-        print(f"Response: {response.json()}")
-        assert response.status_code == 200
-        assert response.json() == [{"name": "shindol", "role": "writer"}]
+    response = client.get("/api/v1/authors")
+    print(f"GET /api/v1/authors status: {response.status_code}")
+    print(f"Response: {response.json()}")
+    assert response.status_code == 200
+    assert response.json() == [{"name": "shindol", "role": "writer"}]
 
-        response_names = client.get("/api/v1/authors/names")
-        print(f"GET /api/v1/authors/names response: {response_names.json()}")
-        assert response_names.json() == ["shindol"]
+    response_names = client.get("/api/v1/authors/names")
+    print(f"GET /api/v1/authors/names response: {response_names.json()}")
+    assert response_names.json() == ["shindol"]
 
 # 6. test collections endpoint
 response = client.get("/api/v1/collections/123/series")
@@ -241,20 +278,13 @@ async def test_harvesting():
         categories = [t["name"] for t in gallery.get("tags", []) if t.get("type") == "category"]
         print(f"Gallery Categories: {categories}")
 
-        # check that newgenre and newpublisher were harvested to cache
-        genres = await cache_manager.get_genres()
-        publishers = await cache_manager.get_publishers()
-        print(f"Harvested Genres in Cache: {genres}")
-        print(f"Harvested Publishers in Cache: {publishers}")
-        assert genres is not None and "newgenre" in genres
-        assert publishers is not None and "newpublisher" in publishers
-
-        # check that full series detail is cached in database
+        # verify save_series caches relational series/pages without populating KV taxonomy catalog
         cached_series = await cache_manager.get_series(123456)
         assert cached_series is not None
         assert cached_series["title"]["english"] == "Awesome Comic Book"
         assert len(cached_series.get("pages", [])) == 1
         assert cached_series.get("pages", [])[0]["number"] == 1
+        assert await KeyValueCacheManager().get("tags_catalog_parody") is None
         print("Successfully verified relational database cached series and pages!")
 
     # check that calling get_gallery again hits the SQLite cache (no API call)
@@ -279,32 +309,1445 @@ async def test_kv_cache():
 
     # put with short ttl (expiring)
     await kv.put("expiring_soon", "val3", ttl=0.1)
+    await kv.put("expiring_json", {"a": 1}, ttl=0.1)
 
     # verify initially all are present
     assert await kv.get("permanent_neg_one") == "val1"
     assert await kv.get("permanent_none") == "val2"
     assert await kv.get("expiring_soon") == "val3"
+    assert await kv.get("expiring_json") == {"a": 1}
+
+    # verify default generic reads round-trip dict/list values stored as json
+    await kv.put("json_dict_default", {"nested": [1, 2], "ok": True}, ttl=-1)
+    assert await kv.get("json_dict_default") == {"nested": [1, 2], "ok": True}
+    await kv.put("json_list_default", ["a", "b"], ttl=-1)
+    assert await kv.get("json_list_default") == ["a", "b"]
+    await kv.put("json_explicit", {"explicit": True}, ttl=-1, type="json")
+    assert await kv.get("json_explicit") == {"explicit": True}
+    assert await kv.get("json_explicit", type="image") is None
+    await kv.remove("json_explicit")
+    assert await kv.get("json_explicit") is None
+
+    # verify a key can change stored type when the primary key already exists
+    await kv.put("typed_transition", "plain", ttl=-1)
+    await kv.put("typed_transition", {"now": "json"}, ttl=-1)
+    assert await kv.get("typed_transition") == {"now": "json"}
 
     # wait/simulate time passing
     with patch("time.time", return_value=time.time() + 10.0):
         # permanent_neg_one and permanent_none should not be expired
         assert await kv.get("permanent_neg_one") == "val1"
         assert await kv.get("permanent_none") == "val2"
-        # expiring_soon should be expired
+        # expiring entries should be expired
         assert await kv.get("expiring_soon") is None
+        assert await kv.get("expiring_json") is None
 
-        # discard_expired should remove expiring_soon but keep permanent entries
+        # discard_expired should remove expiring entries but keep permanent entries
         await kv.discard_expired()
 
-    # verify permanent ones still exist in database, expired one is discarded
+    # verify permanent ones still exist in database, expired ones are discarded
     assert await kv.get("permanent_neg_one") == "val1"
     assert await kv.get("permanent_none") == "val2"
+    assert await kv.get("expiring_json") is None
 
-    print("Successfully verified KeyValueCacheManager -1 and None TTL support!")
+    print("Successfully verified KeyValueCacheManager TTL and JSON read/write support!")
+
+
+def test_config_addr_env():
+    fresh = ConfigSingleton.__new__(ConfigSingleton)
+    fresh._config = {}
+    with patch.dict(os.environ, {"ADDR": "127.0.0.1:6123"}):
+        fresh._load_from_env()
+    assert fresh.addr == "127.0.0.1:6123"
+    assert fresh.host == "127.0.0.1"
+    assert fresh.port == 6123
+    print("Successfully verified ADDR environment override!")
+
+
+def test_html_escaping():
+    malicious_title = '<script>alert("xss")</script>&'
+    malicious_tag = "<img src=x onerror=alert(1)>"
+    payload = {
+        "id": 123,
+        "media_id": "1",
+        "title": {"english": malicious_title, "japanese": "", "pretty": malicious_title},
+        "cover": {"path": "cover.jpg", "width": 1, "height": 1},
+        "thumbnail": {"path": "thumb.jpg", "width": 1, "height": 1},
+        "scanlator": "",
+        "upload_date": 123456789,
+        "tags": [
+            {"id": 1, "type": "artist", "name": malicious_tag, "slug": "x", "url": "/x/", "count": 1},
+            {"id": 2, "type": "group", "name": malicious_tag, "slug": "x", "url": "/x/", "count": 1},
+            {"id": 3, "type": "language", "name": malicious_tag, "slug": "x", "url": "/x/", "count": 1},
+            {"id": 4, "type": "category", "name": malicious_tag, "slug": "x", "url": "/x/", "count": 1},
+        ],
+        "num_pages": 1,
+        "num_favorites": 0,
+        "pages": [],
+    }
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=payload):
+        response = client.get("/api/v1/series/123/html")
+    assert response.status_code == 200
+    body = response.text
+    assert malicious_title not in body
+    assert malicious_tag not in body
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;&amp;" in body
+    assert body.count("&lt;img src=x onerror=alert(1)&gt;") >= 4
+
+    direct = render_html_page(payload, '123"; alert(1);//')  # type: ignore[arg-type]
+    assert 'const seriesId = "123\\"; alert(1);//";' in direct
+    print("Successfully verified HTML escaping for metadata and series id!")
+
+
+async def test_auth_headers():
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("NHENTAI_API_KEY", "NHENTAI_USER_TOKEN")}
+    old_api_key = Config.get("API_KEY")
+    nhentai_client = NhentaiClient.__new__(NhentaiClient)
+    try:
+        Config.set("API_KEY", "cfg-key")
+        nhentai_client.__init__()
+        assert "authorization" not in nhentai_client._client.headers
+        Config.set("API_KEY", None)
+        with patch.dict(os.environ, clean_env, clear=True):
+            assert nhentai_client._get_auth_headers() == {}
+            os.environ["NHENTAI_API_KEY"] = "test-key"
+            os.environ["NHENTAI_USER_TOKEN"] = "test-token"  # noqa: S105
+            assert nhentai_client._get_auth_headers() == {"Authorization": "Key test-key"}
+            os.environ.pop("NHENTAI_API_KEY")
+            assert nhentai_client._get_auth_headers() == {"Authorization": "User test-token"}
+            os.environ.pop("NHENTAI_USER_TOKEN")
+            Config.set("API_KEY", "cfg-key")
+            assert nhentai_client._get_auth_headers() == {"Authorization": "Key cfg-key"}
+    finally:
+        Config.set("API_KEY", old_api_key)
+        await nhentai_client._client.aclose()
+    print("Successfully verified normalized Authorization header behavior!")
+
+
+async def test_get_gallery_inflight():
+    nhentai_client = NhentaiClient()
+    started_a = asyncio.Event()
+    started_b = asyncio.Event()
+    release_a = asyncio.Event()
+
+    def make_response(gallery_id: int):
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"id": gallery_id}
+        return response
+
+    async def fake_get(url: str, **kwargs: object) -> MagicMock:
+        if url.endswith("/111111"):
+            started_a.set()
+            await release_a.wait()
+            return make_response(111111)
+        if url.endswith("/222222"):
+            started_b.set()
+            return make_response(222222)
+        raise AssertionError(f"unexpected url {url}")
+
+    with patch.object(nhentai_client._client, "get", side_effect=fake_get):
+        owner = asyncio.create_task(nhentai_client.get_gallery(111111))
+        waiter = None
+        other = None
+        try:
+            await asyncio.wait_for(started_a.wait(), timeout=2)
+            waiter = asyncio.create_task(nhentai_client.get_gallery(111111))
+            await asyncio.sleep(0)
+            other = asyncio.create_task(nhentai_client.get_gallery(222222))
+            await asyncio.wait_for(started_b.wait(), timeout=2)
+            assert await asyncio.wait_for(other, timeout=2) == {"id": 222222}
+            owner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await owner
+            release_a.set()
+            assert await asyncio.wait_for(waiter, timeout=2) == {"id": 111111}
+        finally:
+            release_a.set()
+            for task in (owner, waiter, other):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        await asyncio.sleep(0)
+        assert 111111 not in nhentai_client._gallery_in_flight
+        assert 222222 not in nhentai_client._gallery_in_flight
+    print("Successfully verified concurrent get_gallery lock and cancellation behavior!")
+
+
+async def test_health_cdn_dependency():
+    nhentai_client = NhentaiClientWithCache()
+    bad_response = httpx.Response(503, request=httpx.Request("GET", "https://nhentai.net/api/v2/cdn"))
+    good_config = {"image_servers": ["i.example"], "thumb_servers": ["t.example"]}
+    old_cdn_config = nhentai_client._cdn_config
+    old_updated = nhentai_client._cdn_config_updated_at
+    try:
+        nhentai_client._cdn_config = None
+        nhentai_client._cdn_config_updated_at = 0.0
+        with patch.object(nhentai_client._client, "get", new_callable=AsyncMock, return_value=bad_response):
+            try:
+                await nhentai_client.get_cdn_config(fallback=False, bypass_cache=True)
+                raise AssertionError("expected CDN non-200 to raise when fallback=False")
+            except httpx.HTTPStatusError:
+                pass
+            fallback = await nhentai_client.get_cdn_config(fallback=True, bypass_cache=True)
+            assert fallback["image_servers"][0] == "i1.nhentai.net"
+
+        await nhentai_client._kv.put("cdn_config", good_config, ttl=3600)
+        nhentai_client._cdn_config = good_config
+        nhentai_client._cdn_config_updated_at = time.time()
+        with patch.object(nhentai_client._client, "get", new_callable=AsyncMock, return_value=bad_response):
+            try:
+                await nhentai_client.get_cdn_config(fallback=False, bypass_cache=True)
+                raise AssertionError("expected bypass_cache to ignore cached CDN config")
+            except httpx.HTTPStatusError:
+                pass
+    finally:
+        nhentai_client._cdn_config = old_cdn_config
+        nhentai_client._cdn_config_updated_at = old_updated
+        await nhentai_client._kv.remove("cdn_config")
+    print("Successfully verified CDN config fallback and bypass-cache semantics!")
+
+
+def test_health_status_codes():
+    with patch.object(NhentaiClientWithCache, "ping", new_callable=AsyncMock, return_value=False):
+        response = client.get("/health")
+        assert response.status_code == 503
+        assert response.json()["status"] == "error"
+
+    with (
+        patch.object(NhentaiClientWithCache, "ping", new_callable=AsyncMock, return_value=True),
+        patch.object(
+            NhentaiClientWithCache, "get_cdn_config", new_callable=AsyncMock, side_effect=RuntimeError("cdn down")
+        ) as mock_cdn,
+    ):
+        response = client.get("/health")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Failed to retrieve CDN configuration"
+        mock_cdn.assert_awaited_once_with(fallback=False, bypass_cache=True)
+
+    with (
+        patch.object(NhentaiClientWithCache, "ping", new_callable=AsyncMock, return_value=True),
+        patch.object(
+            NhentaiClientWithCache,
+            "get_cdn_config",
+            new_callable=AsyncMock,
+            return_value={"image_servers": [], "thumb_servers": []},
+        ),
+    ):
+        response = client.get("/health")
+        assert response.status_code == 200
+        assert response.json()["status"] == "ok"
+    print("Successfully verified /health status codes!")
+
+
+def test_komga_dto_parity():
+    spec = json.loads(Path("komga-openapi.json").read_text(encoding="utf-8"))
+    schemas = spec["components"]["schemas"]
+    errors: list[str] = []
+
+    def assert_required(schema_name: str, payload: dict[str, object]) -> None:
+        schema = schemas[schema_name]
+        missing = [field for field in schema.get("required", []) if field not in payload]
+        if missing:
+            errors.append(f"{schema_name} missing required fields: {missing}")
+
+        for field_name, field_schema in schema.get("properties", {}).items():
+            if field_name not in payload:
+                continue
+            value = payload[field_name]
+            ref = field_schema.get("$ref")
+            if ref and isinstance(value, dict):
+                assert_required(ref.split("/")[-1], value)
+            items = field_schema.get("items")
+            if items and "$ref" in items and isinstance(value, list):
+                item_schema_name = items["$ref"].split("/")[-1]
+                for item in value:
+                    if isinstance(item, dict):
+                        assert_required(item_schema_name, item)
+
+    libraries = client.get("/api/v1/libraries/")
+    assert libraries.status_code == 200
+    for library in libraries.json():
+        assert_required("LibraryDto", library)
+    korean_library = client.get("/api/v1/libraries/lang-korean")
+    assert korean_library.status_code == 200
+    assert_required("LibraryDto", korean_library.json())
+
+    gallery = _make_test_gallery(940001)
+    series_dto = gallery_to_series_dto(gallery)  # type: ignore[arg-type]
+    assert_required("SeriesDto", series_dto)
+    assert series_dto["booksUnreadCount"] == 1
+
+    list_item = {
+        "id": 940001,
+        "media_id": "media-940001",
+        "english_title": "List QA",
+        "thumbnail": "thumb.jpg",
+        "thumbnail_width": 1,
+        "thumbnail_height": 1,
+    }
+    list_dto = list_item_to_series_dto(list_item)  # type: ignore[arg-type]
+    assert_required("SeriesDto", list_dto)
+
+    book_dto = gallery_to_book_dto(gallery, MediaStatus.READY)  # type: ignore[arg-type]
+    assert_required("BookDto", book_dto)
+    assert isinstance(book_dto["number"], int)
+
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery):
+        books_resp = client.get("/api/v1/series/940001/books")
+        assert books_resp.status_code == 200
+        assert_required("BookDto", books_resp.json()["content"][0])
+
+        pages_resp = client.get("/api/v1/books/940001/pages")
+        assert pages_resp.status_code == 200
+        pages = pages_resp.json()
+        assert pages[0]["size"] == "0 B"
+        assert pages[0]["width"] == 800
+        assert pages[0]["height"] == 1100
+        for page in pages:
+            assert_required("PageDto", page)
+    assert not errors, "\n".join(errors)
+    print("Successfully verified KOMGA-01..07 required DTO fields against komga-openapi.json!")
+
+
+def _make_test_gallery(
+    gallery_id: int,
+    *,
+    title: str = "Phase2 Test Gallery",
+    language: str = "english",
+    pages: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    if pages is None:
+        pages = [
+            {
+                "number": 1,
+                "path": f"galleries/custom-{gallery_id}/001_abc.webp",
+                "width": 800,
+                "height": 1100,
+                "thumbnail": f"galleries/custom-{gallery_id}/1t.webp",
+                "thumbnail_width": 100,
+                "thumbnail_height": 150,
+            }
+        ]
+    return {
+        "id": gallery_id,
+        "media_id": f"media-{gallery_id}",
+        "title": {"english": title, "japanese": title, "pretty": title},
+        "cover": {"path": "cover.jpg", "width": 250, "height": 350},
+        "thumbnail": {"path": "thumb.jpg", "width": 150, "height": 200},
+        "scanlator": "",
+        "upload_date": 123456789,
+        "tags": [
+            {
+                "id": 1,
+                "type": "language",
+                "name": language,
+                "slug": language,
+                "url": f"/language/{language}/",
+                "count": 1,
+            }
+        ],
+        "num_pages": len(pages),
+        "num_favorites": 0,
+        "pages": pages,
+    }
+
+
+async def test_dl01_save_cbz_failure_cleanup():
+    pool = DownloadPool()
+    gallery = _make_test_gallery(910001)
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=910001,
+        gallery_title="DL01",
+        total_images=1,
+        status=DownloadStatus.COMPLETED,
+    )
+    pool._progress[910001] = progress_ctx
+    pool._tasks[910001] = asyncio.current_task()  # type: ignore[assignment]
+
+    with (
+        patch.object(pool, "_download", new_callable=AsyncMock),
+        patch.object(pool, "save_cbz", new_callable=AsyncMock, side_effect=RuntimeError("disk full")),
+    ):
+        await pool._download_task(progress_ctx, gallery)  # type: ignore[arg-type]
+
+    assert 910001 not in pool._progress
+    assert 910001 not in pool._tasks
+    async with progress_ctx.context_lock() as progress:
+        assert progress.status == DownloadStatus.FAILED
+    print("Successfully verified DL-01 cleanup on save_cbz failure!")
+
+
+async def test_dl05_empty_pages_handling():
+    assert not DownloadProgress(gallery_id=1, total_images=0).is_complete
+
+    gallery = _make_test_gallery(910005, title="Empty Pages Gallery", pages=[])
+    gallery_dir = await make_gallery_path(
+        gallery_title={
+            "main_title": "Empty Pages Gallery",
+            "chapter_number": 1,
+            "chapter_title": "",
+            "english_title": None,
+        },
+        gallery_language="english",
+    )
+    img_dir = gallery_dir / "910005"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    status = await check_file_status_gallery(gallery)  # type: ignore[arg-type]
+    assert status == FileStatus.MISSING
+
+    pool = DownloadPool()
+    with patch.object(pool, "save_cbz", new_callable=AsyncMock) as mock_save:
+        add_result = await pool.add(gallery)  # type: ignore[arg-type]
+        assert add_result == "no_pages"
+        mock_save.assert_not_awaited()
+
+    try:
+        pool._sync_save_cbz(gallery, gallery_dir, remove_images=False)  # type: ignore[arg-type]
+        raise AssertionError("expected empty CBZ save to raise ValueError")
+    except ValueError:
+        pass
+    assert not (gallery_dir / "910005.cbz").exists()
+    print("Successfully verified DL-05 empty pages protection!")
+
+
+async def test_dl02_uses_page_info_path():
+    pool = DownloadPool()
+    expected_path = "galleries/real-path-999/page_one_hash.webp"
+    gallery = _make_test_gallery(
+        910002,
+        title="DL02 Path Test",
+        pages=[
+            {
+                "number": 1,
+                "path": expected_path,
+                "width": 800,
+                "height": 1100,
+                "thumbnail": "t.webp",
+                "thumbnail_width": 100,
+                "thumbnail_height": 150,
+            }
+        ],
+    )
+    requested_paths: list[str] = []
+
+    async def fake_stream(page_path: str):
+        requested_paths.append(page_path)
+        yield b"fake-image-bytes"
+
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=910002,
+        gallery_title="DL02 Path Test",
+        total_images=1,
+        status=DownloadStatus.PENDING,
+    )
+    pool._progress[910002] = progress_ctx
+    try:
+        with patch.object(NhentaiClient, "get_page_image_stream", side_effect=fake_stream):
+            await pool._download(progress_ctx, gallery)  # type: ignore[arg-type]
+    finally:
+        await pool._remove_progress_and_task(910002)
+
+    assert requested_paths == [expected_path]
+    print("Successfully verified DL-02 uses PageInfo.path!")
+
+
+async def test_dl04_book_page_cache():
+    gallery_with_path = _make_test_gallery(910004)
+    captured_args: list[tuple[int, str, str]] = []
+
+    async def fake_cache(page_num: int, media_id: str, page_path: str):
+        captured_args.append((page_num, media_id, page_path))
+        yield b"ok"
+
+    with (
+        patch.object(_GalleryScanner, "get_chapter_file", new_callable=AsyncMock, return_value=None),
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery_with_path),
+        patch.object(NhentaiClientWithCache, "get_page_image_cache", side_effect=fake_cache),
+    ):
+        resp = client.get("/api/v1/books/910004-suffix/pages/1")
+        assert resp.status_code == 200
+        assert captured_args == [(1, "910004", "galleries/custom-910004/001_abc.webp")]
+
+    gallery_missing_path = _make_test_gallery(
+        910004,
+        pages=[
+            {
+                "number": 1,
+                "path": None,
+                "width": 1,
+                "height": 1,
+                "thumbnail": "",
+                "thumbnail_width": 1,
+                "thumbnail_height": 1,
+            }
+        ],
+    )
+    with (
+        patch.object(_GalleryScanner, "get_chapter_file", new_callable=AsyncMock, return_value=None),
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery_missing_path),
+    ):
+        resp = client.get("/api/v1/books/910004/pages/1")
+        assert resp.status_code == 404
+
+    nhentai_client = NhentaiClientWithCache()
+    try:
+        async for _ in nhentai_client.get_page_image_cache(1, "910004", ""):
+            pass
+        raise AssertionError("expected empty page_path to raise ValueError")
+    except ValueError:
+        pass
+
+    async def failing_stream(page_path: str):
+        yield b"partial"
+        raise RuntimeError("stream interrupted")
+
+    cache_dir = Path(Config.cache_path) / "galleries" / "910004"
+    with patch.object(NhentaiClient, "get_page_image_stream", side_effect=failing_stream):
+        try:
+            async for _ in nhentai_client.get_page_image_cache(1, "910004", "galleries/x/1.jpg"):
+                pass
+            raise AssertionError("expected stream error")
+        except RuntimeError:
+            pass
+
+    assert not (cache_dir / "1.jpg").exists()
+    assert not (cache_dir / "1.jpg.tmp").exists()
+    assert await nhentai_client._kv.get("image_910004_page_1", type="image") is None
+    print("Successfully verified DL-04 normalized book_id, page_path validation, and partial cleanup!")
+
+
+async def test_dl03_add_releases_lock_during_io():
+    pool = DownloadPool()
+    gallery_a = _make_test_gallery(910003)
+    gallery_b = _make_test_gallery(910013)
+    entered_a = asyncio.Event()
+    release_a = asyncio.Event()
+
+    async def fake_status(gallery_info: dict[str, object]) -> FileStatus:
+        if gallery_info["id"] == 910003:
+            entered_a.set()
+            await release_a.wait()
+            return FileStatus.CONVERTED
+        return FileStatus.CONVERTED
+
+    with patch("src.downloader.check_file_status_gallery", side_effect=fake_status):
+        task_a = asyncio.create_task(pool.add(gallery_a))  # type: ignore[arg-type]
+        await asyncio.wait_for(entered_a.wait(), timeout=2)
+        dup_result = await asyncio.wait_for(pool.add(gallery_a), timeout=2)  # type: ignore[arg-type]
+        assert dup_result == "already_downloading"
+        other_result = await asyncio.wait_for(pool.add(gallery_b), timeout=2)  # type: ignore[arg-type]
+        assert other_result == "already_downloaded"
+        release_a.set()
+        assert await asyncio.wait_for(task_a, timeout=2) == "already_downloaded"
+    print("Successfully verified DL-03 DownloadPool.add does not hold global lock across I/O!")
+
+
+async def test_api03_cancel_waits_and_delete_coordinates():
+    pool = DownloadPool()
+    gallery = _make_test_gallery(910030)
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow_download(progress_ctx: DownloadProgressWithLock, info: dict[str, object]) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await asyncio.sleep(0.05)
+            finished.set()
+
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=910030,
+        gallery_title="Cancel Wait",
+        total_images=1,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[910030] = progress_ctx
+    task = asyncio.create_task(pool._download_task(progress_ctx, gallery))  # type: ignore[arg-type]
+    pool._tasks[910030] = task
+
+    with patch.object(pool, "_download", side_effect=slow_download):
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cancelled = await asyncio.wait_for(pool.cancel(910030, wait=True), timeout=2)
+        assert cancelled is True
+        assert finished.is_set()
+        assert task.done()
+        assert 910030 not in pool._progress
+
+    with (
+        patch.object(DownloadPool, "cancel", new_callable=AsyncMock, return_value=True) as mock_cancel,
+        patch.object(_GalleryScanner, "get_chapter_file", new_callable=AsyncMock, return_value=None),
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
+    ):
+        resp = client.post("/api/v1/series/910030/delete")
+        assert resp.status_code == 200
+        mock_cancel.assert_awaited_once_with(910030, wait=True)
+    print("Successfully verified API-03 cancel awaits termination and delete coordinates!")
+
+
+async def test_dl06_graceful_shutdown():
+    nhentai_client = NhentaiClient.__new__(NhentaiClient)
+    nhentai_client.__init__()
+    cached_client = NhentaiClientWithCache()
+    doh_client = DoHAsyncTransport.get_http_client()
+    assert not doh_client.is_closed
+
+    with patch.object(cached_client, "_client", nhentai_client._client):
+        await cached_client.close()
+    assert nhentai_client._client.is_closed
+    assert doh_client.is_closed
+    assert DoHAsyncTransport._http_client is None
+
+    dummy = type("Dummy", (), {"_pages": [1]})()
+    AutoDiscard(dummy, "_pages", threshold=600)
+    assert AutoDiscard._task is not None
+    await AutoDiscard.shutdown_all()
+    assert AutoDiscard._task is None
+    assert len(AutoDiscard._instances) == 0
+    print("Successfully verified DL-06 graceful shutdown of client, DoH, and AutoDiscard!")
+
+
+async def test_lang01_korean_and_boundary():
+    resp = client.get("/api/v1/libraries/lang-korean")
+    assert resp.status_code == 200
+    assert resp.json()["id"] == "lang-korean"
+
+    korean_gallery = _make_test_gallery(910050, title="Korean Test", language="korean")
+    parsed = _parser(korean_gallery)  # type: ignore[arg-type]
+    assert parsed["lang_code"] == "ko"
+    korean_path = await make_gallery_path(gallery_title=parsed["parsed_title"], gallery_language="korean")
+    assert korean_path.parent.name == "korean"
+
+    unsupported_gallery = _make_test_gallery(910051, title="Unsupported Test", language="klingon")
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=unsupported_gallery):
+        status_resp = client.get("/api/v1/series/910051/download-status")
+        assert status_resp.status_code == 400
+        dl_resp = client.post("/api/v1/series/910051/download")
+        assert dl_resp.status_code == 400
+    print("Successfully verified LANG-01 Korean support and unsupported-language boundary handling!")
+
+
+def test_api02_redownload_round_trip():
+    gallery = _make_test_gallery(910020)
+    with (
+        patch(
+            "src.routes.series.delete_series", new_callable=AsyncMock, return_value={"message": "deleted"}
+        ) as mock_del,
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
+        patch.object(DownloadPool, "add", new_callable=AsyncMock, return_value="started") as mock_add,
+    ):
+        resp = client.post("/api/v1/series/910020/redownload", follow_redirects=False)
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "started", "message": "download started"}
+        mock_del.assert_awaited_once_with("910020")
+        mock_add.assert_awaited_once()
+    print("Successfully verified API-02 redownload round-trip!")
+
+
+def test_api08_status_vocabulary_and_start_download():
+    missing_ctx = DownloadProgressWithLock(
+        gallery_id=910080,
+        gallery_title="Partial",
+        total_images=4,
+        downloaded_images=2,
+        failed_images=2,
+        status=DownloadStatus.MISSING,
+    )
+    with patch.object(DownloadPool, "get_progress", new_callable=AsyncMock, return_value=missing_ctx):
+        resp = client.get("/api/v1/series/910080/download-status")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "partial"
+
+    gallery = _make_test_gallery(910080)
+    with (
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
+        patch.object(DownloadPool, "add", new_callable=AsyncMock, return_value="already_downloaded"),
+    ):
+        resp = client.post("/api/v1/series/910080/download")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "already_downloaded"
+        assert resp.json()["message"] == "gallery already downloaded"
+
+    with (
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
+        patch.object(DownloadPool, "add", new_callable=AsyncMock, return_value="no_pages"),
+    ):
+        resp = client.post("/api/v1/series/910080/download")
+        assert resp.status_code == 422
+    print("Successfully verified API-08 download status vocabulary and start_download responses!")
+
+
+def _write_test_cbz(cbz_path: Path, xml_content: str | None, images: dict[str, bytes]) -> None:
+    cbz_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(cbz_path, "w") as zf:
+        for name, data in images.items():
+            zf.writestr(name, data)
+        if xml_content is not None:
+            zf.writestr("ComicInfo.xml", xml_content.encode("utf-8"))
+
+
+def _make_comic_info_xml(series: str, folder: str = "test-folder", number: int = 1) -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        "<ComicInfo>"
+        f"<Title>{series}</Title>"
+        f"<Series>{series}</Series>"
+        f"<Number>{number}</Number>"
+        "<LanguageISO>en</LanguageISO>"
+        "<PageCount>1</PageCount>"
+        f"<Folder>{folder}</Folder>"
+        "</ComicInfo>"
+    )
+
+
+async def test_api03_cancel_waits_for_save_thread():
+    pool = DownloadPool()
+    gallery = _make_test_gallery(910031, title="Blocked Save Direct")
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    worker_finished = threading.Event()
+
+    def blocking_save(info: dict[str, object], gallery_path: Path, remove_images: bool = True) -> None:
+        worker_started.set()
+        try:
+            release_worker.wait(timeout=5)
+        finally:
+            worker_finished.set()
+
+    async def mark_complete(progress_ctx: DownloadProgressWithLock, info: dict[str, object]) -> None:
+        async with progress_ctx.context_lock() as progress:
+            progress.status = DownloadStatus.COMPLETED
+
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=910031,
+        gallery_title="Blocked Save Direct",
+        total_images=1,
+        status=DownloadStatus.PENDING,
+    )
+    with (
+        patch.object(pool, "_download", side_effect=mark_complete),
+        patch.object(pool, "_sync_save_cbz", side_effect=blocking_save),
+    ):
+        task = asyncio.create_task(pool._download_task(progress_ctx, gallery))  # type: ignore[arg-type]
+        pool._progress[910031] = progress_ctx
+        pool._tasks[910031] = task
+
+        assert await asyncio.to_thread(worker_started.wait, 2)
+        cancel_task = asyncio.create_task(pool.cancel(910031, wait=True))
+        await asyncio.sleep(0.05)
+        assert not cancel_task.done(), "cancel returned while _sync_save_cbz worker thread was still blocked"
+        assert not worker_finished.is_set()
+
+        release_worker.set()
+        await asyncio.wait_for(cancel_task, timeout=2)
+        assert worker_finished.is_set()
+        assert 910031 not in pool._save_tasks
+
+    # exercise add() FileStatus.COMPLETED conversion path + delete_series coordination
+    conv_gallery = _make_test_gallery(910032, title="Blocked Save Convert")
+    conv_path = await make_gallery_path(
+        gallery_title={
+            "main_title": "Blocked Save Convert",
+            "chapter_number": 1,
+            "chapter_title": "",
+            "english_title": None,
+        },
+        gallery_language="english",
+    )
+    sentinel_dir = conv_path / "910032"
+    sentinel_dir.mkdir(parents=True, exist_ok=True)
+    sentinel_file = sentinel_dir / "1.jpg"
+    sentinel_file.write_bytes(b"img")
+
+    conv_started = threading.Event()
+    conv_release = threading.Event()
+    conv_finished = threading.Event()
+
+    def blocking_convert_save(info: dict[str, object], gallery_path: Path, remove_images: bool = True) -> None:
+        conv_started.set()
+        try:
+            conv_release.wait(timeout=5)
+        finally:
+            conv_finished.set()
+
+    with (
+        patch("src.downloader.check_file_status_gallery", new_callable=AsyncMock, return_value=FileStatus.COMPLETED),
+        patch.object(pool, "_sync_save_cbz", side_effect=blocking_convert_save),
+        patch.object(_GalleryScanner, "get_chapter_file", new_callable=AsyncMock, return_value=None),
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=conv_gallery),
+    ):
+        add_task = asyncio.create_task(pool.add(conv_gallery))  # type: ignore[arg-type]
+        assert await asyncio.to_thread(conv_started.wait, 2)
+
+        delete_task = asyncio.create_task(delete_series("910032"))
+        await asyncio.sleep(0.05)
+        assert not delete_task.done(), "delete_series returned while conversion save thread was still blocked"
+        assert sentinel_file.exists(), "delete_series deleted files while conversion save thread was still running"
+
+        conv_release.set()
+        await asyncio.wait_for(delete_task, timeout=2)
+        add_result = await asyncio.wait_for(add_task, timeout=2)
+        assert conv_finished.is_set()
+        assert not sentinel_dir.exists()
+        assert add_result == "cancelled"
+    print("Successfully verified API-03 cancel/delete waits for save worker thread (direct and add conversion)!")
+
+
+async def test_dl05_distinguishes_no_images_from_language():
+    pool = DownloadPool()
+    gallery = _make_test_gallery(910006, title="No Images Archive")
+    gallery_dir = await make_gallery_path(
+        gallery_title={
+            "main_title": "No Images Archive",
+            "chapter_number": 1,
+            "chapter_title": "",
+            "english_title": None,
+        },
+        gallery_language="english",
+    )
+    img_dir = gallery_dir / "910006"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    (img_dir / "readme.txt").write_text("not an image", encoding="utf-8")
+
+    with patch("src.downloader.check_file_status_gallery", new_callable=AsyncMock, return_value=FileStatus.COMPLETED):
+        add_result = await pool.add(gallery)  # type: ignore[arg-type]
+        assert add_result == "no_images", f"expected 'no_images', got {add_result!r}"
+
+    with (
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
+        patch.object(DownloadPool, "add", new_callable=AsyncMock, return_value="no_images"),
+    ):
+        resp = client.post("/api/v1/series/910006/download")
+        assert resp.status_code == 422
+    print("Successfully verified DL-05 distinguishes archive content errors from unsupported language!")
+
+
+def test_xml01_round_trip_and_optional_folder():
+    gallery = _make_test_gallery(920001, title="XML01 Gallery", language="english")
+    gallery["tags"].append(  # type: ignore[union-attr]
+        {"id": 2, "type": "language", "name": "translated", "slug": "translated", "url": "", "count": 1}
+    )
+    gallery["tags"].append(  # type: ignore[union-attr]
+        {"id": 3, "type": "tag", "name": "full color", "slug": "full-color", "url": "", "count": 1}
+    )
+    writer = XMLIOWriter()
+    writer.from_gallery_info(gallery, folder="xml01-folder")  # type: ignore[arg-type]
+    xml_str = writer.to_string()
+    parsed = ComicInfoXML.from_string(xml_str).to_dict()
+    assert parsed["translated"] is True
+    assert parsed["black_and_white"] is False
+    assert parsed["folder"] == "xml01-folder"
+
+    minimal = ComicInfoXML.from_string("<ComicInfo><Title>Min</Title></ComicInfo>").to_dict()
+    assert minimal["folder"] is None
+    assert minimal["translated"] is False
+    assert minimal["black_and_white"] is True
+    print("Successfully verified XML-01 round-trip and optional Folder!")
+
+
+async def test_xml02_page_count_uses_archived_count():
+    gallery = _make_test_gallery(
+        920002,
+        title="XML02 Count Test",
+        pages=[
+            {
+                "number": i,
+                "path": f"g/{i}.jpg",
+                "width": 1,
+                "height": 1,
+                "thumbnail": "",
+                "thumbnail_width": 1,
+                "thumbnail_height": 1,
+            }
+            for i in range(1, 6)
+        ],
+    )
+    assert gallery["num_pages"] == 5
+    gallery_dir = await make_gallery_path(
+        gallery_title={
+            "main_title": "XML02 Count Test",
+            "chapter_number": 1,
+            "chapter_title": "",
+            "english_title": None,
+        },
+        gallery_language="english",
+    )
+    img_dir = gallery_dir / "920002"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    (img_dir / "1.jpg").write_bytes(b"img1")
+    (img_dir / "2.png").write_bytes(b"img2")
+
+    DownloadPool()._sync_save_cbz(gallery, gallery_dir, remove_images=False)  # type: ignore[arg-type]
+    cbz_path = gallery_dir / "920002.cbz"
+    with zipfile.ZipFile(cbz_path, "r") as zf:
+        xml_str = zf.read("ComicInfo.xml").decode("utf-8")
+    parsed = ComicInfoXML.from_string(xml_str).to_dict()
+    assert parsed["page_count"] == 2
+    print("Successfully verified XML-02 uses actual archived image count for PageCount!")
+
+
+def test_xml03_canonical_mapping_and_zero():
+    zero_writer = XMLWriter()
+    zero_writer.create_root("ComicInfo")
+    zero_writer.add_element("Number", 0)
+    assert "<Number>0</Number>" in zero_writer.to_string()
+
+    gallery = _make_test_gallery(920003, title="XML03 Title", language="korean")
+    gallery["tags"] = [
+        {"id": 1, "type": "language", "name": "korean", "slug": "korean", "url": "", "count": 1},
+        {"id": 2, "type": "artist", "name": "Alice", "slug": "alice", "url": "", "count": 1},
+        {"id": 3, "type": "group", "name": "CircleA", "slug": "circlea", "url": "", "count": 1},
+        {"id": 4, "type": "category", "name": "manga", "slug": "manga", "url": "", "count": 1},
+        {"id": 5, "type": "character", "name": "Hero", "slug": "hero", "url": "", "count": 1},
+        {"id": 6, "type": "tag", "name": "Full Color", "slug": "full-color", "url": "", "count": 1},
+    ]
+    writer = XMLIOWriter()
+    writer.from_gallery_info(gallery, folder="xml03")  # type: ignore[arg-type]
+    parsed_xml = ComicInfoXML.from_string(writer.to_string()).to_dict()
+    assert parsed_xml["penciller"] == "Alice"
+    assert parsed_xml["writer"] == "CircleA"
+    assert parsed_xml["genre"] == ["manga"]
+    assert parsed_xml["characters"] == ["Hero"]
+    assert parsed_xml["black_and_white"] is False
+    assert parsed_xml["language"] == "ko"
+
+    parsed_route = _parser(gallery)  # type: ignore[arg-type]
+    assert {"name": "Alice", "role": "penciller"} in parsed_route["authors"]
+    assert {"name": "CircleA", "role": "writer"} in parsed_route["authors"]
+    assert parsed_route["genres"] == ["manga"]
+    assert parsed_route["lang_code"] == "ko"
+
+    unknown_gallery = _make_test_gallery(920004, title="Unknown Lang", language="klingon")
+    unknown_writer = XMLIOWriter()
+    unknown_writer.from_gallery_info(unknown_gallery, folder="unk")  # type: ignore[arg-type]
+    assert ComicInfoXML.from_string(unknown_writer.to_string()).language == ""
+    assert _parser(unknown_gallery)["lang_code"] == ""  # type: ignore[arg-type]
+    print("Successfully verified XML-03 canonical mapping, LanguageISO, case, and zero handling!")
+
+
+async def test_dl07_force_extract_ignores_caches():
+    cbz_path = Path(Config.gallery_path) / "english" / "dl07 test" / "930001.cbz"
+    _write_test_cbz(cbz_path, _make_comic_info_xml("Original Series", "dl07 test"), {"1.jpg": b"a"})
+
+    first = GalleryCbzFile(cbz_path)
+    info = await first.get_info()
+    assert info["series"] == "Original Series"
+
+    stat = cbz_path.stat()
+    stale_payload = {
+        "_archive_mtime_ns": stat.st_mtime_ns,
+        "_archive_size": stat.st_size,
+        "info": {**info, "series": "Stale Cached Series"},
+    }
+    first._info_file.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+    forced = GalleryCbzFile(cbz_path, force_extract=True)
+    fresh_info = await forced.get_info()
+    assert fresh_info["series"] == "Original Series"
+    print("Successfully verified DL-07 force_extract skips memory and JSON caches!")
+
+
+async def test_cbz01_zip_handles_closed_on_error():
+    cbz_path = Path(Config.gallery_path) / "english" / "cbz01 test" / "930002.cbz"
+    _write_test_cbz(cbz_path, None, {"notes.txt": b"no images"})
+
+    opened: list[zipfile.ZipFile] = []
+    real_zipfile = zipfile.ZipFile
+
+    def tracking_zipfile(*args: object, **kwargs: object) -> zipfile.ZipFile:
+        zf = real_zipfile(*args, **kwargs)  # type: ignore[arg-type]
+        opened.append(zf)
+        return zf
+
+    cbz = GalleryCbzFile(cbz_path)
+    with patch("src.manga.zipfile.ZipFile", side_effect=tracking_zipfile):
+        try:
+            await cbz._extract_thumbnail()
+            raise AssertionError("expected FileNotFoundError for archive with no images")
+        except FileNotFoundError:
+            pass
+        try:
+            await cbz._extract_info()
+            raise AssertionError("expected FileNotFoundError for archive with no ComicInfo.xml")
+        except FileNotFoundError:
+            pass
+
+    assert len(opened) == 2
+    assert all(zf.fp is None for zf in opened), "ZIP handle leaked on error path"
+    print("Successfully verified CBZ-01 closes ZIP handles on error paths!")
+
+
+async def test_cbz02_matching_sorting_and_scan_isolation():
+    cbz_path = Path(Config.gallery_path) / "english" / "cbz02 test" / "930003.cbz"
+    _write_test_cbz(
+        cbz_path,
+        None,
+        {
+            "1.JPG": b"page1",
+            "2.png": b"page2",
+            "10.jpg": b"page10",
+            "badxjpg": b"bad",
+            "notes.txt": b"txt",
+            "credits.jpg": b"credits",
+        },
+    )
+    cbz = GalleryCbzFile(cbz_path)
+    pages = await cbz.get_pages()
+    assert [p.page for p in pages] == [1, 2, 10]
+    assert pages[0].mime == "image/jpeg"
+
+    try:
+        CbzPage("credits.jpg", b"x")
+        raise AssertionError("expected ValueError for non-numeric page stem")
+    except ValueError:
+        pass
+
+    thumb = await cbz.get_thumbnail()
+    assert thumb.suffix == ".jpg"
+    assert thumb.read_bytes() == b"page1"
+
+    scan_root = Path(Config.gallery_path) / "cbz02_scan_root"
+    good_dir = scan_root / "english" / "MixedDir"
+    _write_test_cbz(good_dir / "930101.cbz", _make_comic_info_xml("Good", "MixedDir"), {"1.jpg": b"ok"})
+    _write_test_cbz(good_dir / "930102.cbz", None, {"1.jpg": b"noxml"})
+    _write_test_cbz(good_dir / "nonnumeric.cbz", None, {"1.jpg": b"badname"})
+
+    scanner = _GalleryScanner(scan_root)
+    await scanner.scan_gallery_dir("english", "MixedDir")
+    scanned = await scanner.get_gallery_series("MixedDir")
+    assert 930101 in {g.id for g in scanned}
+    assert "nonnumeric.cbz" not in {g.path.name for g in scanned}
+    print("Successfully verified CBZ-02 image matching, numeric sorting, and per-file scan isolation!")
+
+
+async def test_cbz03_scanner_reconciles_deleted_and_preserves_case():
+    scan_root = Path(Config.gallery_path) / "cbz03_scan_root"
+    keep_dir = scan_root / "english" / "MixedCaseSeries"
+    del_dir = scan_root / "english" / "ToDeleteSeries"
+    _write_test_cbz(keep_dir / "930201.cbz", _make_comic_info_xml("Keep", "MixedCaseSeries"), {"1.jpg": b"a"})
+    _write_test_cbz(del_dir / "930202.cbz", _make_comic_info_xml("Delete", "ToDeleteSeries"), {"1.jpg": b"b"})
+
+    scanner = _GalleryScanner(scan_root)
+    await scanner.scan(scan_root)
+    assert "MixedCaseSeries" in scanner._gallery_dirs["english"]
+    assert "ToDeleteSeries" in scanner._gallery_dirs["english"]
+    found = await scanner.contains("english", "mixedcaseseries")
+    assert found is not None and found.path.name == "MixedCaseSeries"
+
+    shutil.rmtree(del_dir)
+    await scanner.scan(scan_root)
+    assert "ToDeleteSeries" not in scanner._gallery_dirs["english"]
+    assert 930202 not in scanner._chapter_files
+    assert "MixedCaseSeries" in scanner._gallery_dirs["english"]
+    print("Successfully verified CBZ-03 scanner reconciles deleted directories and preserves case!")
+
+
+async def test_cbz04_file_status_excludes_self_and_matches_id():
+    series_dir = Path(Config.gallery_path) / "english" / "same title"
+    alt_dir = Path(Config.gallery_path) / "english" / "same title alt"
+    _write_test_cbz(series_dir / "930301.cbz", _make_comic_info_xml("Same Title", "same title"), {"1.jpg": b"a"})
+    _write_test_cbz(alt_dir / "930401.cbz", _make_comic_info_xml("Same Title Alt", "same title alt"), {"1.jpg": b"b"})
+
+    GalleryScanner.clear_gallery_dirs()
+    await GalleryScanner.scan(Path(Config.gallery_path))
+
+    title_parsed = {
+        "main_title": "Same Title",
+        "chapter_number": 1,
+        "chapter_title": "",
+        "english_title": None,
+    }
+    missing_status = await check_file_status(930302, gallery_title=title_parsed, gallery_language="english")
+    assert missing_status != FileStatus.AVAILABLE, "fuzzy fallback matched current gallery directory"
+
+    own_status = await check_file_status(930301, gallery_title=title_parsed, gallery_language="english")
+    assert own_status == FileStatus.CONVERTED
+
+    alt_id_status = await check_file_status(930401, gallery_title=title_parsed, gallery_language="english")
+    assert alt_id_status == FileStatus.CONVERTED
+    print("Successfully verified CBZ-04 excludes current directory and matches explicit gallery IDs!")
+
+
+async def test_cbz05_extract_sets_info_and_invalidates_stale_cache():
+    cbz_path = Path(Config.gallery_path) / "english" / "cbz05 test" / "930501.cbz"
+    _write_test_cbz(cbz_path, _make_comic_info_xml("First Version", "cbz05 test"), {"1.jpg": b"a"})
+
+    cbz = GalleryCbzFile(cbz_path)
+    await cbz._extract()
+    assert cbz.info.get("series") == "First Version"
+
+    # replace archive with updated metadata and distinct mtime/size
+    _write_test_cbz(
+        cbz_path,
+        _make_comic_info_xml("Second Version Updated", "cbz05 test"),
+        {"1.jpg": b"updated-bytes"},
+    )
+    os.utime(cbz_path, (time.time() + 5, time.time() + 5))
+
+    refreshed = GalleryCbzFile(cbz_path)
+    refreshed_info = await refreshed.get_info()
+    assert refreshed_info["series"] == "Second Version Updated"
+    print("Successfully verified CBZ-05 assigns extracted info and invalidates stale .info.json!")
+
+
+async def test_dl06_real_lifespan_closes_all_clients():
+    with TestClient(app):
+        base = NhentaiClient()
+        cached = NhentaiClientWithCache()
+        assert base is not cached
+        assert base._client is not cached._client
+        assert not base._client.is_closed
+        assert not cached._client.is_closed
+        doh_client = DoHAsyncTransport.get_http_client()
+        assert not doh_client.is_closed
+
+    assert base._client.is_closed, "base NhentaiClient httpx client remained open after lifespan shutdown"
+    assert cached._client.is_closed, "NhentaiClientWithCache httpx client remained open after lifespan shutdown"
+    assert doh_client.is_closed, "DoHAsyncTransport HTTP client remained open after lifespan shutdown"
+    # idempotent repeat shutdown
+    await NhentaiClient.close_all()
+    print("Successfully verified DL-06 real lifespan closes base, cached, and DoH HTTP clients!")
+
+
+def test_api05_series_filters():
+    empty_page = {"result": [], "num_pages": 0, "per_page": 25, "total": 0}
+    with patch.object(
+        NhentaiClientWithCache, "search_paginated", new_callable=AsyncMock, return_value=empty_page
+    ) as mock_search:
+        resp = client.get(
+            "/api/v1/series/",
+            params=[
+                ("search", 'language:"japanese"'),
+                ("library_id", "lang-english"),
+                ("library_id", "sort-popular"),
+                ("genre", "manga"),
+            ],
+        )
+        assert resp.status_code == 200
+        mock_search.assert_awaited_once()
+        query_arg, sort_arg, page_arg = mock_search.await_args.args  # type: ignore[union-attr]
+        assert 'language:"japanese"' in query_arg
+        assert 'language:"english"' not in query_arg
+        assert 'category:"manga"' in query_arg
+        assert sort_arg == "popular"
+        assert page_arg == 1
+
+    for bad_lib in ("invalid", "lang-", "unknown-foo", "lang-klingon", "sort-bogus"):
+        resp = client.get("/api/v1/series/", params={"library_id": bad_lib})
+        assert resp.status_code == 400, f"expected 400 for library_id={bad_lib!r}, got {resp.status_code}"
+
+    assert client.get("/api/v1/series/", params={"page": -1}).status_code == 400
+    assert client.get("/api/v1/series/", params={"read_status": "BOGUS"}).status_code == 400
+
+    with (
+        patch.object(NhentaiClientWithCache, "search_paginated", new_callable=AsyncMock) as mock_search,
+        patch.object(NhentaiClientWithCache, "get_homepage_paginated", new_callable=AsyncMock) as mock_home,
+    ):
+        for params in (
+            {"deleted": "true"},
+            {"collection_id": "col-1"},
+            {"read_status": "READ"},
+        ):
+            resp = client.get("/api/v1/series/", params=params)
+            assert resp.status_code == 200
+            assert resp.json()["empty"] is True
+            assert resp.json()["content"] == []
+        mock_search.assert_not_called()
+        mock_home.assert_not_called()
+    print("Successfully verified API-05 series filter translation, validation, and empty responses!")
+
+
+def test_api06_stable_list_dto_and_pagination():
+    item = {
+        "id": 950101,
+        "media_id": "m-950101",
+        "english_title": "Stable List Item",
+        "thumbnail": "t.jpg",
+        "thumbnail_width": 100,
+        "thumbnail_height": 150,
+        "tag_ids": [99999],
+    }
+    dto_unknown = list_item_to_series_dto(item)  # type: ignore[arg-type]
+    assert dto_unknown["created"] == UNKNOWN_TIMESTAMP_ISO
+    assert dto_unknown["lastModified"] == UNKNOWN_TIMESTAMP_ISO
+    assert dto_unknown["fileLastModified"] == UNKNOWN_TIMESTAMP_ISO
+    assert dto_unknown["booksMetadata"]["releaseDate"] == UNKNOWN_RELEASE_DATE
+    assert dto_unknown["metadata"]["language"] == ""
+
+    dto_ja = list_item_to_series_dto({**item, "tag_ids": [6346]})  # type: ignore[arg-type]
+    assert dto_ja["metadata"]["language"] == "ja"
+    dto_zh = list_item_to_series_dto({**item, "tag_ids": [29963]})  # type: ignore[arg-type]
+    assert dto_zh["metadata"]["language"] == "zh"
+    dto_db_ko = list_item_to_series_dto(item, language_id_map={99999: "korean"})  # type: ignore[arg-type]
+    assert dto_db_ko["metadata"]["language"] == "ko"
+
+    paginated = {"result": [item], "num_pages": 4, "per_page": 25, "total": 92}
+    with (
+        patch.object(NhentaiClientWithCache, "get_homepage_paginated", new_callable=AsyncMock, return_value=paginated),
+        patch.object(
+            MetadataCacheManager, "get_language_tag_map", new_callable=AsyncMock, return_value={99999: "korean"}
+        ),
+    ):
+        resp = client.get("/api/v1/series/", params={"page": 1})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["size"] == 25
+    assert body["pageable"]["pageSize"] == 25
+    assert body["pageable"]["pageNumber"] == 1
+    assert body["pageable"]["offset"] == 25
+    assert body["totalElements"] == 92
+    assert body["totalPages"] == 4
+    assert body["first"] is False
+    assert body["last"] is False
+    assert body["content"][0]["metadata"]["language"] == "ko"
+
+    gallery = _make_test_gallery(950102)
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery):
+        paged_books = client.get("/api/v1/series/950102/books", params={"unpaged": "false"}).json()
+        assert paged_books["size"] == 20
+        assert paged_books["pageable"]["pageSize"] == 20
+        assert paged_books["pageable"]["paged"] is True
+        assert paged_books["pageable"]["unpaged"] is False
+
+        unpaged_books = client.get("/api/v1/series/950102/books", params={"unpaged": "true"}).json()
+        assert unpaged_books["size"] == 1
+        assert unpaged_books["pageable"]["pageSize"] == 1
+        assert unpaged_books["pageable"]["paged"] is False
+        assert unpaged_books["pageable"]["unpaged"] is True
+    print("Successfully verified API-06 stable list DTO metadata and consistent pagination!")
+
+
+def test_api07_route_coherence_and_cache():
+    with patch.object(
+        NhentaiClientWithCache,
+        "get_all_tags_by_type",
+        new_callable=AsyncMock,
+        return_value=[{"id": 1, "type": "category", "name": "cached-genre", "slug": "cg", "url": "", "count": 500}],
+    ) as mock_tags:
+        resp = client.get("/api/v1/genres")
+        assert resp.status_code == 200
+        assert resp.json() == ["cached-genre"]
+        mock_tags.assert_called_once_with("category", minimum_count=200)
+        assert client.get("/api/v1/genres", params={"collection_id": "c1"}).json() == []
+
+    with patch.object(
+        NhentaiClientWithCache,
+        "get_all_tags_by_type",
+        new_callable=AsyncMock,
+        return_value=[{"id": 2, "type": "group", "name": "cached-pub", "slug": "cp", "url": "", "count": 500}],
+    ) as mock_tags:
+        resp = client.get("/api/v1/publishers")
+        assert resp.status_code == 200
+        assert resp.json() == ["cached-pub"]
+        mock_tags.assert_called_once_with("group", minimum_count=200)
+        assert client.get("/api/v1/publishers", params={"collection_id": "c1"}).json() == []
+
+    gallery = _make_test_gallery(950201)
+    gallery["tags"].append(  # type: ignore[union-attr]
+        {"id": 7, "type": "tag", "name": "series-specific-tag", "slug": "sst", "url": "/tag/sst/", "count": 5}
+    )
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery):
+        resp = client.get("/api/v1/tags/book", params={"series_id": "950201"})
+        assert resp.status_code == 200
+        assert resp.json() == ["series-specific-tag"]
+    assert client.get("/api/v1/tags/book", params={"series_id": "abc"}).status_code == 400
+    assert client.get("/api/v1/tags/book", params={"readlist_id": "rl1"}).json() == []
+    assert client.get("/api/v1/tags/series", params={"collection_id": "c1"}).json() == []
+    assert client.get("/api/v1/tags", params={"collection_id": "c1"}, follow_redirects=False).json() == []
+
+    assert client.get("/api/v1/collections", params={"page": -1}, follow_redirects=False).status_code == 400
+    col_series = client.get("/api/v1/collections/col-1/series", params={"page": 0, "size": 10})
+    assert col_series.status_code == 200
+    assert col_series.json()["size"] == 10
+    assert col_series.json()["pageable"]["pageSize"] == 10
+
+    for stub_path in ("/api/v1/books", "/api/v1/readlists", "/api/v1/readlists/1"):
+        stub_resp = client.get(stub_path, follow_redirects=False)
+        assert stub_resp.status_code == 404
+        assert stub_resp.text == "Won't be implemented"
+    print("Successfully verified API-07 route cache usage, tag filters, and explicit stubs!")
+
+
+async def test_kv_taxonomy_catalog_cache():
+    cached_client = NhentaiClientWithCache()
+    kv = KeyValueCacheManager()
+
+    # old background tag populate plumbing and relational catalog readers must be gone
+    for removed in ("_tag_worker_task", "_tag_update_queue", "_running_tag_updates", "_background_update_tags"):
+        assert not hasattr(cached_client, removed), f"{removed} should be removed from NhentaiClientWithCache"
+    assert not hasattr(Config, "background_tag_fetch_enabled")
+    assert not hasattr(MetadataCacheManager, "get_genres")
+    assert not hasattr(MetadataCacheManager, "get_publishers")
+
+    # seed an incidental low-count category via save_series and ensure catalog still fetches page 1
+    await kv.remove("tags_catalog_category")
+    with patch.object(NhentaiClient, "get_tags_by_type", new_callable=AsyncMock) as mock_get_tags:
+        mock_get_tags.return_value = {
+            "result": [
+                {"id": 1, "type": "category", "name": "doujinshi", "slug": "doujinshi", "url": "", "count": 500},
+                {"id": 2, "type": "category", "name": "manga", "slug": "manga", "url": "", "count": 300},
+                {"id": 3, "type": "category", "name": "misc", "slug": "misc", "url": "", "count": 50},
+            ],
+            "num_pages": 1,
+            "total": 3,
+        }
+        cold = await cached_client.get_all_tags_by_type("category", minimum_count=200)
+        assert [t["name"] for t in cold] == ["doujinshi", "manga"]
+        mock_get_tags.assert_called_once()
+
+    # warm read matches cold output and different minimum_count reuses same cached page 1
+    with patch.object(NhentaiClient, "get_tags_by_type", new_callable=AsyncMock) as mock_get_tags:
+        warm = await cached_client.get_all_tags_by_type("category", minimum_count=200)
+        assert warm == cold
+        broader = await cached_client.get_all_tags_by_type("category", minimum_count=10)
+        assert [t["name"] for t in broader] == ["doujinshi", "manga", "misc"]
+        mock_get_tags.assert_not_called()
+
+    # concurrent cold calls coalesce under the per-tag_type lock
+    await kv.remove("tags_catalog_parody")
+    call_count = 0
+
+    async def _slow_tags(
+        tag_type: str, page: int = 1, per_page: int = 100, sort: object = "popular"
+    ) -> dict[str, object]:
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.05)
+        return {
+            "result": [
+                {"id": 99, "type": tag_type, "name": "original", "slug": "original", "url": "", "count": 1000},
+            ],
+            "num_pages": 1,
+            "total": 1,
+        }
+
+    with patch.object(NhentaiClient, "get_tags_by_type", side_effect=_slow_tags):
+        results = await asyncio.gather(
+            cached_client.get_all_tags_by_type("parody", minimum_count=5),
+            cached_client.get_all_tags_by_type("parody", minimum_count=5),
+            cached_client.get_all_tags_by_type("parody", minimum_count=5),
+        )
+    assert call_count == 1, f"expected 1 coalesced upstream call, got {call_count}"
+    assert all([t["name"] for t in r] == ["original"] for r in results)
+    print("Successfully verified KV taxonomy catalog cache, filtering consistency, and stampede lock!")
+
+
+def test_no_trailing_slash_redirects():
+    mock_page = {"result": [], "num_pages": 0, "per_page": 25, "total": 0}
+    with patch.object(NhentaiClientWithCache, "get_homepage_paginated", new_callable=AsyncMock, return_value=mock_page):
+        for path, expected_status in (
+            ("/api/v1/libraries", 200),
+            ("/api/v1/series?page=0", 200),
+            ("/api/v1/collections", 200),
+            ("/api/v1/tags", 200),
+            ("/api/v1/books", 404),
+            ("/api/v1/readlists", 404),
+        ):
+            resp = client.get(path, follow_redirects=False)
+            assert resp.status_code == expected_status, (
+                f"{path} returned {resp.status_code} (location={resp.headers.get('location')}), "
+                f"expected direct {expected_status}"
+            )
+    print("Successfully verified direct responses without 307 trailing-slash redirects!")
+
+
+def test_dead01_02_03_04_cleanup():
+    assert not Path("src/extensions.py").exists()
+    assert not hasattr(config_module, "ONION_BASE_URL")
+    assert not hasattr(DownloadPool, "_update_progress_and_task")
+    assert not hasattr(DownloadPool, "get_paginate_progress")
+    assert not hasattr(DownloadPool, "is_downloading")
+    assert not hasattr(DatabaseManager, "get_sync_session")
+    assert not hasattr(DatabaseManager, "session_scope_sync")
+    assert not hasattr(XMLReader, "parse_file")
+    assert not hasattr(XMLReader, "dump")
+    assert not hasattr(XMLIOWriter, "save")
+    assert not hasattr(FileStatus, "PLACEHOLDER")
+    for removed in ("extract_top_level_domain", "generate_cache_keys", "CacheEntry", "ThumbnailCache"):
+        assert not hasattr(cache_module, removed), f"{removed} should be removed from src.utils.cache"
+    for removed in ("add_genres", "add_publishers", "set_genres", "set_publishers"):
+        assert not hasattr(MetadataCacheManager, removed), f"{removed} should be removed from MetadataCacheManager"
+
+    assert not hasattr(app_module, "user_ctx")
+    assert not hasattr(app_module, "context_middleware")
+    for path in ("/", "/generate-api-key"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["stub"] is True
+        assert "note" in body
+        assert "api_key" in body
+        assert "original_data" in body
+
+    assert "__del__" not in CbzPage.__dict__
+
+    # verify AutoDiscard.__del__ emits no warning during GC after shutdown_all
+    warnings_seen: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                warnings_seen.append(record.getMessage())
+
+    handler = _Capture()
+    ad_logger = logging.getLogger("AutoDiscard")
+    ad_logger.addHandler(handler)
+    try:
+        dummy = type("DummyGC", (), {"_pages": [1]})()
+
+        async def _exercise_gc() -> None:
+            inst = AutoDiscard(dummy, "_pages", threshold=600)
+            await AutoDiscard.shutdown_all()
+            del inst
+            gc.collect()
+
+        asyncio.run(_exercise_gc())
+    finally:
+        ad_logger.removeHandler(handler)
+    assert not warnings_seen, f"unexpected AutoDiscard warnings: {warnings_seen}"
+    print("Successfully verified DEAD-01..04 cleanup and CbzPage/AutoDiscard lifecycle fixes!")
 
 
 asyncio.run(test_kv_cache())
 asyncio.run(test_harvesting())
+test_config_addr_env()
+test_html_escaping()
+asyncio.run(test_auth_headers())
+asyncio.run(test_get_gallery_inflight())
+asyncio.run(test_health_cdn_dependency())
+test_health_status_codes()
+asyncio.run(test_dl01_save_cbz_failure_cleanup())
+asyncio.run(test_dl05_empty_pages_handling())
+asyncio.run(test_dl05_distinguishes_no_images_from_language())
+asyncio.run(test_dl02_uses_page_info_path())
+asyncio.run(test_dl04_book_page_cache())
+asyncio.run(test_dl03_add_releases_lock_during_io())
+asyncio.run(test_api03_cancel_waits_and_delete_coordinates())
+asyncio.run(test_api03_cancel_waits_for_save_thread())
+asyncio.run(test_lang01_korean_and_boundary())
+test_api02_redownload_round_trip()
+test_api08_status_vocabulary_and_start_download()
+test_komga_dto_parity()
+test_xml01_round_trip_and_optional_folder()
+asyncio.run(test_xml02_page_count_uses_archived_count())
+test_xml03_canonical_mapping_and_zero()
+asyncio.run(test_dl07_force_extract_ignores_caches())
+asyncio.run(test_cbz01_zip_handles_closed_on_error())
+asyncio.run(test_cbz02_matching_sorting_and_scan_isolation())
+asyncio.run(test_cbz03_scanner_reconciles_deleted_and_preserves_case())
+asyncio.run(test_cbz04_file_status_excludes_self_and_matches_id())
+asyncio.run(test_cbz05_extract_sets_info_and_invalidates_stale_cache())
+asyncio.run(test_dl06_graceful_shutdown())
+test_api05_series_filters()
+test_api06_stable_list_dto_and_pagination()
+test_api07_route_coherence_and_cache()
+asyncio.run(test_kv_taxonomy_catalog_cache())
+test_no_trailing_slash_redirects()
+test_dead01_02_03_04_cleanup()
+asyncio.run(test_dl06_real_lifespan_closes_all_clients())
 
 
 # Clean up

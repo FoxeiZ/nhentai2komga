@@ -20,7 +20,9 @@ async def get_publishers(
     library_id: Annotated[list[str] | None, Query()] = None,
     collection_id: Annotated[str | None, Query()] = None,
 ) -> list[str]:
-    """list publishers from dynamic persistent cache or taxonomy api fallback"""
+    """list popular publishers from the kv-cached taxonomy catalog"""
+    if collection_id:
+        return []
     client = NhentaiClientWithCache()
     publishers = await client.get_all_tags_by_type("group", minimum_count=200)
     return [p["name"] for p in publishers]

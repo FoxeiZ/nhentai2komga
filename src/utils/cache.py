@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
-from urllib.parse import urlparse
 
 from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
@@ -55,96 +51,10 @@ TYPE_MAP = {
 V = TypeVar("V")
 K = TypeVar("K")
 
-__all__ = ("LRUCache", "MetadataCacheManager", "ThumbnailCache")
+__all__ = ("KeyValueCacheManager", "LRUCache", "MetadataCacheManager")
 
 
 logger = get_logger(__name__)
-
-
-def extract_top_level_domain(url: str) -> str:
-    try:
-        parsed = urlparse(f"https://{url}" if not url.startswith(("http://", "https://")) else url)
-        hostname = parsed.hostname or parsed.netloc
-
-        if not hostname:
-            return url
-
-        # Handle IP addresses and localhost - return as-is
-        if re.match(r"^(\d{1,3}\.){3}\d{1,3}$", hostname) or hostname in (
-            "localhost",
-            "127.0.0.1",
-        ):
-            return parsed.netloc or hostname
-
-        # Split domain parts
-        parts = hostname.split(".")
-        if len(parts) < 2:
-            return parsed.netloc or hostname
-
-        # Extract top-level domain (last 2 parts for most cases)
-        # Handle special cases like .co.uk, .com.au, etc.
-        top_domain = (
-            ".".join(parts[-3:])
-            if len(parts) >= 3
-            and parts[-2]
-            in (
-                "co",
-                "com",
-                "net",
-                "org",
-                "gov",
-                "edu",
-                "ac",
-            )
-            else ".".join(parts[-2:])
-        )
-
-        return top_domain
-
-    except Exception:
-        return url
-
-
-def generate_cache_keys(url: str) -> tuple[str, str]:
-    try:
-        if url.startswith(("http://", "https://")):
-            parsed = urlparse(url)
-            domain = extract_top_level_domain(parsed.netloc)
-            path = parsed.path
-        else:
-            # format: netloc/path
-            parts = url.split("/", 1)
-            if len(parts) == 1:
-                domain = extract_top_level_domain(parts[0])
-                path = "/"
-            else:
-                domain = extract_top_level_domain(parts[0])
-                path = "/" + parts[1]
-
-        domain_key = f"{domain}{path}"
-        return domain_key, url
-
-    except Exception:
-        # fallback
-        return url, url
-
-
-@dataclass
-class CacheEntry:
-    data: bytes
-    headers: dict[str, str]
-    size: int
-    created_at: float
-    last_accessed: float
-    access_count: int
-    content_type: str | None = None
-
-    def is_expired(self, ttl: float) -> bool:
-        return time.time() - self.created_at > ttl
-
-    def touch(self) -> None:
-        self.last_accessed = time.time()
-        self.access_count += 1
 
 
 class LRUCache(OrderedDict[K, V]):
@@ -180,31 +90,15 @@ class LRUCache(OrderedDict[K, V]):
             super().clear()
 
 
-class ThumbnailCache(LRUCache[str, bytes], Singleton):
-    """Cache for thumbnail images to avoid re-fetching the same content."""
-
-    def __init__(self):
-        super().__init__(max_size=getattr(Config, "thumbnail_cache_size", 200))
-
-    def read(self, key: Path | str) -> bytes:
-        key = Path(key)
-        if content := self.get(key.name):
-            return content
-
-        if not key.exists():
-            raise FileNotFoundError(f"Path {key} does not exist.")
-        if not key.is_file():
-            raise ValueError(f"Path {key} is not a file.")
-
-        content = key.read_bytes()
-        self.put(key.name, content)
-        return content
-
-
 class KeyValueCacheManager(Singleton):
     def __init__(self) -> None:
         super().__init__()
         self._database = DatabaseManager()
+
+    @staticmethod
+    def _matching_types(type: str) -> tuple[str, ...]:
+        # generic reads cover both plain and auto-json entries for backwards compatibility
+        return ("generic", "json") if type == "generic" else (type,)
 
     async def put(
         self,
@@ -219,16 +113,12 @@ class KeyValueCacheManager(Singleton):
                 type = "json"
 
         async with self._database.session_scope() as session:
-            stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
+            # key is the primary key, so a key can only hold one typed entry at a time
+            stmt = select(KeyValueData).where(KeyValueData.key == key)
             cache_entry = (await session.exec(stmt)).first()
             if cache_entry:
                 if cache_entry.type != type:
-                    logger.warning(
-                        "cache entry type mismatch for key %s: expected %s but got %s",
-                        key,
-                        cache_entry.type,
-                        type,
-                    )
+                    logger.debug("cache entry %s changed type from %s to %s", key, cache_entry.type, type)
                 cache_entry.value = value
                 cache_entry.ttl = ttl
                 cache_entry.created_at = time.time()
@@ -257,9 +147,11 @@ class KeyValueCacheManager(Singleton):
         self, key: str, type: str = "generic", check_ttl: bool = True
     ) -> str | dict[Any, Any] | list[Any] | None:
         async with self._database.session_scope() as session:
-            stmt = select(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)
+            stmt = select(KeyValueData).where(KeyValueData.key == key)
             cache_entry = (await session.exec(stmt)).first()
             if not cache_entry:
+                return None
+            if cache_entry.type not in self._matching_types(type):
                 return None
             if check_ttl:
                 ttl_to_use = cache_entry.ttl
@@ -274,7 +166,7 @@ class KeyValueCacheManager(Singleton):
                     is_expired = time.time() - cache_entry.created_at > ttl_to_use
 
                 if is_expired:
-                    logger.debug("custom cache entry %s of type %s expired", key, type)
+                    logger.debug("custom cache entry %s of type %s expired", key, cache_entry.type)
                     return None
 
             value = cache_entry.value
@@ -282,24 +174,30 @@ class KeyValueCacheManager(Singleton):
                 try:
                     value = json.loads(value)
                 except json.JSONDecodeError:
-                    logger.warning("failed to decode json cache entry %s of type %s", key, type)
+                    logger.warning("failed to decode json cache entry %s of type %s", key, cache_entry.type)
             return value
 
     async def remove(self, key: str, type: str = "generic") -> None:
+        matching_types = self._matching_types(type)
         async with self._database.session_scope() as session:
             await session.exec(
-                delete(KeyValueData).where(KeyValueData.key == key, KeyValueData.type == type)  # type: ignore[arg-type]
+                delete(KeyValueData).where(
+                    KeyValueData.key == key,  # type: ignore[arg-type]
+                    KeyValueData.type.in_(matching_types),  # type: ignore[arg-type]
+                )
             )
 
     async def clear(self, type: str = "generic") -> None:
+        matching_types = self._matching_types(type)
         async with self._database.session_scope() as session:
             await session.exec(
-                delete(KeyValueData).where(KeyValueData.type == type)  # type: ignore[arg-type]
+                delete(KeyValueData).where(KeyValueData.type.in_(matching_types))  # type: ignore[arg-type]
             )
 
     async def discard_expired(self, type: str = "generic") -> None:
+        matching_types = self._matching_types(type)
         async with self._database.session_scope() as session:
-            stmt = select(KeyValueData).where(KeyValueData.type == type)
+            stmt = select(KeyValueData).where(KeyValueData.type.in_(matching_types))  # type: ignore[arg-type]
             cache_entries = (await session.exec(stmt)).all()
             now = time.time()
             expired_keys: list[str] = []
@@ -313,13 +211,13 @@ class KeyValueCacheManager(Singleton):
                     is_expired = now - entry.created_at > ttl_to_use
 
                 if is_expired:
-                    logger.debug("discarding expired custom cache entry %s of type %s", entry.key, type)
+                    logger.debug("discarding expired custom cache entry %s of type %s", entry.key, entry.type)
                     expired_keys.append(entry.key)
 
             if expired_keys:
                 await session.exec(
                     delete(KeyValueData).where(
-                        KeyValueData.type == type,  # type: ignore[arg-type]
+                        KeyValueData.type.in_(matching_types),  # type: ignore[arg-type]
                         KeyValueData.key.in_(expired_keys),  # type: ignore[arg-type]
                     )
                 )
@@ -520,45 +418,11 @@ class MetadataCacheManager(Singleton):
         async with self._database.session_scope() as session:
             await self._save_tags_impl(session, tags, tag_type)
 
-    async def get_genres(self) -> list[str] | None:
+    async def get_language_tag_map(self) -> dict[int, str]:
         async with self._database.session_scope() as session:
-            stmt = select(Category)
+            stmt = select(Language)
             results = (await session.exec(stmt)).all()
-            if not results:
-                return None
-            max_updated = max(r.updated_at for r in results)
-            if time.time() - max_updated > Config.metadata_cache_ttl:
-                logger.debug("genres metadata cache expired")
-                return None
-            return [r.name for r in results]
-
-    async def get_publishers(self) -> list[str] | None:
-        async with self._database.session_scope() as session:
-            stmt = select(Group)
-            results = (await session.exec(stmt)).all()
-            if not results:
-                return None
-            max_updated = max(r.updated_at for r in results)
-            if time.time() - max_updated > Config.metadata_cache_ttl:
-                logger.debug("publishers metadata cache expired")
-                return None
-            return [r.name for r in results]
-
-    async def add_genres(self, genres: list[str] | list[TagResponse]) -> None:
-        await self._save_tags(genres, "category")
-
-    async def add_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
-        await self._save_tags(publishers, "group")
-
-    async def set_genres(self, genres: list[str] | list[TagResponse]) -> None:
-        async with self._database.session_scope() as session:
-            await session.exec(delete(Category))
-            await self._save_tags_impl(session, genres, "category")
-
-    async def set_publishers(self, publishers: list[str] | list[TagResponse]) -> None:
-        async with self._database.session_scope() as session:
-            await session.exec(delete(Group))
-            await self._save_tags_impl(session, publishers, "group")
+            return {r.id: r.name.lower() for r in results if r.id is not None and r.name}
 
 
 def _series_to_gallery_detail(series: Series) -> GalleryDetailResponse:

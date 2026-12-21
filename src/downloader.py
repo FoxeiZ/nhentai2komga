@@ -17,6 +17,7 @@ from .config import Config
 from .enums import DownloadStatus, FileStatus
 from .manga import (
     SUPPORTED_IMAGE_TYPES,
+    UnsupportedLanguageError,
     check_file_status_gallery,
     clean_and_parse_title,
     make_gallery_path,
@@ -26,7 +27,6 @@ from .utils.singleton import Singleton
 from .utils.xml import XMLIOWriter
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
     from typing import Any
 
     from ._types.nhentai import GalleryDetailResponse
@@ -52,7 +52,7 @@ class DownloadProgress:
 
     @property
     def is_complete(self) -> bool:
-        return self.downloaded_images == self.total_images
+        return self.total_images > 0 and self.downloaded_images == self.total_images
 
 
 class DownloadProgressWithLock:
@@ -84,7 +84,9 @@ class DownloadPool(Singleton):
         self._image_semaphore = Semaphore(max_image_workers)
         self._progress: dict[int, DownloadProgressWithLock] = {}
         self._lock = AsyncLock()
-        self._tasks: dict[int, asyncio.Task[None]] = {}
+        self._tasks: dict[int, asyncio.Task[Any]] = {}
+        self._save_tasks: dict[int, asyncio.Task[None]] = {}
+        self._reserved: set[int] = set()
 
     async def _download(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
         """Download images for the given gallery information."""
@@ -108,34 +110,57 @@ class DownloadPool(Singleton):
                 )
                 return
 
+            pages = info.get("pages", [])
+            if not pages:
+                logger.error("gallery ID %d has no pages metadata", gallery_id)
+                async with progress_ctx.context_lock() as progress:
+                    progress.status = DownloadStatus.FAILED
+                return
+
             logger.info("downloading images for gallery '%s' ID: %d", gallery_title, gallery_id)
             async with progress_ctx.context_lock() as progress:
                 progress.status = DownloadStatus.DOWNLOADING
 
-            gallery_path, _ = await make_gallery_path(
-                gallery_title=gallery_title_parsed,
-                gallery_language=gallery_language,
-                cache=True,
-            )
+            try:
+                gallery_path, _ = await make_gallery_path(
+                    gallery_title=gallery_title_parsed,
+                    gallery_language=gallery_language,
+                    cache=True,
+                )
+            except ValueError as e:
+                logger.error("unsupported gallery path for ID %d: %s", gallery_id, e)
+                async with progress_ctx.context_lock() as progress:
+                    progress.status = DownloadStatus.FAILED
+                return
+
             gallery_path = gallery_path / str(gallery_id)
             await asyncio.to_thread(gallery_path.mkdir, exist_ok=True, parents=True)
 
             download_tasks: list[asyncio.Task[None]] = []
             try:
-                for img_idx, image in enumerate(info.get("pages", []), start=1):
+                for img_idx, image in enumerate(pages, start=1):
                     async with progress_ctx.context_lock() as progress:
                         if progress.status == DownloadStatus.CANCELLED:
                             break
 
-                    ext = image["path"].split(".")[-1].lower() if image.get("path") else "jpg"
+                    page_path = image.get("path")
+                    if not page_path:
+                        await self._on_download_image_error(
+                            gallery_id,
+                            ValueError(f"missing CDN path for gallery {gallery_id} page {img_idx}"),
+                        )
+                        continue
+
+                    ext = Path(page_path).suffix.lstrip(".").lower() or "jpg"
                     path = gallery_path / f"{img_idx}.{ext}"
 
-                    task = asyncio.create_task(self._download_image(info["media_id"], img_idx, ext, path, gallery_id))
+                    task = asyncio.create_task(self._download_image(page_path, img_idx, ext, path, gallery_id))
                     download_tasks.append(task)
 
                 if not download_tasks:
                     async with progress_ctx.context_lock() as progress:
-                        progress.status = DownloadStatus.COMPLETED
+                        if progress.status != DownloadStatus.CANCELLED:
+                            progress.status = DownloadStatus.FAILED
                 else:
                     results = await asyncio.gather(*download_tasks, return_exceptions=True)
                     for result in results:
@@ -188,7 +213,7 @@ class DownloadPool(Singleton):
                 else:
                     progress.status = DownloadStatus.MISSING
 
-    async def _download_image(self, media_id: str, page_number: int, ext: str, path: Path, gallery_id: int):
+    async def _download_image(self, page_path: str, page_number: int, ext: str, path: Path, gallery_id: int):
         async with self._image_semaphore:
             if await asyncio.to_thread(path.exists):
                 logger.debug("image already exists: %s", path)
@@ -208,7 +233,6 @@ class DownloadPool(Singleton):
             tmp_path = path.with_suffix(path.suffix + ".tmp")
             try:
                 client = NhentaiClient()
-                page_path = f"galleries/{media_id}/{page_number}.{ext}"
                 written_bytes = 0
 
                 async with await anyio.open_file(tmp_path, "wb") as f:
@@ -231,16 +255,6 @@ class DownloadPool(Singleton):
                         await anyio.Path(tmp_path).unlink()
                 await self._on_download_image_error(gallery_id, e)
 
-    async def _update_progress_and_task(
-        self,
-        gallery_id: int,
-        progress_ctx: DownloadProgressWithLock,
-        task: asyncio.Task[None],
-    ):
-        async with self._lock:
-            self._progress[gallery_id] = progress_ctx
-            self._tasks[gallery_id] = task
-
     async def _remove_progress_and_task(self, gallery_id: int):
         async with self._lock:
             self._progress.pop(gallery_id, None)
@@ -252,12 +266,22 @@ class DownloadPool(Singleton):
 
         async with self._lock:
             active_tasks = [task for task in self._tasks.values() if not task.done()]
+            active_save_tasks = [task for task in self._save_tasks.values() if not task.done()]
             for task in active_tasks:
                 task.cancel()
             self._tasks.clear()
+            self._progress.clear()
+            self._reserved.clear()
 
         if wait and active_tasks:
             await asyncio.gather(*active_tasks, return_exceptions=True)
+
+        if wait:
+            async with self._lock:
+                remaining_saves = [task for task in self._save_tasks.values() if not task.done()]
+            all_saves = list({*active_save_tasks, *remaining_saves})
+            if all_saves:
+                await asyncio.gather(*all_saves, return_exceptions=True)
 
         logger.info("download pool shutdown complete")
 
@@ -280,9 +304,12 @@ class DownloadPool(Singleton):
                         cbz_zip.write(img_file, img_file.name)
                         total_images += 1
 
+                if total_images == 0:
+                    raise ValueError(f"no supported image files found for gallery {info['id']}")
+
                 with cbz_zip.open("ComicInfo.xml", "w") as f:
                     xml_writer = XMLIOWriter()
-                    xml_writer.from_gallery_info(info, folder=img_dir.parent.name)
+                    xml_writer.from_gallery_info(info, folder=img_dir.parent.name, page_count=total_images)
                     xml_writer.write_to_file(f)
         except Exception:
             if file_path.exists():
@@ -296,7 +323,15 @@ class DownloadPool(Singleton):
                     img_file.unlink()
             img_dir.rmdir()
 
+    def _log_detached_save_exception(self, gallery_id: int, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("background CBZ save failed for gallery ID %d: %s", gallery_id, exc)
+
     async def save_cbz(self, info: GalleryDetailResponse, remove_images: bool = True):
+        gallery_id = info["id"]
         title_dict = info.get("title", {})
         raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
         gallery_title_parsed = clean_and_parse_title(raw_title)
@@ -308,117 +343,205 @@ class DownloadPool(Singleton):
         gallery_path, scan_callback = await make_gallery_path(
             gallery_title=gallery_title_parsed, gallery_language=gallery_language, cache=True
         )
-        await asyncio.to_thread(
-            self._sync_save_cbz,
-            info,
-            gallery_path,
-            remove_images,
-        )
+
+        # keep the worker task uncancelled under shield so cancel/shutdown can await real thread exit
+        save_task: asyncio.Task[None] | None = None
+
+        async def _run_save() -> None:
+            try:
+                await asyncio.to_thread(
+                    self._sync_save_cbz,
+                    info,
+                    gallery_path,
+                    remove_images,
+                )
+            finally:
+                async with self._lock:
+                    if self._save_tasks.get(gallery_id) is save_task:
+                        self._save_tasks.pop(gallery_id, None)
+
+        save_task = asyncio.create_task(_run_save())
+        save_task.add_done_callback(lambda t, gid=gallery_id: self._log_detached_save_exception(gid, t))
+        async with self._lock:
+            self._save_tasks[gallery_id] = save_task
+
+        await asyncio.shield(save_task)
         await scan_callback()
 
-    async def add(self, info: GalleryDetailResponse):
+    async def _convert_task(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> str:
+        gallery_id = info["id"]
+        try:
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.DOWNLOADING
+            await self.save_cbz(info)
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.COMPLETED
+            return "converted"
+        except UnsupportedLanguageError as e:
+            logger.error("unsupported gallery language for ID %d: %s", gallery_id, e)
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.FAILED
+            return "unsupported_language"
+        except ValueError as e:
+            logger.error("invalid archive content for gallery ID %d: %s", gallery_id, e)
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.FAILED
+            return "no_images"
+        except asyncio.CancelledError:
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.CANCELLED
+            raise
+        except Exception as e:
+            logger.error("failed to convert gallery ID %d to CBZ: %s", gallery_id, e)
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.FAILED
+            raise
+        finally:
+            await self._remove_progress_and_task(gallery_id)
+
+    async def add(self, info: GalleryDetailResponse) -> str:
         """submit a download task for the given gallery information"""
         gallery_id = info["id"]
 
         async with self._lock:
-            if gallery_id in self._progress:
+            if gallery_id in self._progress or gallery_id in self._reserved:
                 logger.info(
                     "gallery ID %d is already being downloaded, skipping submission",
                     gallery_id,
                 )
-                return
+                return "already_downloading"
+            # reserve gallery id so concurrent add calls skip without holding global lock across I/O
+            self._reserved.add(gallery_id)
 
-            file_status = await check_file_status_gallery(gallery_info=info)
+        try:
+            pages = info.get("pages", [])
+            if not pages:
+                logger.error("gallery ID %d has no pages metadata, skipping download", gallery_id)
+                return "no_pages"
+
+            try:
+                file_status = await check_file_status_gallery(gallery_info=info)
+            except ValueError as e:
+                logger.error("unsupported gallery language for ID %d: %s", gallery_id, e)
+                return "unsupported_language"
+
             if file_status == FileStatus.CONVERTED:
                 logger.info(
                     "gallery ID %d is already converted to CBZ, skipping download",
                     gallery_id,
                 )
-                return
-
-            if file_status == FileStatus.COMPLETED:
-                logger.info("gallery ID %d is already downloaded, converting to CBZ", gallery_id)
-                await self.save_cbz(info)
-                return
+                return "already_downloaded"
 
             title_dict = info.get("title", {})
             raw_title = title_dict.get("english") or title_dict.get("japanese") or title_dict.get("pretty") or ""
 
-            total_images = len(info.get("pages", []))
+            if file_status == FileStatus.COMPLETED:
+                logger.info("gallery ID %d is already downloaded, converting to CBZ", gallery_id)
+                progress_ctx = DownloadProgressWithLock(
+                    gallery_id=gallery_id,
+                    gallery_title=raw_title,
+                    total_images=len(pages),
+                    status=DownloadStatus.PENDING,
+                )
+                async with self._lock:
+                    if gallery_id in self._progress:
+                        logger.info(
+                            "gallery ID %d is already being downloaded, skipping submission",
+                            gallery_id,
+                        )
+                        return "already_downloading"
+                    convert_task = asyncio.create_task(self._convert_task(progress_ctx, info))
+                    self._progress[gallery_id] = progress_ctx
+                    self._tasks[gallery_id] = convert_task
+                try:
+                    return await asyncio.shield(convert_task)
+                except asyncio.CancelledError:
+                    if convert_task.cancelled():
+                        return "cancelled"
+                    raise
+
             progress_ctx = DownloadProgressWithLock(
                 gallery_id=gallery_id,
                 gallery_title=raw_title,
-                total_images=total_images,
+                total_images=len(pages),
                 status=DownloadStatus.PENDING,
             )
 
-            task = asyncio.create_task(self._download_task(progress_ctx, info))
-            self._progress[gallery_id] = progress_ctx
-            self._tasks[gallery_id] = task
+            async with self._lock:
+                if gallery_id in self._progress:
+                    logger.info(
+                        "gallery ID %d is already being downloaded, skipping submission",
+                        gallery_id,
+                    )
+                    return "already_downloading"
+                task = asyncio.create_task(self._download_task(progress_ctx, info))
+                self._progress[gallery_id] = progress_ctx
+                self._tasks[gallery_id] = task
+            return "started"
+        finally:
+            async with self._lock:
+                self._reserved.discard(gallery_id)
 
     async def _download_task(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse):
+        gallery_id = info["id"]
         try:
             await self._download(progress_ctx, info)
-        finally:
             is_completed = False
             async with progress_ctx.context_lock() as progress:
-                if progress.status == DownloadStatus.COMPLETED:
-                    is_completed = True
+                is_completed = progress.status == DownloadStatus.COMPLETED
 
             if is_completed:
-                await self.save_cbz(info)
-            await self._remove_progress_and_task(info["id"])
+                try:
+                    await self.save_cbz(info)
+                except Exception as e:
+                    logger.error("failed to save CBZ for gallery ID %d: %s", gallery_id, e)
+                    async with progress_ctx.context_lock() as progress:
+                        progress.status = DownloadStatus.FAILED
+        except asyncio.CancelledError:
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.CANCELLED
+            raise
+        except Exception as e:
+            logger.error("download task crashed for gallery ID %d: %s", gallery_id, e)
+            async with progress_ctx.context_lock() as progress:
+                progress.status = DownloadStatus.FAILED
+        finally:
+            await self._remove_progress_and_task(gallery_id)
 
-    async def cancel(self, gallery_id: int) -> bool:
+    async def cancel(self, gallery_id: int, wait: bool = True) -> bool:
         async with self._lock:
-            progress_ctx = self._progress.get(gallery_id, None)
-            task = self._tasks.get(gallery_id, None)
-            if not progress_ctx:
+            progress_ctx = self._progress.get(gallery_id)
+            task = self._tasks.get(gallery_id)
+            save_task = self._save_tasks.get(gallery_id)
+            if not progress_ctx and not task and not save_task:
                 return False
 
-        async with progress_ctx.context_lock() as progress:
-            if progress.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING):
-                progress.status = DownloadStatus.CANCELLED
-                if task:
-                    task.cancel()
+        cancelled = False
+        if progress_ctx:
+            async with progress_ctx.context_lock() as progress:
+                if progress.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING):
+                    progress.status = DownloadStatus.CANCELLED
+                    cancelled = True
 
-                logger.info("cancelled download for gallery ID %d", gallery_id)
-                return True
+        if task and not task.done():
+            task.cancel()
+            cancelled = True
 
-            return False
+        if wait and task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+        if wait:
+            async with self._lock:
+                latest_save_task = self._save_tasks.get(gallery_id)
+            pending_saves = [t for t in {save_task, latest_save_task} if t is not None and not t.done()]
+            if pending_saves:
+                await asyncio.gather(*pending_saves, return_exceptions=True)
+
+        if cancelled:
+            logger.info("cancelled download for gallery ID %d", gallery_id)
+        return cancelled
 
     async def get_progress(self, gallery_id: int) -> DownloadProgressWithLock | None:
         """Get download progress for a specific gallery."""
         async with self._lock:
             return self._progress.get(gallery_id)
-
-    async def get_paginate_progress(self, page: int = 1, limit: int = 10) -> AsyncGenerator[DownloadProgress]:
-        """Get paginated download progress."""
-        async with self._lock:
-            all_progress = list(self._progress.values())
-
-        if not all_progress:
-            return
-
-        start = (page - 1) * limit
-        if start >= len(all_progress):
-            return
-        end = start + limit
-
-        for progress_ctx in all_progress[start:end]:
-            async with progress_ctx.context_lock() as progress:
-                yield progress
-
-    async def is_downloading(self, gallery_id: int) -> bool:
-        """Check if a gallery is currently being downloaded."""
-        async with self._lock:
-            progress_ctx = self._progress.get(gallery_id)
-
-        if not progress_ctx:
-            return False
-
-        async with progress_ctx.context_lock() as progress:
-            return progress.status in [
-                DownloadStatus.PENDING,
-                DownloadStatus.DOWNLOADING,
-            ]
