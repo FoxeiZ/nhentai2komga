@@ -46,6 +46,10 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+class UpstreamUnavailableError(RuntimeError):
+    """raised when an upstream nhentai listing request fails"""
+
+
 def is_ip(host: str) -> bool:
     """Check if the string is already a valid IP address to avoid loops."""
     try:
@@ -462,7 +466,14 @@ class NhentaiClient(Singleton):
             logger.error("error fetching suggestions for gallery %d: %s", gallery_id, e)
             return None
 
-    async def search_paginated(self, query: str, sort: str = "date", page: int = 1) -> PaginatedResponseGalleryListItem:
+    async def search_paginated(
+        self,
+        query: str,
+        sort: str = "date",
+        page: int = 1,
+        *,
+        raise_on_error: bool = False,
+    ) -> PaginatedResponseGalleryListItem:
         url = f"{self.BASE_URL}/api/v2/search"
         params = {"query": query, "page": page, "sort": sort}
         logger.info("searching with query '%s' on page %d with sort '%s'", query, page, sort)
@@ -471,17 +482,28 @@ class NhentaiClient(Singleton):
             response = await self._client.get(url, params=params, headers=headers, timeout=30)
             if response.status_code != 200:
                 logger.warning("failed to search galleries: status %d", response.status_code)
+                if raise_on_error:
+                    raise UpstreamUnavailableError(f"upstream search returned status {response.status_code}")
                 return {"result": [], "num_pages": 0, "per_page": 25, "total": 0}
             return response.json()
+        except UpstreamUnavailableError:
+            raise
         except Exception as e:
             logger.error("error searching galleries: %s", e)
+            if raise_on_error:
+                raise UpstreamUnavailableError(f"upstream search failed: {e}") from e
             return {"result": [], "num_pages": 0, "per_page": 25, "total": 0}
 
     async def search(self, query: str, sort: str = "date", page: int = 1) -> list[GalleryListItem]:
         data = await self.search_paginated(query, sort, page)
         return data.get("result", [])
 
-    async def get_homepage_paginated(self, page: int = 1) -> PaginatedResponseGalleryListItem:
+    async def get_homepage_paginated(
+        self,
+        page: int = 1,
+        *,
+        raise_on_error: bool = False,
+    ) -> PaginatedResponseGalleryListItem:
         url = f"{self.BASE_URL}/api/v2/galleries"
         params = {"page": page}
         logger.info("fetching homepage galleries on page %d", page)
@@ -490,10 +512,16 @@ class NhentaiClient(Singleton):
             response = await self._client.get(url, params=params, headers=headers, timeout=30)
             if response.status_code != 200:
                 logger.warning("failed to fetch homepage galleries: status %d", response.status_code)
+                if raise_on_error:
+                    raise UpstreamUnavailableError(f"upstream homepage returned status {response.status_code}")
                 return {"result": [], "num_pages": 0, "per_page": 25, "total": 0}
             return response.json()
+        except UpstreamUnavailableError:
+            raise
         except Exception as e:
             logger.error("error fetching homepage galleries: %s", e)
+            if raise_on_error:
+                raise UpstreamUnavailableError(f"upstream homepage failed: {e}") from e
             return {"result": [], "num_pages": 0, "per_page": 25, "total": 0}
 
     async def get_homepage(self, page: int = 1) -> list[GalleryListItem]:
@@ -701,7 +729,14 @@ class NhentaiClientWithCache(NhentaiClient):
         return None
 
     @override
-    async def search_paginated(self, query: str, sort: str = "date", page: int = 1) -> PaginatedResponseGalleryListItem:
+    async def search_paginated(
+        self,
+        query: str,
+        sort: str = "date",
+        page: int = 1,
+        *,
+        raise_on_error: bool = False,
+    ) -> PaginatedResponseGalleryListItem:
         cache_key = f"search_paginated_{query}_{sort}_page_{page}"
         cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, dict):
@@ -711,7 +746,7 @@ class NhentaiClientWithCache(NhentaiClient):
                 self._cache_cover_paths_from_items(items)
             return cached_page
 
-        result = await super().search_paginated(query, sort, page)
+        result = await super().search_paginated(query, sort, page, raise_on_error=raise_on_error)
         items = result.get("result", [])
         if items:
             self._cache_cover_paths_from_items(items)
@@ -724,7 +759,12 @@ class NhentaiClientWithCache(NhentaiClient):
         return data.get("result", [])
 
     @override
-    async def get_homepage_paginated(self, page: int = 1) -> PaginatedResponseGalleryListItem:
+    async def get_homepage_paginated(
+        self,
+        page: int = 1,
+        *,
+        raise_on_error: bool = False,
+    ) -> PaginatedResponseGalleryListItem:
         cache_key = f"homepage_paginated_page_{page}"
         cached_result = await self._kv.get(cache_key)
         if cached_result and isinstance(cached_result, dict):
@@ -734,7 +774,7 @@ class NhentaiClientWithCache(NhentaiClient):
                 self._cache_cover_paths_from_items(items)
             return cached_page
 
-        result = await super().get_homepage_paginated(page)
+        result = await super().get_homepage_paginated(page, raise_on_error=raise_on_error)
         items = result.get("result", [])
         if items:
             self._cache_cover_paths_from_items(items)

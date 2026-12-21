@@ -25,7 +25,7 @@ from .._types.komga import (
     SeriesMetadata,
     Sort,
 )
-from ..client.nhentai import NhentaiClientWithCache
+from ..client.nhentai import NhentaiClientWithCache, UpstreamUnavailableError
 from ..config import Config
 from ..downloader import DownloadPool
 from ..enums import DownloadStatus, FileStatus
@@ -440,13 +440,16 @@ async def build_offline_series_page(
     tags: list[str] | None = None,
     authors: list[str] | None = None,
     publishers: list[str] | None = None,
+    include_cached_sqlite: bool = False,
 ) -> PageWrapperDto[SeriesDto]:
     cbz_files = await GalleryScanner.get_all_chapter_files()
     dtos: list[SeriesDto] = []
+    seen_ids: set[str] = set()
     for cbz in cbz_files:
         info = await _read_cbz_info_safe(cbz)
         file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz.path)
         dto = cbz_to_series_dto(cbz, info, file_mtime_iso=file_mtime_iso)
+        seen_ids.add(dto["id"])
         if _matches_offline_filters(
             dto,
             search=search.strip(),
@@ -458,6 +461,26 @@ async def build_offline_series_page(
             publishers=publishers or [],
         ):
             dtos.append(dto)
+
+    if include_cached_sqlite:
+        cached_series = await MetadataCacheManager().list_series(limit=200)
+        for detail in cached_series:
+            sid = str(detail["id"])
+            if sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            dto = gallery_to_series_dto(detail)
+            if _matches_offline_filters(
+                dto,
+                search=search.strip(),
+                requested_languages=requested_languages or [],
+                language_codes=language_codes or [],
+                genres=genres or [],
+                tags=tags or [],
+                authors=authors or [],
+                publishers=publishers or [],
+            ):
+                dtos.append(dto)
 
     total_elements = len(dtos)
     if unpaged:
@@ -845,12 +868,25 @@ async def get_series(
 
     query_str = " ".join(query_parts)
 
-    if query_str:
-        page_data = await _client.search_paginated(query_str, sort_type, page + 1)
-    elif sort_type != "date":
-        page_data = await _client.search_paginated(" ", sort_type, page + 1)
-    else:
-        page_data = await _client.get_homepage_paginated(page + 1)
+    try:
+        if query_str:
+            page_data = await _client.search_paginated(query_str, sort_type, page + 1, raise_on_error=True)
+        elif sort_type != "date":
+            page_data = await _client.search_paginated(" ", sort_type, page + 1, raise_on_error=True)
+        else:
+            page_data = await _client.get_homepage_paginated(page + 1, raise_on_error=True)
+    except UpstreamUnavailableError as exc:
+        logger.warning("upstream listing failed (%s), falling back to local CBZ and SQLite cache", exc)
+        return await build_offline_series_page(
+            page=page,
+            size=25,
+            search=search,
+            requested_languages=requested_languages,
+            genres=genre_list,
+            tags=tag_list,
+            authors=author_list,
+            include_cached_sqlite=True,
+        )
 
     list_items = page_data.get("result", [])
     language_id_map = await MetadataCacheManager().get_language_tag_map() if list_items else None

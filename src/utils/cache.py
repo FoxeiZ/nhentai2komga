@@ -462,6 +462,27 @@ class MetadataCacheManager(Singleton):
             rows = (await session.exec(stmt)).all()
         return dict(rows)
 
+    async def list_series(self, *, limit: int = 200) -> list[GalleryDetailResponse]:
+        """return cached series rows ordered by most recently updated"""
+        async with self._database.session_scope() as session:
+            stmt = (
+                select(Series)
+                .order_by(Series.updated_at.desc())  # type: ignore[attr-defined]
+                .limit(limit)
+                .options(
+                    selectinload(Series.tags),
+                    selectinload(Series.artists),
+                    selectinload(Series.parodies),
+                    selectinload(Series.characters),
+                    selectinload(Series.groups),
+                    selectinload(Series.languages),
+                    selectinload(Series.categories),
+                    selectinload(Series.pages),
+                )
+            )
+            rows = (await session.exec(stmt)).all()
+        return [_series_to_gallery_detail(row) for row in rows]
+
 
 def _series_to_gallery_detail(series: Series) -> GalleryDetailResponse:
     title: GalleryTitle = {
