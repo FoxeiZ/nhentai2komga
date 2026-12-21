@@ -93,3 +93,43 @@ class TagPaginatedResponse(TypedDict):
     num_pages: int
     per_page: NotRequired[int]
     total: NotRequired[int | None]
+
+
+class SuggestionTag(TypedDict):
+    id: int
+    type: str
+    name: str
+    slug: str
+    url: str
+    description: NotRequired[str | None]
+
+
+class SuggestionProposer(TypedDict):
+    id: int
+    username: str
+    slug: NotRequired[str | None]
+    avatar_url: NotRequired[str | None]
+
+
+class SuggestionResponse(TypedDict):
+    id: str
+    gallery_id: int
+    tag: SuggestionTag
+    action: str
+    status: str
+    score: NotRequired[int | None]
+    voter_count: int
+    proposer: SuggestionProposer
+    created_at: str
+    resolved_at: NotRequired[str | None]
+    resolver: NotRequired[SuggestionProposer | None]
+    resolution_note: NotRequired[str | None]
+    reverted_at: NotRequired[str | None]
+    reverter: NotRequired[SuggestionProposer | None]
+
+
+class SuggestionListResponse(TypedDict):
+    result: list[SuggestionResponse]
+    has_more: NotRequired[bool | None]
+    num_pages: NotRequired[int | None]
+    total: NotRequired[int | None]

@@ -32,14 +32,16 @@ from ..enums import DownloadStatus, FileStatus
 from ..manga import (
     SUPPORTED_IMAGE_TYPES,
     SUPPORTED_LANGUAGES,
+    GalleryCbzFile,
     GalleryScanner,
     check_file_status_gallery,
     clean_and_parse_title,
     make_gallery_path,
+    rewrite_cbz_comic_info,
 )
 from ..utils.cache import MetadataCacheManager
 from ..utils.logger import get_logger
-from ..utils.xml import LANGUAGE_ISO_MAP
+from ..utils.xml import LANGUAGE_ISO_MAP, ComicInfoDict
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -75,6 +77,9 @@ class MediaStatus(StrEnum):
 
 
 VIRTUAL_LIBRARY_ID = "virtual-nhentai-lib"
+OFFLINE_COLLECTION_ID = "offline"
+OFFLINE_COLLECTION_NAME = "Downloaded (Offline)"
+VALID_SUGGESTION_TIERS = ("all", "trending", "active", "declined", "hidden", "mine", "history")
 UNKNOWN_TIMESTAMP_ISO = "1970-01-01T00:00:00Z"
 UNKNOWN_RELEASE_DATE = "1970-01-01"
 VALID_SORT_VALUES = ("date", "popular", "popular-today", "popular-week", "popular-month")
@@ -204,6 +209,231 @@ def _parser(gallery: GalleryDetailResponse) -> ParserResult:
         "parsed_title": parsed_title,
         "raw_title": raw_title,
     }
+
+
+def _split_csv_names(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def _format_mtime_iso(path: Path) -> str:
+    try:
+        mtime = path.stat().st_mtime
+        return datetime.fromtimestamp(mtime, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        return UNKNOWN_TIMESTAMP_ISO
+
+
+def _cbz_library_id(cbz: GalleryCbzFile) -> str:
+    lang_dir = cbz.path.parent.parent.name.lower()
+    if lang_dir in SUPPORTED_LANGUAGES:
+        return f"lang-{lang_dir}"
+    return VIRTUAL_LIBRARY_ID
+
+
+def cbz_to_series_dto(cbz: GalleryCbzFile, info: ComicInfoDict, *, file_mtime_iso: str) -> SeriesDto:
+    series_title = info.get("series") or info.get("title") or str(cbz.id)
+    authors: list[AuthorDto] = [{"name": name, "role": "penciller"} for name in _split_csv_names(info.get("penciller"))]
+    authors.extend({"name": name, "role": "writer"} for name in _split_csv_names(info.get("writer")))
+    if not authors:
+        authors.append({"name": "Unknown", "role": "writer"})
+
+    tags = [f"tag: {t}" for t in info.get("tags", [])]
+    tags.extend(f"character: {c}" for c in info.get("characters", []))
+    tags.extend(f"parody: {p}" for p in info.get("series_group", []))
+    genres = info.get("genre") or ["doujinshi"]
+    lang_code = info.get("language") or ""
+    release_date = file_mtime_iso[:10] if len(file_mtime_iso) >= 10 else UNKNOWN_RELEASE_DATE
+    web_url = info.get("web") or f"https://nhentai.net/g/{cbz.id}/"
+
+    metadata = SeriesMetadata(
+        status="ENDED",
+        statusLock=True,
+        created=file_mtime_iso,
+        lastModified=file_mtime_iso,
+        title=series_title,
+        titleLock=True,
+        titleSort=series_title,
+        titleSortLock=True,
+        summary="Stored locally as CBZ.",
+        summaryLock=True,
+        readingDirection="RIGHT_TO_LEFT",
+        readingDirectionLock=True,
+        publisher=info.get("translator") or "",
+        publisherLock=True,
+        ageRating=18,
+        ageRatingLock=True,
+        language=lang_code,
+        languageLock=True,
+        genres=genres,
+        genresLock=True,
+        tags=tags,
+        tagsLock=True,
+        totalBookCount=1,
+        totalBookCountLock=True,
+        sharingLabels=[],
+        sharingLabelsLock=True,
+        links=[{"label": "nHentai", "url": web_url}],
+        linksLock=True,
+        alternateTitles=[],
+        alternateTitlesLock=True,
+    )
+
+    books_metadata = BookMetadataAggregationDto(
+        authors=authors,
+        tags=tags,
+        releaseDate=release_date,
+        summary="",
+        summaryNumber="",
+        created=file_mtime_iso,
+        lastModified=file_mtime_iso,
+        notableEntities=[],
+    )
+
+    return SeriesDto(
+        id=str(cbz.id),
+        libraryId=_cbz_library_id(cbz),
+        name=series_title,
+        created=file_mtime_iso,
+        lastModified=file_mtime_iso,
+        fileLastModified=file_mtime_iso,
+        booksCount=1,
+        booksInProgressCount=0,
+        booksReadCount=0,
+        booksUnreadCount=1,
+        deleted=False,
+        oneshot=True,
+        url=f"/api/v1/series/{cbz.id}",
+        metadata=metadata,
+        booksMetadata=books_metadata,
+    )
+
+
+def _matches_offline_filters(
+    dto: SeriesDto,
+    *,
+    search: str,
+    requested_languages: list[str],
+    language_codes: list[str],
+    genres: list[str],
+    tags: list[str],
+    authors: list[str],
+    publishers: list[str],
+) -> bool:
+    if search:
+        needle = search.lower()
+        haystack = " ".join(
+            [
+                dto["name"],
+                dto["id"],
+                *dto["metadata"]["tags"],
+                *dto["metadata"]["genres"],
+                *(a["name"] for a in dto["booksMetadata"]["authors"]),
+            ]
+        ).lower()
+        if needle not in haystack:
+            return False
+
+    if requested_languages:
+        allowed_iso = {LANGUAGE_ISO_MAP.get(lang.lower(), "") for lang in requested_languages}
+        if dto["metadata"]["language"].lower() not in allowed_iso:
+            return False
+
+    if language_codes:
+        allowed_codes = {code.strip().lower() for code in language_codes if code.strip()}
+        if allowed_codes and dto["metadata"]["language"].lower() not in allowed_codes:
+            return False
+
+    if genres:
+        dto_genres = {g.lower() for g in dto["metadata"]["genres"]}
+        if not any(g.strip().lower() in dto_genres for g in genres if g.strip()):
+            return False
+
+    if tags:
+        dto_tags_raw = {t.lower() for t in dto["metadata"]["tags"]}
+        dto_tags_bare = {t.split(":", maxsplit=1)[1].strip() for t in dto_tags_raw if ":" in t}
+        for req_tag in tags:
+            normalized = req_tag.strip().lower()
+            if not normalized:
+                continue
+            if normalized not in dto_tags_raw and normalized not in dto_tags_bare:
+                return False
+
+    if authors:
+        dto_authors = {a["name"].lower() for a in dto["booksMetadata"]["authors"]}
+        if not any(a.strip().lower() in dto_authors for a in authors if a.strip()):
+            return False
+
+    if publishers:
+        dto_publisher = dto["metadata"]["publisher"].lower()
+        if not any(p.strip().lower() == dto_publisher for p in publishers if p.strip()):
+            return False
+
+    return True
+
+
+async def build_offline_series_page(
+    *,
+    page: int = 0,
+    size: int = 20,
+    unpaged: bool = False,
+    search: str = "",
+    requested_languages: list[str] | None = None,
+    language_codes: list[str] | None = None,
+    genres: list[str] | None = None,
+    tags: list[str] | None = None,
+    authors: list[str] | None = None,
+    publishers: list[str] | None = None,
+) -> PageWrapperDto[SeriesDto]:
+    cbz_files = await GalleryScanner.get_all_chapter_files()
+    dtos: list[SeriesDto] = []
+    for cbz in cbz_files:
+        try:
+            info: ComicInfoDict = await cbz.get_info()
+        except Exception as e:
+            logger.warning("skipping unreadable CBZ metadata for %s: %s", cbz.path, e)
+            info = {}
+        file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz.path)
+        dto = cbz_to_series_dto(cbz, info, file_mtime_iso=file_mtime_iso)
+        if _matches_offline_filters(
+            dto,
+            search=search.strip(),
+            requested_languages=requested_languages or [],
+            language_codes=language_codes or [],
+            genres=genres or [],
+            tags=tags or [],
+            authors=authors or [],
+            publishers=publishers or [],
+        ):
+            dtos.append(dto)
+
+    total_elements = len(dtos)
+    if unpaged:
+        page_size = total_elements if total_elements > 0 else size
+        page_items = dtos
+        total_pages = 1 if total_elements > 0 else 0
+        is_last = True
+    else:
+        page_size = size
+        start = page * page_size
+        page_items = dtos[start : start + page_size]
+        total_pages = (total_elements + page_size - 1) // page_size if total_elements > 0 else 0
+        is_last = page + 1 >= total_pages if total_pages > 0 else True
+
+    return PageWrapperDto[SeriesDto](
+        content=page_items,
+        empty=len(page_items) == 0,
+        first=page == 0,
+        last=is_last,
+        number=page,
+        numberOfElements=len(page_items),
+        size=page_size,
+        totalElements=total_elements,
+        totalPages=total_pages,
+        pageable=_make_pageable(page, page_size, paged=not unpaged),
+        sort=EMPTY_SORT,
+    )
 
 
 def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
@@ -439,7 +669,21 @@ async def get_series(
         if normalized_read_statuses and "UNREAD" not in normalized_read_statuses:
             return _empty_series_page(page=page)
 
-    if deleted or collection_id:
+    if deleted:
+        return _empty_series_page(page=page)
+
+    if collection_id == OFFLINE_COLLECTION_ID:
+        return await build_offline_series_page(
+            page=page,
+            size=25,
+            search=search,
+            requested_languages=requested_languages,
+            genres=genre,
+            tags=tag,
+            authors=author,
+        )
+
+    if collection_id:
         return _empty_series_page(page=page)
 
     _client = NhentaiClientWithCache()
@@ -820,6 +1064,7 @@ def render_html_page(gallery: GalleryDetailResponse, series_id: str) -> str:
     <button id="btn-download" class="btn-primary" onclick="performAction('download')" style="display:none;">Download</button>
     <button id="btn-delete" class="btn-danger" onclick="performAction('delete')" style="display:none;">Delete</button>
     <button id="btn-redownload" class="btn-primary" onclick="performAction('redownload')" style="display:none; background-color: gray;">Redownload</button>
+    <button id="btn-refresh" class="btn-primary" onclick="performAction('refresh')" style="background-color: #2e7d32;">Refresh Metadata</button>
   </div>
 </div>
 
@@ -1071,3 +1316,59 @@ async def redownload_series(series_id: str):
         raise HTTPException(status_code=400, detail="Invalid series ID")
     await delete_series(series_id)
     return await start_download(series_id)
+
+
+@router.post("/{series_id}/refresh")
+async def refresh_series_metadata(series_id: str):
+    """bypass metadata cache, refresh SQLite, and rewrite ComicInfo.xml for a local CBZ if present"""
+    if not series_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid series ID")
+    gallery_id = int(series_id)
+
+    pool = DownloadPool()
+    if await pool.is_active(gallery_id):
+        raise HTTPException(status_code=409, detail="Cannot refresh metadata while download/save is active")
+
+    _client = NhentaiClientWithCache()
+    gallery = await _client.get_gallery(gallery_id, bypass_cache=True)
+    if not gallery:
+        raise HTTPException(status_code=404, detail="Series not found")
+
+    cbz_updated = False
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if cbz_file is not None:
+        try:
+            await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, gallery, cbz_file._info_file)
+            cbz_file.invalidate_info_cache()
+            await cbz_file.get_info()
+            cbz_updated = True
+        except Exception as e:
+            logger.error("failed to rewrite ComicInfo.xml for gallery %d: %s", gallery_id, e)
+            raise HTTPException(status_code=500, detail=f"Failed to update local CBZ metadata: {e}") from e
+
+    return {
+        "status": "refreshed",
+        "seriesId": series_id,
+        "tagsCount": len(gallery.get("tags", [])),
+        "cbzUpdated": cbz_updated,
+        "series": gallery_to_series_dto(gallery),
+    }
+
+
+@router.get("/{series_id}/suggestions")
+async def get_series_suggestions(
+    series_id: str,
+    tier: str = "all",
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    """list community tag-change proposals from nHentai API v2"""
+    if not series_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid series ID")
+    if tier not in VALID_SUGGESTION_TIERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported tier: {tier}")
+
+    _client = NhentaiClientWithCache()
+    data = await _client.get_gallery_suggestions(int(series_id), tier=tier, limit=limit)
+    if data is None:
+        raise HTTPException(status_code=502, detail="Failed to fetch suggestions from upstream")
+    return data

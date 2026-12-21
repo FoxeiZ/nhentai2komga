@@ -1711,6 +1711,275 @@ def test_dead01_02_03_04_cleanup():
     print("Successfully verified DEAD-01..04 cleanup and CbzPage/AutoDiscard lifecycle fixes!")
 
 
+async def test_doh_hardening():
+    from pyrate_limiter.extras.httpx_limiter import AsyncRateLimiterTransport  # noqa: PLC0415
+
+    # composition check: DoHAsyncTransport must not inherit from AsyncRateLimiterTransport
+    assert not issubclass(DoHAsyncTransport, AsyncRateLimiterTransport)
+    providers = dict(DoHAsyncTransport.DOH_PROVIDERS)
+    assert providers["https://1.1.1.1/dns-query"] is None
+    assert providers["https://dns.google/dns-query"] == "8.8.8.8"
+    assert providers["https://dns.quad9.net/dns-query"] == "9.9.9.9"
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    class FakeInnerTransport(httpx.AsyncBaseTransport):
+        def __init__(self, fail_hosts: set[str] | None = None) -> None:
+            self.fail_hosts = fail_hosts or set()
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            calls.append((request.url.host, request.headers.get("Host", ""), request.extensions.get("sni_hostname")))
+            if request.url.host in self.fail_hosts:
+                raise httpx.ConnectError("simulated connect failure", request=request)
+            return httpx.Response(200, text="ok")
+
+    # fail-closed when all DoH providers fail
+    old_fail_open = Config.get("DOH_FAIL_OPEN")
+    DoHAsyncTransport._dns_cache.clear()
+    try:
+        Config.set("DOH_FAIL_OPEN", False)
+        transport = DoHAsyncTransport(FakeInnerTransport())
+        with patch("src.client.nhentai.dns.asyncquery.https", new_callable=AsyncMock) as mock_https:
+            mock_https.side_effect = RuntimeError("doh down")
+            try:
+                await transport.handle_async_request(httpx.Request("GET", "https://failclosed.example/"))
+                raise AssertionError("expected ConnectError when DOH_FAIL_OPEN is False")
+            except httpx.ConnectError:
+                pass
+            assert calls == []
+            # confirm bootstrap_address was passed for non-IP providers
+            bootstraps = [call.kwargs.get("bootstrap_address") for call in mock_https.call_args_list]
+            assert "8.8.8.8" in bootstraps and "9.9.9.9" in bootstraps
+
+        # fail-open falls back to inner transport with original host
+        DoHAsyncTransport._dns_cache.clear()
+        Config.set("DOH_FAIL_OPEN", True)
+        with patch("src.client.nhentai.dns.asyncquery.https", new_callable=AsyncMock, side_effect=RuntimeError("down")):
+            resp = await transport.handle_async_request(httpx.Request("GET", "https://failopen.example/"))
+            assert resp.status_code == 200
+            assert calls[-1][0] == "failopen.example"
+
+        # multi-IP failover promotes working IP to front of cache
+        Config.set("DOH_FAIL_OPEN", False)
+        DoHAsyncTransport._dns_cache.clear()
+        calls.clear()
+        failover_transport = DoHAsyncTransport(FakeInnerTransport(fail_hosts={"198.51.100.1"}))
+        with patch.object(
+            failover_transport,
+            "_query_provider",
+            new_callable=AsyncMock,
+            return_value=(["198.51.100.1", "198.51.100.2"], 60.0),
+        ):
+            resp = await failover_transport.handle_async_request(httpx.Request("GET", "https://multi.example/"))
+            assert resp.status_code == 200
+            assert calls == [
+                ("198.51.100.1", "multi.example", "multi.example"),
+                ("198.51.100.2", "multi.example", "multi.example"),
+            ]
+            assert DoHAsyncTransport._dns_cache["multi.example"][0] == ["198.51.100.2", "198.51.100.1"]
+
+        # refcounted lock stays identical across concurrent waiters
+        lock_a = DoHAsyncTransport._acquire_host_lock("lock.example")
+        lock_b = DoHAsyncTransport._acquire_host_lock("lock.example")
+        assert lock_a is lock_b
+        DoHAsyncTransport._release_host_lock("lock.example", lock_a)
+        lock_c = DoHAsyncTransport._acquire_host_lock("lock.example")
+        assert lock_c is lock_a
+        DoHAsyncTransport._release_host_lock("lock.example", lock_b)
+        DoHAsyncTransport._release_host_lock("lock.example", lock_c)
+    finally:
+        Config.set("DOH_FAIL_OPEN", old_fail_open)
+        DoHAsyncTransport._dns_cache.clear()
+    print("Successfully verified DoHAsyncTransport hardening!")
+
+
+async def test_metadata_refresh_and_suggestions():
+    gallery_id = 960001
+    gallery_dir = Path(Config.gallery_path) / "english" / "refresh test"
+    gallery_dir.mkdir(parents=True, exist_ok=True)
+    cbz_path = gallery_dir / f"{gallery_id}.cbz"
+    initial_detail = {
+        "id": gallery_id,
+        "media_id": "m-960001",
+        "title": {"english": "Refresh Test", "japanese": None, "pretty": "Refresh Test"},
+        "cover": {"path": "galleries/m-960001/cover.jpg", "width": 100, "height": 150},
+        "thumbnail": {"path": "galleries/m-960001/thumb.jpg", "width": 100, "height": 150},
+        "scanlator": "team-old",
+        "upload_date": 1700000000,
+        "tags": [
+            {
+                "id": 1,
+                "type": "language",
+                "name": "english",
+                "slug": "english",
+                "url": "/language/english/",
+                "count": 1,
+            },
+            {"id": 2, "type": "tag", "name": "old tag", "slug": "old-tag", "url": "/tag/old-tag/", "count": 10},
+        ],
+        "num_pages": 2,
+        "num_favorites": 5,
+        "pages": [
+            {
+                "number": 1,
+                "path": "galleries/m-960001/1.jpg",
+                "width": 100,
+                "height": 100,
+                "thumbnail": "galleries/m-960001/1t.jpg",
+                "thumbnail_width": 50,
+                "thumbnail_height": 50,
+            },
+            {
+                "number": 2,
+                "path": "galleries/m-960001/2.jpg",
+                "width": 100,
+                "height": 100,
+                "thumbnail": "galleries/m-960001/2t.jpg",
+                "thumbnail_width": 50,
+                "thumbnail_height": 50,
+            },
+        ],
+    }
+    updated_detail = json.loads(json.dumps(initial_detail))
+    updated_detail["tags"].append(
+        {"id": 3, "type": "tag", "name": "voted tag", "slug": "voted-tag", "url": "/tag/voted-tag/", "count": 20}
+    )
+
+    with zipfile.ZipFile(cbz_path, "w") as zf:
+        zf.writestr("1.jpg", b"img1")
+        zf.writestr("2.jpg", b"img2")
+        xml_writer = XMLIOWriter()
+        xml_writer.from_gallery_info(initial_detail, folder="refresh test", page_count=2)  # type: ignore[arg-type]
+        with zf.open("ComicInfo.xml", "w") as f:
+            xml_writer.write_to_file(f)
+
+    GalleryScanner.clear_gallery_dirs()
+    await cache_manager.save_series(initial_detail)  # type: ignore[arg-type]
+    cbz_entry = await GalleryScanner.get_chapter_file(gallery_id)
+    assert cbz_entry is not None
+    await cbz_entry.get_info()
+    assert cbz_entry._info_file.exists()
+
+    # active download blocks refresh with 409
+    pool = DownloadPool()
+    pool._reserved.add(gallery_id)
+    try:
+        conflict = client.post(f"/api/v1/series/{gallery_id}/refresh")
+        assert conflict.status_code == 409
+    finally:
+        pool._reserved.discard(gallery_id)
+
+    # refresh bypasses SQLite cache and rewrites ComicInfo.xml in place
+    with patch.object(NhentaiClient, "get_gallery", new_callable=AsyncMock, return_value=updated_detail) as mock_get:
+        resp = client.post(f"/api/v1/series/{gallery_id}/refresh")
+        assert resp.status_code == 200
+        mock_get.assert_awaited_once_with(gallery_id)
+        body = resp.json()
+        assert body["cbzUpdated"] is True
+        assert "tag: voted tag" in body["series"]["metadata"]["tags"]
+
+    refreshed_db = await cache_manager.get_series(gallery_id)
+    assert refreshed_db is not None
+    assert any(t["name"] == "voted tag" for t in refreshed_db["tags"])
+
+    with zipfile.ZipFile(cbz_path, "r") as zf:
+        assert "1.jpg" in zf.namelist() and "2.jpg" in zf.namelist()
+        xml = ComicInfoXML.from_string(zf.read("ComicInfo.xml").decode("utf-8"))
+        assert "voted tag" in xml.tags
+        assert xml.folder == "refresh test"
+
+    # suggestions validation and passthrough
+    assert client.get(f"/api/v1/series/{gallery_id}/suggestions", params={"tier": "invalid"}).status_code == 400
+    fake_suggestions = {"result": [], "has_more": False, "total": 0}
+    with patch.object(
+        NhentaiClient, "get_gallery_suggestions", new_callable=AsyncMock, return_value=fake_suggestions
+    ) as mock_sug:
+        sug_resp = client.get(f"/api/v1/series/{gallery_id}/suggestions", params={"tier": "active", "limit": 5})
+        assert sug_resp.status_code == 200
+        assert sug_resp.json() == fake_suggestions
+        mock_sug.assert_awaited_once_with(gallery_id, tier="active", limit=5)
+
+    # cleanup
+    shutil.rmtree(gallery_dir, ignore_errors=True)
+    GalleryScanner.clear_gallery_dirs()
+    print("Successfully verified metadata refresh, CBZ ComicInfo rewrite, and suggestions!")
+
+
+async def test_offline_collection():
+    gid_en = 970001
+    gid_jp = 970002
+    dir_en = Path(Config.gallery_path) / "english" / "offline alpha"
+    dir_jp = Path(Config.gallery_path) / "japanese" / "offline beta"
+    dir_en.mkdir(parents=True, exist_ok=True)
+    dir_jp.mkdir(parents=True, exist_ok=True)
+
+    for gdir, gid, title, lang, tag_name, author_name in (
+        (dir_en, gid_en, "Offline Alpha", "english", "color", "artist a"),
+        (dir_jp, gid_jp, "Offline Beta", "japanese", "mono", "artist b"),
+    ):
+        info = {
+            "id": gid,
+            "media_id": str(gid),
+            "title": {"english": title, "japanese": None, "pretty": title},
+            "cover": {"path": "c.jpg", "width": 100, "height": 100},
+            "thumbnail": {"path": "t.jpg", "width": 100, "height": 100},
+            "upload_date": 1700000000,
+            "tags": [
+                {"id": 1, "type": "language", "name": lang, "slug": lang, "url": f"/language/{lang}/", "count": 1},
+                {"id": 2, "type": "artist", "name": author_name, "slug": author_name, "url": "/", "count": 1},
+                {"id": 3, "type": "tag", "name": tag_name, "slug": tag_name, "url": "/", "count": 1},
+                {"id": 4, "type": "category", "name": "manga", "slug": "manga", "url": "/", "count": 1},
+            ],
+            "num_pages": 1,
+            "num_favorites": 1,
+        }
+        with zipfile.ZipFile(gdir / f"{gid}.cbz", "w") as zf:
+            zf.writestr("1.jpg", b"img")
+            writer = XMLIOWriter()
+            writer.from_gallery_info(info, folder=gdir.name, page_count=1)  # type: ignore[arg-type]
+            with zf.open("ComicInfo.xml", "w") as f:
+                writer.write_to_file(f)
+
+    GalleryScanner.clear_gallery_dirs()
+    with (
+        patch.object(NhentaiClientWithCache, "get_homepage_paginated", new_callable=AsyncMock) as mock_home,
+        patch.object(NhentaiClientWithCache, "search_paginated", new_callable=AsyncMock) as mock_search,
+    ):
+        cols = client.get("/api/v1/collections")
+        assert cols.status_code == 200
+        col_list = cols.json()["content"]
+        assert len(col_list) == 1
+        assert col_list[0]["id"] == "offline"
+        assert {str(gid_en), str(gid_jp)}.issubset(set(col_list[0]["seriesIds"]))
+
+        assert client.get("/api/v1/collections/offline").status_code == 200
+        assert client.get("/api/v1/collections/missing").status_code == 404
+
+        off_all = client.get("/api/v1/collections/offline/series", params={"page": 0, "size": 50})
+        assert off_all.status_code == 200
+        all_ids = {s["id"] for s in off_all.json()["content"]}
+        assert {str(gid_en), str(gid_jp)}.issubset(all_ids)
+
+        off_en = client.get("/api/v1/collections/offline/series", params={"language": "en", "tag": "color"})
+        assert off_en.status_code == 200
+        assert [s["id"] for s in off_en.json()["content"]] == [str(gid_en)]
+
+        off_tag = client.get("/api/v1/collections/offline/series", params={"tag": "mono"})
+        assert [s["id"] for s in off_tag.json()["content"]] == [str(gid_jp)]
+
+        via_series = client.get("/api/v1/series", params={"collection_id": "offline", "search": "Alpha"})
+        assert via_series.status_code == 200
+        assert [s["id"] for s in via_series.json()["content"]] == [str(gid_en)]
+
+        mock_home.assert_not_called()
+        mock_search.assert_not_called()
+
+    shutil.rmtree(dir_en, ignore_errors=True)
+    shutil.rmtree(dir_jp, ignore_errors=True)
+    GalleryScanner.clear_gallery_dirs()
+    print("Successfully verified offline collection endpoints and filtering!")
+
+
 asyncio.run(test_kv_cache())
 asyncio.run(test_harvesting())
 test_config_addr_env()
@@ -1747,6 +2016,9 @@ test_api07_route_coherence_and_cache()
 asyncio.run(test_kv_taxonomy_catalog_cache())
 test_no_trailing_slash_redirects()
 test_dead01_02_03_04_cleanup()
+asyncio.run(test_doh_hardening())
+asyncio.run(test_metadata_refresh_and_suggestions())
+asyncio.run(test_offline_collection())
 asyncio.run(test_dl06_real_lifespan_closes_all_clients())
 
 

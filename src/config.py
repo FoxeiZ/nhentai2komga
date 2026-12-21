@@ -47,6 +47,7 @@ class ConfigSingleton(Singleton):
             "CACHE_TTL_SECONDS": 3600,
             "CACHE_MAX_ITEM_SIZE_MB": 10,
             "METADATA_CACHE_TTL": 86400,
+            "DOH_FAIL_OPEN": False,
             "API_KEY": None,
         }
 
@@ -150,6 +151,11 @@ class ConfigSingleton(Singleton):
             return int(val)
         except ValueError:
             return 86400
+
+    @property
+    def doh_fail_open(self) -> bool:
+        """whether DoH resolution failures fall back to system DNS"""
+        return bool(self._config.get("DOH_FAIL_OPEN", False))
 
     @property
     def api_key(self) -> str | None:

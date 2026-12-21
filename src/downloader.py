@@ -541,6 +541,16 @@ class DownloadPool(Singleton):
             logger.info("cancelled download for gallery ID %d", gallery_id)
         return cancelled
 
+    async def is_active(self, gallery_id: int) -> bool:
+        """Return whether a download, conversion, or save is active for the gallery."""
+        async with self._lock:
+            return (
+                gallery_id in self._reserved
+                or gallery_id in self._progress
+                or (gallery_id in self._tasks and not self._tasks[gallery_id].done())
+                or (gallery_id in self._save_tasks and not self._save_tasks[gallery_id].done())
+            )
+
     async def get_progress(self, gallery_id: int) -> DownloadProgressWithLock | None:
         """Get download progress for a specific gallery."""
         async with self._lock:

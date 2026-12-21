@@ -16,11 +16,11 @@ import dns.asyncquery
 import dns.message
 import dns.rdatatype
 import dns.rdtypes.IN.A
+import dns.rdtypes.IN.AAAA
 import httpx
 from fastapi import HTTPException
 from httpx_retries import Retry, RetryTransport
-from pyrate_limiter import limiter_factory
-from pyrate_limiter.extras.httpx_limiter import AsyncRateLimiterTransport
+from pyrate_limiter import Limiter, limiter_factory
 
 from ..__about__ import __version__
 from .._types.nhentai import GalleryListItem, TagSort
@@ -32,13 +32,13 @@ from ..utils.singleton import Singleton
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-    from typing import Any
 
     from .._types.nhentai import (
         CdnConfigResponse,
         GalleryDetailResponse,
         GalleryListItem,
         PaginatedResponseGalleryListItem,
+        SuggestionListResponse,
         TagPaginatedResponse,
         TagResponse,
     )
@@ -55,24 +55,48 @@ def is_ip(host: str) -> bool:
         return False
 
 
-class DoHAsyncTransport(AsyncRateLimiterTransport):
-    DOH_URL_LIST: ClassVar[list[str]] = [
-        "https://1.1.1.1/dns-query",
-        "https://dns.google/dns-query",
-        "https://dns.quad9.net/dns-query",
-    ]
-    DOH_HOST_LIST: ClassVar[list[str]] = [httpx.URL(url).host for url in DOH_URL_LIST]
-    DOH_URL = "https://1.1.1.1/dns-query"
-    DOH_HOST = httpx.URL(DOH_URL).host
+class RateLimitTransport(httpx.AsyncBaseTransport):
+    """compose pyrate-limiter rate limiting around any async httpx transport"""
+
+    def __init__(self, limiter: Limiter, transport: httpx.AsyncBaseTransport) -> None:
+        self._limiter = limiter
+        self._transport = transport
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await self._limiter.try_acquire_async(__name__)
+        return await self._transport.handle_async_request(request)
+
+    @override
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+
+class DoHAsyncTransport(httpx.AsyncBaseTransport):
+    # non-IP DoH providers carry a bootstrap_address so fallback lookups do not leak to system DNS
+    DOH_PROVIDERS: ClassVar[tuple[tuple[str, str | None], ...]] = (
+        ("https://1.1.1.1/dns-query", None),
+        ("https://dns.google/dns-query", "8.8.8.8"),
+        ("https://dns.quad9.net/dns-query", "9.9.9.9"),
+    )
+    DOH_URL_LIST: ClassVar[list[str]] = [url for url, _ in DOH_PROVIDERS]
+    DOH_HOST_LIST: ClassVar[list[str]] = [httpx.URL(url).host for url, _ in DOH_PROVIDERS]
 
     DNS_CACHE_TTL = 60.0  # seconds, default TTL if not provided by DNS response
-    DNS_NEGATIVE_CACHE_TTL = 15.0
+    DNS_MIN_TTL = 15.0  # seconds, lower clamp for short upstream TTLs
+    DNS_MAX_TTL = 3600.0  # seconds, upper clamp to avoid pinning stale CDN IPs
+    DNS_NEGATIVE_CACHE_TTL = 15.0  # seconds, cache duration when all DoH providers fail
 
-    _dns_cache: ClassVar[dict[str, tuple[str | None, float]]] = {}
-    # we probably don't need to clean up the locks,
-    # since the number of unique hosts is likely to be limited (those that related to nhentai.net and its CDNs)
-    _dns_lock: ClassVar[dict[str, asyncio.Lock]] = {}
+    # empty IP list denotes a negative cache entry (fail-closed unless DOH_FAIL_OPEN=true)
+    _dns_cache: ClassVar[dict[str, tuple[list[str], float]]] = {}
+    # keyed by event loop and refcounted so locks are cleaned up without racing queued waiters
+    _dns_locks: ClassVar[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, tuple[asyncio.Lock, int]]]] = (
+        weakref.WeakKeyDictionary()
+    )
     _http_client: ClassVar[httpx.AsyncClient | None] = None
+
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._transport: httpx.AsyncBaseTransport = transport or httpx.AsyncHTTPTransport()
 
     @classmethod
     def get_http_client(cls) -> httpx.AsyncClient:
@@ -88,82 +112,184 @@ class DoHAsyncTransport(AsyncRateLimiterTransport):
             if not client.is_closed:
                 await client.aclose()
 
-    def _modify_request_for_doh(self, request: httpx.Request, original_host: str, resolved_ip: str) -> None:
-        request.headers["Host"] = original_host
-        request.extensions["sni_hostname"] = original_host
-        request.url = request.url.copy_with(host=resolved_ip)
+    @classmethod
+    def _acquire_host_lock(cls, host: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        loop_locks = cls._dns_locks.setdefault(loop, {})
+        lock, refs = loop_locks.get(host, (asyncio.Lock(), 0))
+        loop_locks[host] = (lock, refs + 1)
+        return lock
 
-    async def handle_async_request(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
-        original_host = request.url.host
+    @classmethod
+    def _release_host_lock(cls, host: str, lock: asyncio.Lock) -> None:
+        loop = asyncio.get_running_loop()
+        loop_locks = cls._dns_locks.get(loop)
+        if not loop_locks:
+            return
+        entry = loop_locks.get(host)
+        if entry is None or entry[0] is not lock:
+            return
+        refs = entry[1] - 1
+        if refs <= 0:
+            loop_locks.pop(host, None)
+        else:
+            loop_locks[host] = (lock, refs)
 
-        if not (is_ip(original_host) or original_host in self.DOH_HOST_LIST):
-            # check cache without lock first
-            now = time.time()
-            if original_host in self._dns_cache:
-                ip, expires_at = self._dns_cache[original_host]
-                if now < expires_at:
-                    if ip is not None:
-                        logger.debug("found cached DNS entry for %s: %s", original_host, ip)
-                        self._modify_request_for_doh(request, original_host, ip)
-                    else:
-                        logger.debug(
-                            "found cached negative DNS entry for %s, falling back to system DNS", original_host
-                        )
-                    return await super().handle_async_request(request, **kwargs)
+    def _build_doh_request(self, request: httpx.Request, original_host: str, resolved_ip: str) -> httpx.Request:
+        headers = request.headers.copy()
+        headers["Host"] = original_host
+        extensions = dict(request.extensions)
+        extensions["sni_hostname"] = original_host
+        return httpx.Request(
+            method=request.method,
+            url=request.url.copy_with(host=resolved_ip),
+            headers=headers,
+            stream=request.stream,
+            extensions=extensions,
+        )
 
-            if original_host not in self._dns_lock:
-                self._dns_lock[original_host] = asyncio.Lock()
-            lock = self._dns_lock[original_host]
+    def _promote_ip(self, original_host: str, ip: str) -> None:
+        entry = self._dns_cache.get(original_host)
+        if not entry:
+            return
+        ips, expires_at = entry
+        if ip in ips and ips[0] != ip:
+            reordered = [ip, *(candidate for candidate in ips if candidate != ip)]
+            self._dns_cache[original_host] = (reordered, expires_at)
 
+    @staticmethod
+    def _extract_ips(response: dns.message.Message, rdtype: dns.rdatatype.RdataType) -> tuple[list[str], float | None]:
+        ips: list[str] = []
+        ttl: float | None = None
+        for section in response.answer:
+            if section.rdtype != rdtype:
+                continue
+            section_ttl = getattr(section, "ttl", None)
+            if isinstance(section_ttl, (int, float)) and (ttl is None or float(section_ttl) < ttl):
+                ttl = float(section_ttl)
+            for rr in section:  # type: ignore[attr-defined]
+                if isinstance(rr, (dns.rdtypes.IN.A.A, dns.rdtypes.IN.AAAA.AAAA)):
+                    addr = str(rr.address)
+                    if addr not in ips:
+                        ips.append(addr)
+        return ips, ttl
+
+    async def _query_provider(
+        self,
+        original_host: str,
+        doh_url: str,
+        bootstrap_address: str | None,
+    ) -> tuple[list[str], float]:
+        client = self.get_http_client()
+        for rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
+            query = dns.message.make_query(original_host, rdtype)
+            response = await dns.asyncquery.https(
+                query,
+                doh_url,
+                client=client,
+                timeout=2.0,
+                bootstrap_address=bootstrap_address,
+            )
+            ips, ttl = self._extract_ips(response, rdtype)
+            if ips:
+                raw_ttl = self.DNS_CACHE_TTL if ttl is None else ttl
+                clamped_ttl = max(self.DNS_MIN_TTL, min(raw_ttl, self.DNS_MAX_TTL))
+                return ips, clamped_ttl
+        return [], self.DNS_CACHE_TTL
+
+    async def _resolve_ips(self, original_host: str) -> list[str]:
+        # check cache without lock first
+        now = time.time()
+        cached = self._dns_cache.get(original_host)
+        if cached is not None and now < cached[1]:
+            if cached[0]:
+                logger.debug("found cached DNS entries for %s: %s", original_host, cached[0])
+            else:
+                logger.debug("found cached negative DNS entry for %s", original_host)
+            return list(cached[0])
+
+        lock = self._acquire_host_lock(original_host)
+        try:
             async with lock:
                 # double-check cache after acquiring lock
                 now = time.time()
-                if original_host in self._dns_cache:
-                    ip, expires_at = self._dns_cache[original_host]
-                    if now < expires_at:
-                        if ip is not None:
-                            self._modify_request_for_doh(request, original_host, ip)
-                        return await super().handle_async_request(request, **kwargs)
+                cached = self._dns_cache.get(original_host)
+                if cached is not None and now < cached[1]:
+                    return list(cached[0])
 
                 logger.info("resolving DNS for %s via DoH", original_host)
-                resolved_ip = None
+                resolved_ips: list[str] = []
                 record_ttl = self.DNS_CACHE_TTL
 
-                for doh_url in self.DOH_URL_LIST:
+                for doh_url, bootstrap_address in self.DOH_PROVIDERS:
                     try:
-                        query = dns.message.make_query(original_host, dns.rdatatype.A)
-                        client = self.get_http_client()
-                        response = await dns.asyncquery.https(query, doh_url, client=client, timeout=2.0)
-
-                        for section in response.answer:
-                            if section.rdtype == dns.rdatatype.A:
-                                record_ttl = float(getattr(section, "ttl", self.DNS_CACHE_TTL))
-                                for rr in section:  # type: ignore
-                                    if isinstance(rr, dns.rdtypes.IN.A.A):
-                                        resolved_ip = str(rr.address)
-                                        break
-                            if resolved_ip:
-                                break
+                        ips, ttl = await self._query_provider(original_host, doh_url, bootstrap_address)
+                        if ips:
+                            resolved_ips = ips
+                            record_ttl = ttl
+                            break
                     except Exception as e:
                         logger.warning("DoH resolution via %s failed for %s: %s", doh_url, original_host, e)
 
-                    if resolved_ip:
-                        break
-
-                if resolved_ip:
-                    self._dns_cache[original_host] = (resolved_ip, now + record_ttl)
-                    self._modify_request_for_doh(request, original_host, resolved_ip)
+                finished_at = time.time()
+                if resolved_ips:
+                    self._dns_cache[original_host] = (resolved_ips, finished_at + record_ttl)
                 else:
-                    logger.info(
-                        "DoH resolution yielded no results for %s. Caching negative result for %d seconds.",
+                    logger.warning(
+                        "DoH resolution yielded no results for %s; caching negative result for %d seconds",
                         original_host,
                         int(self.DNS_NEGATIVE_CACHE_TTL),
                     )
-                    self._dns_cache[original_host] = (None, now + self.DNS_NEGATIVE_CACHE_TTL)
+                    self._dns_cache[original_host] = ([], finished_at + self.DNS_NEGATIVE_CACHE_TTL)
 
-                self._dns_lock.pop(original_host, None)
+                return list(resolved_ips)
+        finally:
+            self._release_host_lock(original_host, lock)
 
-        return await super().handle_async_request(request, **kwargs)
+    async def _send_with_ip_failover(
+        self,
+        request: httpx.Request,
+        original_host: str,
+        resolved_ips: list[str],
+    ) -> httpx.Response:
+        last_error: Exception | None = None
+        for idx, ip in enumerate(resolved_ips):
+            doh_request = self._build_doh_request(request, original_host, ip)
+            try:
+                response = await self._transport.handle_async_request(doh_request)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                last_error = e
+                logger.warning("connection to %s (%s) failed: %s", original_host, ip, e)
+                if idx + 1 < len(resolved_ips):
+                    continue
+                raise
+            else:
+                if idx > 0:
+                    self._promote_ip(original_host, ip)
+                return response
+
+        if last_error is not None:
+            raise last_error
+        raise httpx.ConnectError(f"DoH resolution failed for {original_host}", request=request)
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        original_host = request.url.host
+        if is_ip(original_host) or original_host in self.DOH_HOST_LIST:
+            return await self._transport.handle_async_request(request)
+
+        resolved_ips = await self._resolve_ips(original_host)
+        if not resolved_ips:
+            if Config.doh_fail_open:
+                logger.warning("DoH failed for %s; falling back to system DNS (DOH_FAIL_OPEN=true)", original_host)
+                return await self._transport.handle_async_request(request)
+            raise httpx.ConnectError(f"DoH resolution failed for {original_host}", request=request)
+
+        return await self._send_with_ip_failover(request, original_host, resolved_ips)
+
+    @override
+    async def aclose(self) -> None:
+        await self._transport.aclose()
 
 
 class NhentaiClient(Singleton):
@@ -174,11 +300,13 @@ class NhentaiClient(Singleton):
         super().__init__()
         self._created_instances.add(self)
         limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
+        doh_transport = DoHAsyncTransport(httpx.AsyncHTTPTransport(limits=limits))
+        rate_limited_transport = RateLimitTransport(limiter_factory.create_inmemory_limiter(), doh_transport)
         self._client = httpx.AsyncClient(
             limits=limits,
             headers={"User-Agent": f"nhentai2komga/{__version__} (https://github.com/FoxeiZ/nhentai2komga)"},
             transport=RetryTransport(
-                transport=DoHAsyncTransport(limiter_factory.create_inmemory_limiter()),
+                transport=rate_limited_transport,
                 retry=Retry(
                     total=3,
                     backoff_factor=1,
@@ -310,6 +438,29 @@ class NhentaiClient(Singleton):
 
         # shield shared task so one caller cancellation does not abort other waiters
         return await asyncio.shield(task)
+
+    async def get_gallery_suggestions(
+        self,
+        gallery_id: int,
+        *,
+        tier: str = "all",
+        limit: int = 20,
+    ) -> SuggestionListResponse | None:
+        url = f"{self.BASE_URL}/api/v2/galleries/{gallery_id}/suggestions"
+        params: dict[str, str | int] = {"tier": tier, "limit": limit}
+        logger.info("fetching tag suggestions for gallery %d (tier=%s, limit=%d)", gallery_id, tier, limit)
+        headers = self._get_auth_headers()
+        try:
+            response = await self._client.get(url, params=params, headers=headers, timeout=30)
+            if response.status_code != 200:
+                logger.warning(
+                    "failed to fetch suggestions for gallery %d: status %d", gallery_id, response.status_code
+                )
+                return None
+            return response.json()
+        except Exception as e:
+            logger.error("error fetching suggestions for gallery %d: %s", gallery_id, e)
+            return None
 
     async def search_paginated(self, query: str, sort: str = "date", page: int = 1) -> PaginatedResponseGalleryListItem:
         url = f"{self.BASE_URL}/api/v2/search"
@@ -514,17 +665,18 @@ class NhentaiClientWithCache(NhentaiClient):
         return config
 
     @override
-    async def get_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
-        try:
-            cached_gallery = await self._cache.get_series(gallery_id)
-            if cached_gallery:
-                logger.info("found cached series %d in SQLite database", gallery_id)
-                cover = cached_gallery.get("cover", {})
-                if path := cover.get("path"):
-                    self._cover_cache.put(gallery_id, path)
-                return cached_gallery
-        except Exception as e:
-            logger.error("failed to check sqlite database cache: %s", e)
+    async def get_gallery(self, gallery_id: int, *, bypass_cache: bool = False) -> GalleryDetailResponse | None:
+        if not bypass_cache:
+            try:
+                cached_gallery = await self._cache.get_series(gallery_id)
+                if cached_gallery:
+                    logger.info("found cached series %d in SQLite database", gallery_id)
+                    cover = cached_gallery.get("cover", {})
+                    if path := cover.get("path"):
+                        self._cover_cache.put(gallery_id, path)
+                    return cached_gallery
+            except Exception as e:
+                logger.error("failed to check sqlite database cache: %s", e)
 
         series = await super().get_gallery(gallery_id)
         if series:

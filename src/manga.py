@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Self, TypeVar, cast, overload
 from .config import Config
 from .enums import FileStatus
 from .utils.logger import get_logger
-from .utils.xml import ComicInfoDict, ComicInfoXML
+from .utils.xml import ComicInfoDict, ComicInfoXML, XMLIOWriter
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -43,6 +43,7 @@ __all__ = (
     "make_gallery_path",
     "parse_manga_title",
     "remove_special_characters",
+    "rewrite_cbz_comic_info",
     "split_and_clean",
 )
 
@@ -253,6 +254,11 @@ class GalleryCbzFile:
     def _archive_signature(self) -> tuple[int, int]:
         stat = self.path.stat()
         return (stat.st_mtime_ns, stat.st_size)
+
+    def invalidate_info_cache(self) -> None:
+        """clear cached ComicInfo metadata so the next read reloads from disk"""
+        self._info = None
+        self._info_archive_sig = None
 
     async def get_info(self) -> ComicInfoDict:
         """Get the info dictionary."""
@@ -802,6 +808,12 @@ class _GalleryScanner:
         """Get a chapter file by its ID."""
         return (await self.chapter_files()).get(gallery_id)
 
+    async def get_all_chapter_files(self) -> list[GalleryCbzFile]:
+        """return all scanned CBZ files sorted by gallery id descending"""
+        files = list((await self.chapter_files()).values())
+        files.sort(key=lambda cbz: cbz.id, reverse=True)
+        return files
+
     async def get_gallery_series(self, name: str) -> list[GalleryCbzFile]:
         """Get a list of gallery files that match the series name."""
         if not name:
@@ -1115,6 +1127,58 @@ async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> File
         return FileStatus.IN_DIFF_LANG
 
     return result
+
+
+def rewrite_cbz_comic_info(
+    cbz_path: Path,
+    info: GalleryDetailResponse,
+    info_file: Path | None = None,
+) -> int:
+    """atomically replace ComicInfo.xml in an existing CBZ without re-downloading images"""
+    if not cbz_path.exists():
+        raise FileNotFoundError(f"CBZ file does not exist: {cbz_path}")
+
+    tmp_path = cbz_path.with_suffix(cbz_path.suffix + ".tmp")
+    total_images = 0
+    folder = cbz_path.parent.name
+
+    try:
+        with zipfile.ZipFile(cbz_path, "r") as src_zip:
+            if "ComicInfo.xml" in src_zip.namelist():
+                try:
+                    existing_xml = ComicInfoXML.from_string(src_zip.read("ComicInfo.xml").decode("utf-8"))
+                    if existing_xml.folder:
+                        folder = existing_xml.folder
+                except Exception as e:
+                    logger.warning("failed to read existing ComicInfo.xml from %s: %s", cbz_path, e)
+
+            with zipfile.ZipFile(tmp_path, "w") as dst_zip:
+                for entry in src_zip.infolist():
+                    if entry.filename == "ComicInfo.xml":
+                        continue
+                    data = src_zip.read(entry.filename)
+                    dst_zip.writestr(entry, data)
+                    if _is_supported_image(entry.filename):
+                        total_images += 1
+
+                if total_images == 0:
+                    raise ValueError(f"no supported image files found in CBZ {cbz_path}")
+
+                with dst_zip.open("ComicInfo.xml", "w") as f:
+                    xml_writer = XMLIOWriter()
+                    xml_writer.from_gallery_info(info, folder=folder, page_count=total_images)
+                    xml_writer.write_to_file(f)
+
+        tmp_path.replace(cbz_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    if info_file is not None and info_file.exists():
+        info_file.unlink(missing_ok=True)
+
+    return total_images
 
 
 async def _check_other_languages(gallery_title: ParsedMangaTitle, current_language: str) -> bool:
