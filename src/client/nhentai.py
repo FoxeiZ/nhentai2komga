@@ -664,6 +664,11 @@ class NhentaiClientWithCache(NhentaiClient):
         await self._kv.put(cache_key, config, ttl=3600)
         return config
 
+    def _cache_cover_path(self, gallery_id: int, gallery: GalleryDetailResponse) -> None:
+        cover = gallery.get("cover", {})
+        if path := cover.get("path"):
+            self._cover_cache.put(gallery_id, path)
+
     @override
     async def get_gallery(self, gallery_id: int, *, bypass_cache: bool = False) -> GalleryDetailResponse | None:
         if not bypass_cache:
@@ -671,9 +676,7 @@ class NhentaiClientWithCache(NhentaiClient):
                 cached_gallery = await self._cache.get_series(gallery_id)
                 if cached_gallery:
                     logger.info("found cached series %d in SQLite database", gallery_id)
-                    cover = cached_gallery.get("cover", {})
-                    if path := cover.get("path"):
-                        self._cover_cache.put(gallery_id, path)
+                    self._cache_cover_path(gallery_id, cached_gallery)
                     return cached_gallery
             except Exception as e:
                 logger.error("failed to check sqlite database cache: %s", e)
@@ -681,10 +684,21 @@ class NhentaiClientWithCache(NhentaiClient):
         series = await super().get_gallery(gallery_id)
         if series:
             await self._cache.save_series(series)
-            cover = series.get("cover", {})
-            if path := cover.get("path"):
-                self._cover_cache.put(gallery_id, path)
-        return series
+            self._cache_cover_path(gallery_id, series)
+            return series
+
+        # serve expired SQLite row when upstream is unreachable unless fresh data was requested
+        if not bypass_cache:
+            try:
+                stale_gallery = await self._cache.get_series(gallery_id, check_ttl=False)
+                if stale_gallery:
+                    logger.warning("upstream fetch failed for series %d, serving stale SQLite cache", gallery_id)
+                    self._cache_cover_path(gallery_id, stale_gallery)
+                    return stale_gallery
+            except Exception as e:
+                logger.error("failed to check stale sqlite database cache: %s", e)
+
+        return None
 
     @override
     async def search_paginated(self, query: str, sort: str = "date", page: int = 1) -> PaginatedResponseGalleryListItem:

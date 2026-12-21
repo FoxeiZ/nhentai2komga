@@ -1980,6 +1980,302 @@ async def test_offline_collection():
     print("Successfully verified offline collection endpoints and filtering!")
 
 
+def _write_off_test_cbz(
+    cbz_path: Path,
+    gid: int,
+    *,
+    title: str = "Local Test",
+    lang: str = "english",
+    artist: str = "local artist",
+    tag_name: str = "local tag",
+    category: str = "manga",
+    images: list[tuple[str, bytes]] | None = None,
+) -> dict[str, object]:
+    imgs = images if images is not None else [("1.jpg", b"a" * 120), ("2.png", b"b" * 240)]
+    detail: dict[str, object] = {
+        "id": gid,
+        "media_id": f"m-{gid}",
+        "title": {"english": title, "japanese": None, "pretty": title},
+        "cover": {"path": f"galleries/m-{gid}/cover.jpg", "width": 100, "height": 150},
+        "thumbnail": {"path": f"galleries/m-{gid}/thumb.jpg", "width": 100, "height": 150},
+        "scanlator": "local-team",
+        "upload_date": 1700000000,
+        "tags": [
+            {"id": 1, "type": "language", "name": lang, "slug": lang, "url": f"/language/{lang}/", "count": 1},
+            {"id": 2, "type": "artist", "name": artist, "slug": artist, "url": "/", "count": 1},
+            {"id": 3, "type": "tag", "name": tag_name, "slug": tag_name, "url": "/", "count": 1},
+            {"id": 4, "type": "category", "name": category, "slug": category, "url": "/", "count": 1},
+        ],
+        "num_pages": len(imgs),
+        "num_favorites": 1,
+        "pages": [
+            {
+                "number": idx,
+                "path": f"galleries/m-{gid}/{name}",
+                "width": 800 + idx,
+                "height": 1200 + idx,
+                "thumbnail": f"galleries/m-{gid}/{idx}t.jpg",
+                "thumbnail_width": 200,
+                "thumbnail_height": 300,
+            }
+            for idx, (name, _) in enumerate(imgs, start=1)
+        ],
+    }
+    cbz_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(cbz_path, "w") as zf:
+        for name, data in imgs:
+            zf.writestr(name, data)
+        writer = XMLIOWriter()
+        writer.from_gallery_info(detail, folder=cbz_path.parent.name, page_count=len(imgs))  # type: ignore[arg-type]
+        with zf.open("ComicInfo.xml", "w") as f:
+            writer.write_to_file(f)
+    return detail
+
+
+async def test_off01_stale_sqlite_fallback():
+    from sqlmodel import select  # noqa: PLC0415
+
+    from src.models import Series  # noqa: PLC0415
+
+    gid = 980001
+    detail = {
+        "id": gid,
+        "media_id": f"m-{gid}",
+        "title": {"english": "Stale Cache Gallery", "japanese": None, "pretty": "Stale Cache Gallery"},
+        "cover": {"path": f"galleries/m-{gid}/cover.jpg", "width": 100, "height": 150},
+        "thumbnail": {"path": f"galleries/m-{gid}/thumb.jpg", "width": 100, "height": 150},
+        "scanlator": "",
+        "upload_date": 1700000000,
+        "tags": [
+            {"id": 1, "type": "language", "name": "english", "slug": "english", "url": "/language/english/", "count": 1}
+        ],
+        "num_pages": 1,
+        "num_favorites": 1,
+    }
+    await cache_manager.save_series(detail)  # type: ignore[arg-type]
+
+    # backdate updated_at past TTL so normal cache read expires
+    async with db_manager.session_scope() as session:
+        row = (await session.exec(select(Series).where(Series.id == gid))).first()
+        assert row is not None
+        row.updated_at = time.time() - Config.cache_ttl_seconds - 120.0
+        await session.commit()
+
+    assert await cache_manager.get_series(gid, check_ttl=True) is None
+
+    warnings_seen: list[str] = []
+
+    class _WarnCapture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                warnings_seen.append(record.getMessage())
+
+    handler = _WarnCapture()
+    client_logger = logging.getLogger("src.client.nhentai")
+    client_logger.addHandler(handler)
+    try:
+        nh_client = NhentaiClientWithCache()
+        with patch.object(NhentaiClient, "get_gallery", new_callable=AsyncMock, return_value=None):
+            fallback = await nh_client.get_gallery(gid)
+            assert fallback is not None
+            assert fallback["id"] == gid
+            assert any("stale SQLite cache" in msg for msg in warnings_seen)
+
+            # explicit bypass_cache must not silently serve stale DB data
+            fresh_only = await nh_client.get_gallery(gid, bypass_cache=True)
+            assert fresh_only is None
+    finally:
+        client_logger.removeHandler(handler)
+    print("Successfully verified OFF-01 stale SQLite fallback!")
+
+
+async def test_off02_series_detail_local_fallback():
+    gid = 980002
+    gallery_dir = Path(Config.gallery_path) / "english" / "off02 fallback"
+    cbz_path = gallery_dir / f"{gid}.cbz"
+    _write_off_test_cbz(cbz_path, gid, title="Off02 Local Series", tag_name="offline-tag")
+    GalleryScanner.clear_gallery_dirs()
+
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=None):
+        resp = client.get(f"/api/v1/series/{gid}")
+        assert resp.status_code == 200
+        dto = resp.json()
+        assert dto["id"] == str(gid)
+        assert dto["name"] == "Off02 Local Series"
+        assert dto["libraryId"] == "lang-english"
+        assert "tag: offline-tag" in dto["metadata"]["tags"]
+
+        html_accept = client.get(f"/api/v1/series/{gid}", headers={"Accept": "text/html"})
+        assert html_accept.status_code == 200
+        assert "Off02 Local Series" in html_accept.text
+
+        html_route = client.get(f"/api/v1/series/{gid}/html")
+        assert html_route.status_code == 200
+        assert "Off02 Local Series" in html_route.text
+
+        assert client.get("/api/v1/series/999999999").status_code == 404
+
+    shutil.rmtree(gallery_dir, ignore_errors=True)
+    GalleryScanner.clear_gallery_dirs()
+    print("Successfully verified OFF-02 series detail and HTML local fallback!")
+
+
+async def test_off03_books_local_enrichment_and_fallback():
+    gid = 980003
+    gallery_dir = Path(Config.gallery_path) / "english" / "off03 books"
+    cbz_path = gallery_dir / f"{gid}.cbz"
+    detail = _write_off_test_cbz(
+        cbz_path,
+        gid,
+        title="Off03 Books",
+        tag_name="local-only-tag",
+        images=[("1.jpg", b"x" * 100), ("2.png", b"y" * 250)],
+    )
+    expected_size = cbz_path.stat().st_size
+    GalleryScanner.clear_gallery_dirs()
+
+    # offline fallback returns real CBZ stats and metadata
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=None):
+        resp = client.get(f"/api/v1/series/{gid}/books")
+        assert resp.status_code == 200
+        book = resp.json()["content"][0]
+        assert book["id"] == str(gid)
+        assert book["sizeBytes"] == expected_size
+        assert book["size"] != "0 B"
+        assert book["media"]["pagesCount"] == 2
+        assert book["fileLastModified"] != UNKNOWN_TIMESTAMP_ISO
+        assert "tag: local-only-tag" in book["metadata"]["tags"]
+
+    # online response keeps upstream metadata while enriching real CBZ stats
+    online_detail = json.loads(json.dumps(detail))
+    online_detail["num_pages"] = 99
+    online_detail["tags"].append(
+        {"id": 99, "type": "tag", "name": "online-tag", "slug": "online-tag", "url": "/", "count": 5}
+    )
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=online_detail):
+        resp = client.get(f"/api/v1/series/{gid}/books")
+        assert resp.status_code == 200
+        book = resp.json()["content"][0]
+        assert book["sizeBytes"] == expected_size
+        assert book["size"] != "0 B"
+        assert book["media"]["pagesCount"] == 2
+        assert "tag: online-tag" in book["metadata"]["tags"]
+
+    shutil.rmtree(gallery_dir, ignore_errors=True)
+    GalleryScanner.clear_gallery_dirs()
+    print("Successfully verified OFF-03 books local enrichment and offline fallback!")
+
+
+async def test_off04_page_manifest_local_cbz():
+    gid = 980004
+    gallery_dir = Path(Config.gallery_path) / "english" / "off04 pages"
+    cbz_path = gallery_dir / f"{gid}.cbz"
+    detail = _write_off_test_cbz(
+        cbz_path,
+        gid,
+        title="Off04 Pages",
+        images=[("10.webp", b"w" * 450), ("1.jpg", b"j" * 120), ("2.png", b"p" * 300)],
+    )
+    GalleryScanner.clear_gallery_dirs()
+
+    # verify manifest uses ZIP central directory without calling ZipFile.read
+    cbz_file = await GalleryScanner.get_chapter_file(gid)
+    assert cbz_file is not None
+    with patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("must not decompress images")):
+        manifest = await cbz_file.get_page_manifest()
+    assert [(m.page, m.file_name, m.media_type, m.size_bytes) for m in manifest] == [
+        (1, "1.jpg", "image/jpeg", 120),
+        (2, "2.png", "image/png", 300),
+        (10, "10.webp", "image/webp", 450),
+    ]
+
+    # offline: omits optional width/height, populates real size/sizeBytes/mediaType
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=None):
+        resp = client.get(f"/api/v1/books/{gid}/pages")
+        assert resp.status_code == 200
+        pages = resp.json()
+        assert [p["number"] for p in pages] == [1, 2, 10]
+        assert [p["sizeBytes"] for p in pages] == [120, 300, 450]
+        assert [p["mediaType"] for p in pages] == ["image/jpeg", "image/png", "image/webp"]
+        assert all(p["size"] != "0 B" for p in pages)
+        assert all("width" not in p and "height" not in p for p in pages)
+
+    # online: preserves real CBZ sizeBytes and merges cached/upstream dimensions
+    with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=detail):
+        resp = client.get(f"/api/v1/books/{gid}/pages")
+        assert resp.status_code == 200
+        pages = resp.json()
+        assert pages[0]["sizeBytes"] == 120
+        assert pages[0]["width"] == 801
+        assert pages[0]["height"] == 1201
+        assert pages[1]["sizeBytes"] == 300
+        assert pages[1]["width"] == 802
+        assert "width" not in pages[2]
+
+    shutil.rmtree(gallery_dir, ignore_errors=True)
+    GalleryScanner.clear_gallery_dirs()
+    print("Successfully verified OFF-04 CBZ page manifest!")
+
+
+async def test_off05_online_listing_enrichment():
+    gid_local = 980005
+    gid_remote = 980006
+    gallery_dir = Path(Config.gallery_path) / "english" / "off05 listing"
+    cbz_path = gallery_dir / f"{gid_local}.cbz"
+    _write_off_test_cbz(
+        cbz_path,
+        gid_local,
+        title="Off05 Local",
+        lang="english",
+        artist="enriched artist",
+        tag_name="enriched tag",
+        category="doujinshi",
+    )
+    GalleryScanner.clear_gallery_dirs()
+
+    fake_page = {
+        "result": [
+            {"id": gid_local, "english_title": "Off05 Local", "japanese_title": None, "tag_ids": []},
+            {"id": gid_remote, "english_title": "Off05 Remote", "japanese_title": None, "tag_ids": []},
+        ],
+        "num_pages": 1,
+        "per_page": 25,
+        "total": 2,
+    }
+    original_chapter_files = _GalleryScanner.chapter_files
+    chapter_calls = 0
+
+    async def _spy_chapter_files(self: _GalleryScanner):
+        nonlocal chapter_calls
+        chapter_calls += 1
+        return await original_chapter_files(self)
+
+    with (
+        patch.object(NhentaiClientWithCache, "get_homepage_paginated", new_callable=AsyncMock, return_value=fake_page),
+        patch.object(_GalleryScanner, "chapter_files", autospec=True, side_effect=_spy_chapter_files),
+    ):
+        resp = client.get("/api/v1/series")
+        assert resp.status_code == 200
+        assert chapter_calls == 1
+        items = {item["id"]: item for item in resp.json()["content"]}
+
+        local_dto = items[str(gid_local)]
+        assert "tag: enriched tag" in local_dto["metadata"]["tags"]
+        assert local_dto["metadata"]["language"] == "en"
+        assert local_dto["metadata"]["genres"] == ["doujinshi"]
+        assert local_dto["booksMetadata"]["authors"] == [{"name": "enriched artist", "role": "penciller"}]
+        assert local_dto["fileLastModified"] != UNKNOWN_TIMESTAMP_ISO
+
+        remote_dto = items[str(gid_remote)]
+        assert remote_dto["metadata"]["tags"] == []
+        assert remote_dto["booksMetadata"]["authors"] == [{"name": "Unknown", "role": "writer"}]
+        assert remote_dto["fileLastModified"] == UNKNOWN_TIMESTAMP_ISO
+
+    shutil.rmtree(gallery_dir, ignore_errors=True)
+    GalleryScanner.clear_gallery_dirs()
+    print("Successfully verified OFF-05 online listing enrichment!")
+
+
 asyncio.run(test_kv_cache())
 asyncio.run(test_harvesting())
 test_config_addr_env()
@@ -2019,6 +2315,11 @@ test_dead01_02_03_04_cleanup()
 asyncio.run(test_doh_hardening())
 asyncio.run(test_metadata_refresh_and_suggestions())
 asyncio.run(test_offline_collection())
+asyncio.run(test_off01_stale_sqlite_fallback())
+asyncio.run(test_off02_series_detail_local_fallback())
+asyncio.run(test_off03_books_local_enrichment_and_fallback())
+asyncio.run(test_off04_page_manifest_local_cbz())
+asyncio.run(test_off05_online_listing_enrichment())
 asyncio.run(test_dl06_real_lifespan_closes_all_clients())
 
 

@@ -36,6 +36,7 @@ from ..manga import (
     GalleryScanner,
     check_file_status_gallery,
     clean_and_parse_title,
+    format_bytes,
     make_gallery_path,
     rewrite_cbz_comic_info,
 )
@@ -225,6 +226,67 @@ def _format_mtime_iso(path: Path) -> str:
         return UNKNOWN_TIMESTAMP_ISO
 
 
+def _get_cbz_file_stats(path: Path) -> tuple[int, str, str]:
+    try:
+        st = path.stat()
+        mtime_iso = datetime.fromtimestamp(st.st_mtime, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return st.st_size, format_bytes(st.st_size), mtime_iso
+    except OSError:
+        return 0, "0 B", UNKNOWN_TIMESTAMP_ISO
+
+
+async def _read_cbz_info_safe(cbz: GalleryCbzFile) -> ComicInfoDict:
+    try:
+        info: ComicInfoDict = await cbz.get_info()
+        return info
+    except Exception as e:
+        logger.warning("skipping unreadable CBZ metadata for %s: %s", cbz.path, e)
+        return {}
+
+
+async def _get_local_cbz_book_metrics(cbz: GalleryCbzFile) -> tuple[int, str, str, int]:
+    size_bytes, size_str, file_mtime_iso = await asyncio.to_thread(_get_cbz_file_stats, cbz.path)
+    pages_count = 0
+    try:
+        pages_count = len(await cbz.get_page_manifest())
+    except Exception as e:
+        logger.warning("failed to read page manifest count for %s: %s", cbz.path, e)
+    return size_bytes, size_str, file_mtime_iso, pages_count
+
+
+def _cbz_authors_and_tags(info: ComicInfoDict) -> tuple[list[AuthorDto], list[str], bool]:
+    authors: list[AuthorDto] = [{"name": name, "role": "penciller"} for name in _split_csv_names(info.get("penciller"))]
+    authors.extend({"name": name, "role": "writer"} for name in _split_csv_names(info.get("writer")))
+    has_real_authors = bool(authors)
+    if not authors:
+        authors.append({"name": "Unknown", "role": "writer"})
+
+    tags = [f"tag: {t}" for t in info.get("tags", [])]
+    tags.extend(f"character: {c}" for c in info.get("characters", []))
+    tags.extend(f"parody: {p}" for p in info.get("series_group", []))
+    return authors, tags, has_real_authors
+
+
+def _enrich_list_dto_from_cbz(
+    dto: SeriesDto,
+    info: ComicInfoDict,
+    *,
+    file_mtime_iso: str,
+) -> SeriesDto:
+    authors, tags, has_real_authors = _cbz_authors_and_tags(info)
+    dto["fileLastModified"] = file_mtime_iso
+    if genres := info.get("genre"):
+        dto["metadata"]["genres"] = genres
+    if lang_code := info.get("language"):
+        dto["metadata"]["language"] = lang_code
+    if tags:
+        dto["metadata"]["tags"] = tags
+        dto["booksMetadata"]["tags"] = tags
+    if has_real_authors:
+        dto["booksMetadata"]["authors"] = authors
+    return dto
+
+
 def _cbz_library_id(cbz: GalleryCbzFile) -> str:
     lang_dir = cbz.path.parent.parent.name.lower()
     if lang_dir in SUPPORTED_LANGUAGES:
@@ -234,14 +296,7 @@ def _cbz_library_id(cbz: GalleryCbzFile) -> str:
 
 def cbz_to_series_dto(cbz: GalleryCbzFile, info: ComicInfoDict, *, file_mtime_iso: str) -> SeriesDto:
     series_title = info.get("series") or info.get("title") or str(cbz.id)
-    authors: list[AuthorDto] = [{"name": name, "role": "penciller"} for name in _split_csv_names(info.get("penciller"))]
-    authors.extend({"name": name, "role": "writer"} for name in _split_csv_names(info.get("writer")))
-    if not authors:
-        authors.append({"name": "Unknown", "role": "writer"})
-
-    tags = [f"tag: {t}" for t in info.get("tags", [])]
-    tags.extend(f"character: {c}" for c in info.get("characters", []))
-    tags.extend(f"parody: {p}" for p in info.get("series_group", []))
+    authors, tags, _ = _cbz_authors_and_tags(info)
     genres = info.get("genre") or ["doujinshi"]
     lang_code = info.get("language") or ""
     release_date = file_mtime_iso[:10] if len(file_mtime_iso) >= 10 else UNKNOWN_RELEASE_DATE
@@ -389,11 +444,7 @@ async def build_offline_series_page(
     cbz_files = await GalleryScanner.get_all_chapter_files()
     dtos: list[SeriesDto] = []
     for cbz in cbz_files:
-        try:
-            info: ComicInfoDict = await cbz.get_info()
-        except Exception as e:
-            logger.warning("skipping unreadable CBZ metadata for %s: %s", cbz.path, e)
-            info = {}
+        info = await _read_cbz_info_safe(cbz)
         file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz.path)
         dto = cbz_to_series_dto(cbz, info, file_mtime_iso=file_mtime_iso)
         if _matches_offline_filters(
@@ -581,6 +632,74 @@ def list_item_to_series_dto(
     )
 
 
+def cbz_to_book_dto(
+    cbz: GalleryCbzFile,
+    info: ComicInfoDict,
+    *,
+    media_status: MediaStatus,
+    size_bytes: int,
+    size_str: str,
+    file_mtime_iso: str,
+    pages_count: int,
+) -> BookDto:
+    series_title = info.get("series") or info.get("title") or str(cbz.id)
+    authors, tags, _ = _cbz_authors_and_tags(info)
+    release_date = file_mtime_iso[:10] if len(file_mtime_iso) >= 10 else UNKNOWN_RELEASE_DATE
+    web_url = info.get("web") or f"https://nhentai.net/g/{cbz.id}/"
+    resolved_pages = pages_count if pages_count > 0 else (info.get("page_count") or 0)
+
+    return BookDto(
+        id=str(cbz.id),
+        seriesId=str(cbz.id),
+        seriesTitle=series_title,
+        name="Oneshot",
+        number=1,
+        created=file_mtime_iso,
+        lastModified=file_mtime_iso,
+        fileLastModified=file_mtime_iso,
+        sizeBytes=size_bytes,
+        size=size_str,
+        media=MediaDto(
+            status=media_status.value,
+            mediaType="application/zip",
+            pagesCount=resolved_pages,
+            mediaProfile="DIVINA",
+            comment="",
+            epubDivinaCompatible=False,
+            epubIsKepub=False,
+        ),
+        metadata=BookMetadataDto(
+            title="Oneshot",
+            titleLock=True,
+            summary="",
+            summaryLock=True,
+            number="1",
+            numberLock=True,
+            numberSort=1.0,
+            numberSortLock=True,
+            releaseDate=release_date,
+            releaseDateLock=True,
+            authors=authors,
+            authorsLock=True,
+            tags=tags,
+            tagsLock=True,
+            created=file_mtime_iso,
+            isbn="",
+            isbnLock=True,
+            lastModified=file_mtime_iso,
+            links=[{"label": "nHentai", "url": web_url}],
+            linksLock=True,
+            notableEntities=[],
+            notableEntitiesLock=True,
+        ),
+        deleted=False,
+        fileHash="",
+        libraryId=_cbz_library_id(cbz),
+        oneshot=True,
+        url=f"/api/v1/books/{cbz.id}",
+    )
+
+
 def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatus) -> BookDto:
     parsed_data = _parser(gallery)
     return BookDto(
@@ -735,7 +854,16 @@ async def get_series(
 
     list_items = page_data.get("result", [])
     language_id_map = await MetadataCacheManager().get_language_tag_map() if list_items else None
-    content = [list_item_to_series_dto(item, language_id_map=language_id_map) for item in list_items]
+    local_chapters = await GalleryScanner.chapter_files() if list_items else {}
+    content: list[SeriesDto] = []
+    for item in list_items:
+        dto = list_item_to_series_dto(item, language_id_map=language_id_map)
+        cbz_file = local_chapters.get(item["id"])
+        if cbz_file is not None:
+            info = await _read_cbz_info_safe(cbz_file)
+            file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz_file.path)
+            _enrich_list_dto_from_cbz(dto, info, file_mtime_iso=file_mtime_iso)
+        content.append(dto)
 
     raw_per_page = page_data.get("per_page")
     page_size = raw_per_page if isinstance(raw_per_page, int) and raw_per_page > 0 else 25
@@ -779,10 +907,17 @@ async def get_series_by_id(series_id: str, request: Request) -> SeriesDto | HTML
     gallery_id = int(series_id)
 
     gallery = await _client.get_gallery(gallery_id)
-    if not gallery:
-        raise HTTPException(status_code=404, detail="Series not found")
-
     accept = request.headers.get("accept", "")
+    if not gallery:
+        cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+        if cbz_file is None:
+            raise HTTPException(status_code=404, detail="Series not found")
+        info = await _read_cbz_info_safe(cbz_file)
+        if "text/html" in accept:
+            return HTMLResponse(content=render_local_html_page(cbz_file, info, series_id))
+        file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz_file.path)
+        return cbz_to_series_dto(cbz_file, info, file_mtime_iso=file_mtime_iso)
+
     if "text/html" in accept:
         return HTMLResponse(content=render_html_page(gallery, series_id))
 
@@ -799,7 +934,11 @@ async def get_series_html(series_id: str, request: Request):
 
     gallery = await _client.get_gallery(gallery_id)
     if not gallery:
-        raise HTTPException(status_code=404, detail="Series not found")
+        cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+        if cbz_file is None:
+            raise HTTPException(status_code=404, detail="Series not found")
+        info = await _read_cbz_info_safe(cbz_file)
+        return HTMLResponse(content=render_local_html_page(cbz_file, info, series_id))
 
     return HTMLResponse(content=render_html_page(gallery, series_id))
 
@@ -870,10 +1009,32 @@ async def get_series_books(
     gallery_id = int(series_id)
 
     gallery = await _client.get_gallery(gallery_id)
-    if not gallery:
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if not gallery and cbz_file is None:
         raise HTTPException(status_code=404, detail="Series not found")
 
-    book_dto = gallery_to_book_dto(gallery, media_status)
+    if not gallery and cbz_file is not None:
+        info = await _read_cbz_info_safe(cbz_file)
+        size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
+        book_dto = cbz_to_book_dto(
+            cbz_file,
+            info,
+            media_status=media_status,
+            size_bytes=size_bytes,
+            size_str=size_str,
+            file_mtime_iso=file_mtime_iso,
+            pages_count=pages_count,
+        )
+    else:
+        assert gallery is not None
+        book_dto = gallery_to_book_dto(gallery, media_status)
+        if cbz_file is not None:
+            size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
+            book_dto["sizeBytes"] = size_bytes
+            book_dto["size"] = size_str
+            book_dto["fileLastModified"] = file_mtime_iso
+            if pages_count > 0:
+                book_dto["media"]["pagesCount"] = pages_count
 
     page_size = 1 if unpaged else 20
     return PageWrapperDto[BookDto](
@@ -891,6 +1052,24 @@ async def get_series_books(
     )
 
 
+def render_local_html_page(cbz: GalleryCbzFile, info: ComicInfoDict, series_id: str) -> str:
+    title = info.get("series") or info.get("title") or str(cbz.id)
+    artists = info.get("penciller") or "Unknown"
+    groups = info.get("writer") or "None"
+    languages = info.get("language") or "Unknown"
+    categories = ", ".join(info.get("genre", [])) or "None"
+    pages = info.get("page_count") or 0
+    return _build_html_page(
+        series_id=series_id,
+        title=title,
+        artists=artists,
+        groups=groups,
+        categories=categories,
+        languages=languages,
+        pages=pages,
+    )
+
+
 def render_html_page(gallery: GalleryDetailResponse, series_id: str) -> str:
     parsed_data = _parser(gallery)
     title = parsed_data["raw_title"]
@@ -901,6 +1080,27 @@ def render_html_page(gallery: GalleryDetailResponse, series_id: str) -> str:
     groups = ", ".join([t["name"] for t in tags_list if t.get("type") == "group"]) or "None"
     languages = ", ".join([t["name"] for t in tags_list if t.get("type") == "language"]) or "English"
     categories = ", ".join([t["name"] for t in tags_list if t.get("type") == "category"]) or "None"
+    return _build_html_page(
+        series_id=series_id,
+        title=title,
+        artists=artists,
+        groups=groups,
+        categories=categories,
+        languages=languages,
+        pages=pages,
+    )
+
+
+def _build_html_page(
+    *,
+    series_id: str,
+    title: str,
+    artists: str,
+    groups: str,
+    categories: str,
+    languages: str,
+    pages: int,
+) -> str:
 
     safe_title = escape(title)
     safe_series_id = escape(series_id, quote=True)

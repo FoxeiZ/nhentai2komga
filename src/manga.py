@@ -33,6 +33,7 @@ __all__ = (
     "IMAGE_TYPE_MAPPING",
     "SUPPORTED_IMAGE_TYPES",
     "SUPPORTED_LANGUAGES",
+    "CbzPageManifestEntry",
     "GalleryCbzFile",
     "GalleryScanner",
     "UnsupportedLanguageError",
@@ -40,6 +41,7 @@ __all__ = (
     "check_file_status_gallery",
     "clean_and_parse_title",
     "clean_title",
+    "format_bytes",
     "make_gallery_path",
     "parse_manga_title",
     "remove_special_characters",
@@ -96,6 +98,29 @@ def _image_sort_key(name: str) -> tuple[int, int, str]:
     if stem.isdigit():
         return (0, int(stem), name.lower())
     return (1, 0, name.lower())
+
+
+def format_bytes(num_bytes: int) -> str:
+    """format a byte count using binary units"""
+    if num_bytes <= 0:
+        return "0 B"
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    value = float(num_bytes)
+    for unit in units:
+        if value < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+@dataclass(frozen=True, slots=True)
+class CbzPageManifestEntry:
+    page: int
+    file_name: str
+    media_type: str
+    size_bytes: int
 
 
 class CbzPage:
@@ -298,6 +323,34 @@ class GalleryCbzFile:
             return thumb
 
         return self.thumbnail_dir / f"{self.id}.jpg"
+
+    async def get_page_manifest(self) -> list[CbzPageManifestEntry]:
+        """read page filenames, MIME types, and uncompressed sizes from the ZIP central directory"""
+
+        def _read_manifest() -> list[CbzPageManifestEntry]:
+            with zipfile.ZipFile(self.path, "r") as zip_file:
+                entries: list[CbzPageManifestEntry] = []
+                for info in zip_file.infolist():
+                    name = info.filename
+                    if not _is_supported_image(name):
+                        continue
+                    p = Path(name)
+                    if not p.stem.isdigit():
+                        logger.warning("skipping non-numeric page entry '%s' in %s", name, self.path)
+                        continue
+                    mime = IMAGE_MIME_MAPPING.get(p.suffix.lower(), "application/octet-stream")
+                    entries.append(
+                        CbzPageManifestEntry(
+                            page=int(p.stem),
+                            file_name=p.name,
+                            media_type=mime,
+                            size_bytes=info.file_size,
+                        )
+                    )
+                entries.sort(key=lambda e: e.page)
+                return entries
+
+        return await asyncio.to_thread(_read_manifest)
 
     async def get_pages(self) -> list[CbzPage]:
         """Get the list of pages in the CBZ file."""

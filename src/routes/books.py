@@ -3,7 +3,7 @@ from fastapi.responses import StreamingResponse
 
 from .._types.komga import PageDto
 from ..client.nhentai import NhentaiClientWithCache
-from ..manga import GalleryScanner
+from ..manga import GalleryScanner, format_bytes
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -38,28 +38,55 @@ def get_books() -> Response:
 async def get_book_pages(book_id: str) -> list[PageDto]:
     """
     returns the page manifest for the fabricated book.
-    nHentai provides page dimensions and extensions in their gallery metadata (images.pages).
+    when a local CBZ exists, populates real entry sizes and MIME types from the ZIP central directory.
     """
     _client = NhentaiClientWithCache()
 
     gallery_id = _get_gallery_id_from_book_id(book_id)
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
     gallery = await _client.get_gallery(gallery_id)
+
+    cbz_manifest = None
+    if cbz_file is not None:
+        try:
+            cbz_manifest = await cbz_file.get_page_manifest()
+        except Exception as e:
+            logger.warning("failed to read page manifest from CBZ for book %s: %s", book_id, e)
+
+    if cbz_manifest:
+        upstream_pages = gallery.get("pages", []) if gallery else []
+        page_dtos: list[PageDto] = []
+        for entry in cbz_manifest:
+            page_dto: PageDto = {
+                "number": entry.page,
+                "fileName": entry.file_name,
+                "mediaType": entry.media_type,
+                "size": format_bytes(entry.size_bytes),
+                "sizeBytes": entry.size_bytes,
+            }
+            if 1 <= entry.page <= len(upstream_pages):
+                upstream_page = upstream_pages[entry.page - 1]
+                page_dto["width"] = upstream_page["width"]
+                page_dto["height"] = upstream_page["height"]
+            page_dtos.append(page_dto)
+        return page_dtos
+
     if not gallery:
         raise HTTPException(status_code=404, detail="Book not found")
 
     pages = gallery.get("pages", [])
-    page_dtos: list[PageDto] = []
+    page_dtos = []
     for i, page_data in enumerate(pages, start=1):
         ext = page_data["path"].split(".")[-1].lower() if page_data.get("path") else "jpg"
         mime = IMAGE_MIME_MAPPING.get(f"{ext}", "image/jpeg")
-        page_dto: PageDto = {
+        page_dto = {
             "number": i,
             "fileName": f"{i}.{ext}",
             "mediaType": mime,
             "size": "0 B",
+            "width": page_data["width"],
+            "height": page_data["height"],
         }
-        page_dto["width"] = page_data["width"]
-        page_dto["height"] = page_data["height"]
         page_dtos.append(page_dto)
     return page_dtos
 
