@@ -15,6 +15,7 @@ from .downloader import DownloadPool
 from .manga import AutoDiscard
 from .routes import include_all_routes
 from .utils.logger import configure_uvicorn_logging
+from .utils.maintenance import MaintenanceScheduler
 
 
 @asynccontextmanager
@@ -22,9 +23,12 @@ async def lifespan(app: FastAPI):
     configure_uvicorn_logging()
     db = DatabaseManager()
     await db.ensure_initialized()
+    scheduler = MaintenanceScheduler()
+    scheduler.start()
     try:
         yield
     finally:
+        await scheduler.stop()
         await DownloadPool().shutdown(wait=True)
         await AutoDiscard.shutdown_all()
         await NhentaiClient.close_all()

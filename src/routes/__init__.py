@@ -6,6 +6,7 @@ from .collections import router as collections_router
 from .downloads import router as downloads_router
 from .genres import router as genres_router
 from .libraries import router as libraries_router
+from .maintenance import router as maintenance_router
 from .publishers import router as publishers_router
 from .readlists import router as readlists_router
 from .series import router as series_router
@@ -14,6 +15,7 @@ from .tags import router as tags_router
 
 def include_all_routes(app: FastAPI, prefix: str = "/api/v1") -> None:
     app.include_router(libraries_router, prefix=prefix)
+    app.include_router(maintenance_router, prefix=prefix)
     app.include_router(series_router, prefix=prefix)
     app.include_router(books_router, prefix=prefix)
     app.include_router(authors_router, prefix=prefix)

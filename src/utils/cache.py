@@ -222,6 +222,35 @@ class KeyValueCacheManager(Singleton):
                     )
                 )
 
+    async def discard_expired_all(self) -> int:
+        """remove expired cache entries across all stored types and return count deleted"""
+        async with self._database.session_scope() as session:
+            cache_entries = (await session.exec(select(KeyValueData))).all()
+            now = time.time()
+            expired_keys: list[str] = []
+            for entry in cache_entries:
+                ttl_to_use = entry.ttl
+                if ttl_to_use is None or ttl_to_use == -1:
+                    continue
+                if ttl_to_use == 0.0:
+                    is_expired = now - entry.created_at > Config.cache_ttl_seconds
+                else:
+                    is_expired = now - entry.created_at > ttl_to_use
+                if is_expired:
+                    expired_keys.append(entry.key)
+
+            if expired_keys:
+                await session.exec(
+                    delete(KeyValueData).where(KeyValueData.key.in_(expired_keys))  # type: ignore[arg-type]
+                )
+            return len(expired_keys)
+
+    async def list_values_by_types(self, types: Sequence[str]) -> list[str]:
+        """return stored raw values for all entries matching the given cache types"""
+        async with self._database.session_scope() as session:
+            stmt = select(KeyValueData.value).where(KeyValueData.type.in_(types))  # type: ignore[arg-type]
+            return list((await session.exec(stmt)).all())
+
 
 class MetadataCacheManager(Singleton):
     """persistent dynamic cache for genres and publishers with a configurable ttl"""
@@ -423,6 +452,15 @@ class MetadataCacheManager(Singleton):
             stmt = select(Language)
             results = (await session.exec(stmt)).all()
             return {r.id: r.name.lower() for r in results if r.id is not None and r.name}
+
+    async def get_series_updated_at_map(self, series_ids: Sequence[int]) -> dict[int, float]:
+        """return a mapping of cached series id to its updated_at epoch timestamp"""
+        if not series_ids:
+            return {}
+        async with self._database.session_scope() as session:
+            stmt = select(Series.id, Series.updated_at).where(Series.id.in_(series_ids))  # type: ignore[arg-type]
+            rows = (await session.exec(stmt)).all()
+        return dict(rows)
 
 
 def _series_to_gallery_detail(series: Series) -> GalleryDetailResponse:

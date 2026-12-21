@@ -48,6 +48,11 @@ class ConfigSingleton(Singleton):
             "CACHE_MAX_ITEM_SIZE_MB": 10,
             "METADATA_CACHE_TTL": 86400,
             "DOH_FAIL_OPEN": False,
+            "MAINTENANCE_ENABLED": False,
+            "CACHE_PRUNE_INTERVAL_SECONDS": 86400,
+            "METADATA_REFRESH_INTERVAL_SECONDS": 86400,
+            "METADATA_REFRESH_BATCH_LIMIT": 10,
+            "METADATA_REFRESH_MAX_AGE_SECONDS": 604800,
             "API_KEY": None,
         }
 
@@ -156,6 +161,27 @@ class ConfigSingleton(Singleton):
     def doh_fail_open(self) -> bool:
         """whether DoH resolution failures fall back to system DNS"""
         return bool(self._config.get("DOH_FAIL_OPEN", False))
+
+    @property
+    def maintenance_enabled(self) -> bool:
+        """whether background cache pruning and batch metadata refresh run automatically"""
+        return bool(self._config.get("MAINTENANCE_ENABLED", False))
+
+    @property
+    def cache_prune_interval_seconds(self) -> int:
+        return max(60, int(self._config.get("CACHE_PRUNE_INTERVAL_SECONDS", 86400)))
+
+    @property
+    def metadata_refresh_interval_seconds(self) -> int:
+        return max(60, int(self._config.get("METADATA_REFRESH_INTERVAL_SECONDS", 86400)))
+
+    @property
+    def metadata_refresh_batch_limit(self) -> int:
+        return max(1, min(100, int(self._config.get("METADATA_REFRESH_BATCH_LIMIT", 10))))
+
+    @property
+    def metadata_refresh_max_age_seconds(self) -> int:
+        return max(0, int(self._config.get("METADATA_REFRESH_MAX_AGE_SECONDS", 604800)))
 
     @property
     def api_key(self) -> str | None:
