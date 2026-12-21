@@ -236,3 +236,22 @@ class CollectionDto(TypedDict):
     createdDate: str
     lastModifiedDate: str
     filtered: bool
+
+
+class DownloadQueueItemDto(TypedDict):
+    seriesId: str
+    title: str
+    status: str
+    totalImages: int
+    downloadedImages: int
+    failedImages: int
+    progressPercentage: float
+    active: bool
+    error: str | None
+    updatedAt: float
+
+
+class DownloadQueueResponse(TypedDict):
+    items: list[DownloadQueueItemDto]
+    activeCount: int
+    historyCount: int

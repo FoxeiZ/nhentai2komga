@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from .authors import router as authors_router
 from .books import router as books_router
 from .collections import router as collections_router
+from .downloads import router as downloads_router
 from .genres import router as genres_router
 from .libraries import router as libraries_router
 from .publishers import router as publishers_router
@@ -17,6 +18,7 @@ def include_all_routes(app: FastAPI, prefix: str = "/api/v1") -> None:
     app.include_router(books_router, prefix=prefix)
     app.include_router(authors_router, prefix=prefix)
     app.include_router(collections_router, prefix=prefix)
+    app.include_router(downloads_router, prefix=prefix)
     app.include_router(genres_router, prefix=prefix)
     app.include_router(publishers_router, prefix=prefix)
     app.include_router(readlists_router, prefix=prefix)

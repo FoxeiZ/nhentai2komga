@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 import zipfile
 from asyncio import Lock as AsyncLock
 from asyncio import Semaphore
+from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,10 +32,25 @@ from .utils.xml import XMLIOWriter
 if TYPE_CHECKING:
     from typing import Any
 
+    from ._types.komga import DownloadQueueItemDto
     from ._types.nhentai import GalleryDetailResponse
 
 
 logger = get_logger(__name__)
+
+_MAX_HISTORY_SIZE = 100
+_STATUS_LABELS: dict[DownloadStatus, str] = {
+    DownloadStatus.PENDING: "pending",
+    DownloadStatus.DOWNLOADING: "downloading",
+    DownloadStatus.COMPLETED: "completed",
+    DownloadStatus.MISSING: "partial",
+    DownloadStatus.FAILED: "failed",
+    DownloadStatus.CANCELLED: "cancelled",
+}
+
+
+def _status_label(status: DownloadStatus) -> str:
+    return _STATUS_LABELS.get(status, status.value)
 
 
 @dataclass
@@ -44,6 +61,12 @@ class DownloadProgress:
     downloaded_images: int = 0
     failed_images: int = 0
     status: DownloadStatus = DownloadStatus.PENDING
+    error: str | None = None
+    updated_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.updated_at <= 0.0:
+            self.updated_at = time.time()
 
     @property
     def progress_percentage(self) -> float:
@@ -54,6 +77,20 @@ class DownloadProgress:
     @property
     def is_complete(self) -> bool:
         return self.total_images > 0 and self.downloaded_images == self.total_images
+
+    def to_queue_item(self, *, active: bool) -> DownloadQueueItemDto:
+        return {
+            "seriesId": str(self.gallery_id),
+            "title": self.gallery_title,
+            "status": _status_label(self.status),
+            "totalImages": self.total_images,
+            "downloadedImages": self.downloaded_images,
+            "failedImages": self.failed_images,
+            "progressPercentage": round(self.progress_percentage, 2),
+            "active": active,
+            "error": self.error,
+            "updatedAt": self.updated_at,
+        }
 
 
 class DownloadProgressWithLock:
@@ -99,6 +136,7 @@ class DownloadPool(Singleton):
         self._semaphore = Semaphore(max_workers)
         self._image_semaphore = Semaphore(max_image_workers)
         self._progress: dict[int, DownloadProgressWithLock] = {}
+        self._history: OrderedDict[int, DownloadQueueItemDto] = OrderedDict()
         self._lock = AsyncLock()
         self._tasks: dict[int, asyncio.Task[Any]] = {}
         self._save_tasks: dict[int, asyncio.Task[None]] = {}
@@ -208,6 +246,8 @@ class DownloadPool(Singleton):
 
         async with progress_ctx.context_lock() as progress:
             progress.failed_images += 1
+            progress.error = str(error)
+            progress.updated_at = time.time()
             logger.error(
                 "error downloading image for gallery ID %d: %s",
                 progress.gallery_id,
@@ -225,6 +265,7 @@ class DownloadPool(Singleton):
 
         async with progress_ctx.context_lock() as progress:
             progress.downloaded_images += 1
+            progress.updated_at = time.time()
             _finalize_progress_status(progress)
 
     async def _download_image(self, page_path: str, page_number: int, ext: str, path: Path, gallery_id: int):
@@ -271,8 +312,18 @@ class DownloadPool(Singleton):
 
     async def _remove_progress_and_task(self, gallery_id: int):
         async with self._lock:
-            self._progress.pop(gallery_id, None)
+            progress_ctx = self._progress.pop(gallery_id, None)
             self._tasks.pop(gallery_id, None)
+
+        if progress_ctx is not None:
+            async with progress_ctx.context_lock() as progress:
+                progress.updated_at = time.time()
+                snapshot = progress.to_queue_item(active=False)
+            async with self._lock:
+                self._history.pop(gallery_id, None)
+                self._history[gallery_id] = snapshot
+                while len(self._history) > _MAX_HISTORY_SIZE:
+                    self._history.popitem(last=False)
 
     async def shutdown(self, wait: bool = True):
         """Shutdown the download pool and cancel all running tasks."""
@@ -569,3 +620,37 @@ class DownloadPool(Singleton):
         """Get download progress for a specific gallery."""
         async with self._lock:
             return self._progress.get(gallery_id)
+
+    async def list_progress(
+        self,
+        *,
+        status: str | None = None,
+        include_history: bool = True,
+    ) -> tuple[list[DownloadQueueItemDto], int, int]:
+        """return active and optional recent history queue entries with counts"""
+        async with self._lock:
+            active_entries = list(self._progress.items())
+            history_entries = list(reversed(self._history.values())) if include_history else []
+
+        active_items: list[DownloadQueueItemDto] = []
+        active_ids: set[int] = set()
+        for gallery_id, progress_ctx in active_entries:
+            active_ids.add(gallery_id)
+            async with progress_ctx.context_lock() as progress:
+                active_items.append(progress.to_queue_item(active=True))
+
+        history_items = [item for item in history_entries if int(item["seriesId"]) not in active_ids]
+        combined = active_items + history_items
+
+        if status is not None:
+            normalized = status.strip().lower()
+            combined = [item for item in combined if item["status"] == normalized]
+            active_count = sum(1 for item in combined if item["active"])
+            history_count = len(combined) - active_count
+            return combined, active_count, history_count
+
+        return combined, len(active_items), len(history_items)
+
+    def clear_history(self) -> None:
+        """clear recorded download history entries"""
+        self._history.clear()
