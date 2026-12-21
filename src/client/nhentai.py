@@ -791,7 +791,7 @@ class NhentaiClientWithCache(NhentaiClient):
             raise ValueError("page_path is required")
         cache_key = f"image_{media_id}_page_{page_num}"
         cache_path = await anyio.Path(
-            f"{Config.cache_path}/galleries/{media_id}/{page_num}{Path(page_path).suffix}"
+            f"{Config.cache_path}/galleries/{media_id}/{page_num}{Path(page_path).suffix.lower()}"
         ).resolve()
         if (await self._kv.get(cache_key, type="image")) and await cache_path.exists():
             async with await cache_path.open("rb") as f:

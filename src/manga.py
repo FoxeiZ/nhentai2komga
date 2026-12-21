@@ -42,6 +42,7 @@ __all__ = (
     "clean_and_parse_title",
     "clean_title",
     "format_bytes",
+    "image_sort_key",
     "make_gallery_path",
     "parse_manga_title",
     "remove_special_characters",
@@ -93,7 +94,8 @@ def _is_supported_image(name: str) -> bool:
     return not name.endswith("/") and path.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES
 
 
-def _image_sort_key(name: str) -> tuple[int, int, str]:
+def image_sort_key(name: str) -> tuple[int, int, str]:
+    """sort key that orders numeric image stems before non-numeric names"""
     stem = Path(name).stem
     if stem.isdigit():
         return (0, int(stem), name.lower())
@@ -442,7 +444,7 @@ class GalleryCbzFile:
 
             def _get_names():
                 namelist = zip_file.namelist()
-                return sorted((name for name in namelist if _is_supported_image(name)), key=_image_sort_key)
+                return sorted((name for name in namelist if _is_supported_image(name)), key=image_sort_key)
 
             names = await asyncio.to_thread(_get_names)
             if not names:

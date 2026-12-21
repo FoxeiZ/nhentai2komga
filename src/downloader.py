@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from .client.nhentai import NhentaiClient
+from .client.nhentai import NhentaiClientWithCache
 from .config import Config
 from .enums import DownloadStatus, FileStatus
 from .manga import (
@@ -20,6 +20,7 @@ from .manga import (
     UnsupportedLanguageError,
     check_file_status_gallery,
     clean_and_parse_title,
+    image_sort_key,
     make_gallery_path,
 )
 from .utils.logger import get_logger
@@ -75,6 +76,21 @@ class DownloadProgressWithLock:
         self._lock.release()
 
 
+def _finalize_progress_status(progress: DownloadProgress) -> None:
+    if progress.status == DownloadStatus.CANCELLED:
+        return
+    if progress.downloaded_images + progress.failed_images < progress.total_images:
+        return
+    if progress.failed_images == 0:
+        logger.info("all images downloaded for gallery ID %d", progress.gallery_id)
+        progress.status = DownloadStatus.COMPLETED
+    elif progress.downloaded_images == 0:
+        logger.error("all images failed for gallery ID %d", progress.gallery_id)
+        progress.status = DownloadStatus.FAILED
+    else:
+        progress.status = DownloadStatus.MISSING
+
+
 class DownloadPool(Singleton):
     """A pool for managing download tasks."""
 
@@ -108,6 +124,8 @@ class DownloadPool(Singleton):
                     gallery_id,
                     gallery_language,
                 )
+                async with progress_ctx.context_lock() as progress:
+                    progress.status = DownloadStatus.FAILED
                 return
 
             pages = info.get("pages", [])
@@ -195,6 +213,7 @@ class DownloadPool(Singleton):
                 progress.gallery_id,
                 error,
             )
+            _finalize_progress_status(progress)
 
     async def _on_download_image_complete(self, gallery_id: int):
         """Callback for when a download task is completed."""
@@ -206,12 +225,7 @@ class DownloadPool(Singleton):
 
         async with progress_ctx.context_lock() as progress:
             progress.downloaded_images += 1
-            if progress.downloaded_images + progress.failed_images >= progress.total_images:
-                if progress.failed_images == 0:
-                    logger.info("all images downloaded for gallery ID %d", gallery_id)
-                    progress.status = DownloadStatus.COMPLETED
-                else:
-                    progress.status = DownloadStatus.MISSING
+            _finalize_progress_status(progress)
 
     async def _download_image(self, page_path: str, page_number: int, ext: str, path: Path, gallery_id: int):
         async with self._image_semaphore:
@@ -232,7 +246,7 @@ class DownloadPool(Singleton):
 
             tmp_path = path.with_suffix(path.suffix + ".tmp")
             try:
-                client = NhentaiClient()
+                client = NhentaiClientWithCache()
                 written_bytes = 0
 
                 async with await anyio.open_file(tmp_path, "wb") as f:
@@ -241,7 +255,7 @@ class DownloadPool(Singleton):
                         written_bytes += len(chunk)
 
                 if written_bytes > 0:
-                    await anyio.Path(tmp_path).rename(path)
+                    await anyio.Path(tmp_path).replace(path)
                     logger.debug("successfully downloaded page %d for gallery %d", page_number, gallery_id)
                     await self._on_download_image_complete(gallery_id)
                     return
@@ -299,7 +313,7 @@ class DownloadPool(Singleton):
         try:
             with zipfile.ZipFile(file_path, "w") as cbz_zip:
                 total_images = 0
-                for img_file in img_dir.iterdir():
+                for img_file in sorted(img_dir.iterdir(), key=lambda p: image_sort_key(p.name)):
                     if img_file.is_file() and img_file.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES:
                         cbz_zip.write(img_file, img_file.name)
                         total_images += 1

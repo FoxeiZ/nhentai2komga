@@ -2276,6 +2276,184 @@ async def test_off05_online_listing_enrichment():
     print("Successfully verified OFF-05 online listing enrichment!")
 
 
+async def test_dlbug01_error_finalizes_status():
+    pool = DownloadPool()
+
+    # partial failure where the last page errors out must finalize to MISSING
+    gid_partial = 990001
+    progress_partial = DownloadProgressWithLock(
+        gallery_id=gid_partial,
+        gallery_title="DLBUG01 Partial",
+        total_images=2,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[gid_partial] = progress_partial
+    try:
+        await pool._on_download_image_complete(gid_partial)
+        await pool._on_download_image_error(gid_partial, RuntimeError("last page failed"))
+        async with progress_partial.context_lock() as progress:
+            assert progress.downloaded_images == 1
+            assert progress.failed_images == 1
+            assert progress.status == DownloadStatus.MISSING, f"expected MISSING, got {progress.status}"
+    finally:
+        await pool._remove_progress_and_task(gid_partial)
+
+    # all-fail download must finalize to FAILED
+    gid_all_fail = 990002
+    progress_all_fail = DownloadProgressWithLock(
+        gallery_id=gid_all_fail,
+        gallery_title="DLBUG01 All Fail",
+        total_images=2,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[gid_all_fail] = progress_all_fail
+    try:
+        await pool._on_download_image_error(gid_all_fail, RuntimeError("page 1 failed"))
+        await pool._on_download_image_error(gid_all_fail, RuntimeError("page 2 failed"))
+        async with progress_all_fail.context_lock() as progress:
+            assert progress.downloaded_images == 0
+            assert progress.failed_images == 2
+            assert progress.status == DownloadStatus.FAILED, f"expected FAILED, got {progress.status}"
+    finally:
+        await pool._remove_progress_and_task(gid_all_fail)
+
+    print("Successfully verified DLBUG-01 error callback finalizes progress status!")
+
+
+async def test_dlbug02_invalid_metadata_marks_failed():
+    pool = DownloadPool()
+    gid = 990003
+    invalid_gallery = {
+        "id": gid,
+        "media_id": "m-990003",
+        "title": {"english": "", "japanese": None, "pretty": ""},
+        "tags": [],
+        "pages": [],
+    }
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=gid,
+        gallery_title="",
+        total_images=1,
+        status=DownloadStatus.PENDING,
+    )
+    pool._progress[gid] = progress_ctx
+    try:
+        await pool._download(progress_ctx, invalid_gallery)  # type: ignore[arg-type]
+        async with progress_ctx.context_lock() as progress:
+            assert progress.status == DownloadStatus.FAILED, f"expected FAILED, got {progress.status}"
+    finally:
+        await pool._remove_progress_and_task(gid)
+    print("Successfully verified DLBUG-02 invalid metadata marks download FAILED!")
+
+
+async def test_dlbug03_replace_overwrites_existing():
+    pool = DownloadPool()
+    gid = 990004
+    img_dir = Path(Config.gallery_path) / "english" / "dlbug03" / str(gid)
+    img_dir.mkdir(parents=True, exist_ok=True)
+    target_path = img_dir / "1.jpg"
+    if target_path.exists():
+        target_path.unlink()
+
+    async def racing_stream(page_path: str):
+        # simulate concurrent writer creating destination before atomic swap
+        target_path.write_bytes(b"existing-bytes")
+        yield b"new-bytes"
+
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=gid,
+        gallery_title="DLBUG03 Replace",
+        total_images=1,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[gid] = progress_ctx
+    try:
+        with patch.object(NhentaiClient, "get_page_image_stream", side_effect=racing_stream):
+            await pool._download_image("galleries/m/1.jpg", 1, "jpg", target_path, gid)
+        async with progress_ctx.context_lock() as progress:
+            assert progress.downloaded_images == 1, f"expected downloaded=1, failed={progress.failed_images}"
+            assert progress.failed_images == 0
+            assert progress.status == DownloadStatus.COMPLETED
+        assert target_path.read_bytes() == b"new-bytes"
+    finally:
+        await pool._remove_progress_and_task(gid)
+        shutil.rmtree(img_dir.parent, ignore_errors=True)
+    print("Successfully verified DLBUG-03 replaces existing target on download swap!")
+
+
+async def test_dlbug04_cbz_numeric_entry_order():
+    pool = DownloadPool()
+    gid = 990005
+    gallery_dir = Path(Config.gallery_path) / "english" / "dlbug04"
+    img_dir = gallery_dir / str(gid)
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("1.jpg", "2.jpg", "10.jpg"):
+        (img_dir / name).write_bytes(f"img-{name}".encode())
+
+    gallery = _make_test_gallery(gid)
+    try:
+        pool._sync_save_cbz(gallery, gallery_dir, remove_images=True)  # type: ignore[arg-type]
+        cbz_path = gallery_dir / f"{gid}.cbz"
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            names = zf.namelist()
+        assert names == ["1.jpg", "2.jpg", "10.jpg", "ComicInfo.xml"], f"unexpected entry order: {names}"
+    finally:
+        shutil.rmtree(gallery_dir, ignore_errors=True)
+    print("Successfully verified DLBUG-04 CBZ entries stored in numeric order!")
+
+
+async def test_dlbug05_downloader_uses_cached_client():
+    pool = DownloadPool()
+    gid = 990006
+    img_dir = Path(Config.gallery_path) / "english" / "dlbug05" / str(gid)
+    img_dir.mkdir(parents=True, exist_ok=True)
+    target_path = img_dir / "1.jpg"
+    captured_self: list[object] = []
+
+    async def spy_stream(self: object, page_path: str):
+        captured_self.append(self)
+        yield b"streamed-bytes"
+
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=gid,
+        gallery_title="DLBUG05 Client",
+        total_images=1,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[gid] = progress_ctx
+    try:
+        with patch.object(NhentaiClient, "get_page_image_stream", autospec=True, side_effect=spy_stream):
+            await pool._download_image("galleries/m/1.jpg", 1, "jpg", target_path, gid)
+        assert captured_self, "expected get_page_image_stream to be called"
+        assert isinstance(captured_self[0], NhentaiClientWithCache), (
+            f"expected NhentaiClientWithCache, got {type(captured_self[0]).__name__}"
+        )
+    finally:
+        await pool._remove_progress_and_task(gid)
+        shutil.rmtree(img_dir.parent, ignore_errors=True)
+    print("Successfully verified DLBUG-05 downloader uses NhentaiClientWithCache!")
+
+
+async def test_dlbug06_cache_suffix_lowercase():
+    cached_client = NhentaiClientWithCache()
+    media_id = "990007"
+    cache_dir = Path(Config.cache_path) / "galleries" / media_id
+
+    async def fake_stream(page_path: str):
+        yield b"upper-ext-bytes"
+
+    try:
+        with patch.object(NhentaiClient, "get_page_image_stream", side_effect=fake_stream):
+            chunks = [chunk async for chunk in cached_client.get_page_image_cache(1, media_id, "galleries/x/1.JPG")]
+        assert b"".join(chunks) == b"upper-ext-bytes"
+        actual_names = {p.name for p in cache_dir.iterdir()}
+        assert "1.jpg" in actual_names, f"expected lowercase 1.jpg in {actual_names}"
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        await cached_client._kv.remove(f"image_{media_id}_page_1", type="image")
+    print("Successfully verified DLBUG-06 page image cache writes lowercase suffix!")
+
+
 asyncio.run(test_kv_cache())
 asyncio.run(test_harvesting())
 test_config_addr_env()
@@ -2320,6 +2498,12 @@ asyncio.run(test_off02_series_detail_local_fallback())
 asyncio.run(test_off03_books_local_enrichment_and_fallback())
 asyncio.run(test_off04_page_manifest_local_cbz())
 asyncio.run(test_off05_online_listing_enrichment())
+asyncio.run(test_dlbug01_error_finalizes_status())
+asyncio.run(test_dlbug02_invalid_metadata_marks_failed())
+asyncio.run(test_dlbug03_replace_overwrites_existing())
+asyncio.run(test_dlbug04_cbz_numeric_entry_order())
+asyncio.run(test_dlbug05_downloader_uses_cached_client())
+asyncio.run(test_dlbug06_cache_suffix_lowercase())
 asyncio.run(test_dl06_real_lifespan_closes_all_clients())
 
 
