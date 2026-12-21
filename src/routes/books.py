@@ -1,9 +1,10 @@
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
 
-from .._types.komga import PageDto
+from .._types.komga import PageDto, ReadProgressUpdateDto
 from ..client.nhentai import NhentaiClientWithCache
 from ..manga import GalleryScanner, format_bytes
+from ..utils.library_state import delete_read_progress, set_read_progress
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -132,3 +133,50 @@ async def get_book_page(
 
     stream = _client.get_page_image_cache(page_number, str(gallery_id), page_path)
     return StreamingResponse(stream, media_type=mime)
+
+
+async def _resolve_total_pages(gallery_id: int) -> int | None:
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if cbz_file is not None:
+        try:
+            manifest = await cbz_file.get_page_manifest()
+            if manifest:
+                return len(manifest)
+        except Exception as exc:
+            logger.debug("failed to read local CBZ page count for gallery %d: %s", gallery_id, exc)
+    gallery = await NhentaiClientWithCache().get_gallery(gallery_id)
+    if gallery:
+        pages = gallery.get("pages", [])
+        if pages:
+            return len(pages)
+        num_pages = gallery.get("num_pages")
+        if num_pages and num_pages > 0:
+            return num_pages
+    return None
+
+
+@router.patch("/{book_id}/read-progress", status_code=204)
+async def mark_book_read_progress(book_id: str, body: ReadProgressUpdateDto) -> Response:
+    gallery_id = _get_gallery_id_from_book_id(book_id)
+    page = body.get("page")
+    completed = body.get("completed")
+    if page is None and completed is None:
+        raise HTTPException(status_code=400, detail="Either 'page' or 'completed' must be provided")
+    if page is not None and page < 1:
+        raise HTTPException(status_code=400, detail="page must be >= 1")
+
+    total_pages = await _resolve_total_pages(gallery_id)
+    await set_read_progress(
+        str(gallery_id),
+        page=page,
+        completed=completed,
+        total_pages=total_pages,
+    )
+    return Response(status_code=204)
+
+
+@router.delete("/{book_id}/read-progress", status_code=204)
+async def delete_book_read_progress(book_id: str) -> Response:
+    gallery_id = _get_gallery_id_from_book_id(book_id)
+    await delete_read_progress(str(gallery_id))
+    return Response(status_code=204)

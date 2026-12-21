@@ -41,6 +41,7 @@ from ..manga import (
     rewrite_cbz_comic_info,
 )
 from ..utils.cache import MetadataCacheManager
+from ..utils.library_state import apply_read_progress_to_series, get_read_progress, get_read_progress_map
 from ..utils.logger import get_logger
 from ..utils.xml import LANGUAGE_ISO_MAP, ComicInfoDict
 
@@ -901,6 +902,11 @@ async def get_series(
             _enrich_list_dto_from_cbz(dto, info, file_mtime_iso=file_mtime_iso)
         content.append(dto)
 
+    if content:
+        progress_map = await get_read_progress_map([item["id"] for item in content])
+        for item in content:
+            apply_read_progress_to_series(item, progress_map.get(item["id"]))
+
     raw_per_page = page_data.get("per_page")
     page_size = raw_per_page if isinstance(raw_per_page, int) and raw_per_page > 0 else 25
     raw_num_pages = page_data.get("num_pages", 0)
@@ -952,12 +958,14 @@ async def get_series_by_id(series_id: str, request: Request) -> SeriesDto | HTML
         if "text/html" in accept:
             return HTMLResponse(content=render_local_html_page(cbz_file, info, series_id))
         file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz_file.path)
-        return cbz_to_series_dto(cbz_file, info, file_mtime_iso=file_mtime_iso)
+        dto = cbz_to_series_dto(cbz_file, info, file_mtime_iso=file_mtime_iso)
+        return apply_read_progress_to_series(dto, await get_read_progress(str(gallery_id)))
 
     if "text/html" in accept:
         return HTMLResponse(content=render_html_page(gallery, series_id))
 
-    return gallery_to_series_dto(gallery)
+    dto = gallery_to_series_dto(gallery)
+    return apply_read_progress_to_series(dto, await get_read_progress(str(gallery_id)))
 
 
 @router.get("/{series_id}/html", response_class=HTMLResponse)
@@ -1071,6 +1079,10 @@ async def get_series_books(
             book_dto["fileLastModified"] = file_mtime_iso
             if pages_count > 0:
                 book_dto["media"]["pagesCount"] = pages_count
+
+    read_progress = await get_read_progress(str(gallery_id))
+    if read_progress is not None:
+        book_dto["readProgress"] = read_progress
 
     page_size = 1 if unpaged else 20
     return PageWrapperDto[BookDto](

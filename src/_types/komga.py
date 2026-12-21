@@ -160,6 +160,21 @@ class BookMetadataDto(TypedDict):
     notableEntitiesLock: bool
 
 
+class ReadProgressDto(TypedDict):
+    completed: bool
+    created: str
+    deviceId: str
+    deviceName: str
+    lastModified: str
+    page: int
+    readDate: str
+
+
+class ReadProgressUpdateDto(TypedDict, total=False):
+    completed: bool
+    page: int
+
+
 class BookDto(TypedDict):
     id: str
     seriesId: str
@@ -178,6 +193,7 @@ class BookDto(TypedDict):
     libraryId: str
     oneshot: bool
     url: str
+    readProgress: NotRequired[ReadProgressDto]
 
 
 # ---------------------------------------------------------
@@ -255,3 +271,28 @@ class DownloadQueueResponse(TypedDict):
     items: list[DownloadQueueItemDto]
     activeCount: int
     historyCount: int
+
+
+class ReadListDto(TypedDict):
+    id: str
+    name: str
+    summary: str
+    ordered: bool
+    bookIds: list[str]
+    createdDate: str
+    lastModifiedDate: str
+    filtered: bool
+
+
+class ReadListCreationDto(TypedDict):
+    name: str
+    summary: str
+    ordered: bool
+    bookIds: list[str]
+
+
+class ReadListUpdateDto(TypedDict, total=False):
+    name: str
+    summary: str
+    ordered: bool
+    bookIds: list[str]

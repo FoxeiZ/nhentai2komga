@@ -512,10 +512,11 @@ def test_api07_route_coherence_and_cache(client: TestClient) -> None:
     assert col_series.json()["size"] == 10
     assert col_series.json()["pageable"]["pageSize"] == 10
 
-    for stub_path in ("/api/v1/books", "/api/v1/readlists", "/api/v1/readlists/1"):
-        stub_resp = client.get(stub_path, follow_redirects=False)
-        assert stub_resp.status_code == 404
-        assert stub_resp.text == "Won't be implemented"
+    stub_resp = client.get("/api/v1/books", follow_redirects=False)
+    assert stub_resp.status_code == 404
+    assert stub_resp.text == "Won't be implemented"
+    assert client.get("/api/v1/readlists", follow_redirects=False).status_code == 200
+    assert client.get("/api/v1/readlists/nonexistent", follow_redirects=False).status_code == 404
 
 
 def test_no_trailing_slash_redirects(client: TestClient) -> None:
@@ -527,7 +528,7 @@ def test_no_trailing_slash_redirects(client: TestClient) -> None:
             ("/api/v1/collections", 200),
             ("/api/v1/tags", 200),
             ("/api/v1/books", 404),
-            ("/api/v1/readlists", 404),
+            ("/api/v1/readlists", 200),
         ):
             resp = client.get(path, follow_redirects=False)
             assert resp.status_code == expected_status, (

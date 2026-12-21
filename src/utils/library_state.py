@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import delete
+from sqlmodel import select
+
+from ..db import DatabaseManager
+from ..models import BookReadProgress, ReadList, ReadListItem
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from .._types.komga import ReadListDto, ReadProgressDto, SeriesDto
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _progress_row_to_dto(row: BookReadProgress) -> ReadProgressDto:
+    return {
+        "completed": row.completed,
+        "created": row.created,
+        "deviceId": row.device_id,
+        "deviceName": row.device_name,
+        "lastModified": row.last_modified,
+        "page": row.page,
+        "readDate": row.read_date,
+    }
+
+
+def apply_read_progress_to_series(dto: SeriesDto, progress: ReadProgressDto | None) -> SeriesDto:
+    if progress is None:
+        return dto
+    if progress["completed"]:
+        dto["booksReadCount"] = 1
+        dto["booksInProgressCount"] = 0
+        dto["booksUnreadCount"] = 0
+    else:
+        dto["booksReadCount"] = 0
+        dto["booksInProgressCount"] = 1
+        dto["booksUnreadCount"] = 0
+    return dto
+
+
+async def set_read_progress(
+    book_id: str,
+    *,
+    page: int | None = None,
+    completed: bool | None = None,
+    total_pages: int | None = None,
+) -> ReadProgressDto:
+    """upsert read progress for a single book"""
+    now_iso = _now_iso()
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = (await session.exec(select(BookReadProgress).where(BookReadProgress.book_id == book_id))).first()
+        current_page = row.page if row else 1
+        resolved_page = page if page is not None else (total_pages if completed and total_pages else current_page)
+        resolved_completed = bool(total_pages and resolved_page >= total_pages) if completed is None else completed
+
+        if row is not None:
+            row.page = max(1, resolved_page)
+            row.completed = resolved_completed
+            row.read_date = now_iso
+            row.last_modified = now_iso
+        else:
+            row = BookReadProgress(
+                book_id=book_id,
+                page=max(1, resolved_page),
+                completed=resolved_completed,
+                read_date=now_iso,
+                created=now_iso,
+                last_modified=now_iso,
+            )
+            session.add(row)
+        await session.flush()
+        return _progress_row_to_dto(row)
+
+
+async def delete_read_progress(book_id: str) -> None:
+    """remove stored read progress for a single book"""
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        await session.exec(
+            delete(BookReadProgress).where(BookReadProgress.book_id == book_id)  # type: ignore[arg-type]
+        )
+
+
+async def get_read_progress(book_id: str) -> ReadProgressDto | None:
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = (await session.exec(select(BookReadProgress).where(BookReadProgress.book_id == book_id))).first()
+    return _progress_row_to_dto(row) if row is not None else None
+
+
+async def get_read_progress_map(book_ids: Sequence[str]) -> dict[str, ReadProgressDto]:
+    if not book_ids:
+        return {}
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        stmt = select(BookReadProgress).where(BookReadProgress.book_id.in_(book_ids))  # type: ignore[arg-type]
+        rows = (await session.exec(stmt)).all()
+    return {row.book_id: _progress_row_to_dto(row) for row in rows}
+
+
+def _dedupe_book_ids(book_ids: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in book_ids:
+        cleaned = raw.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ordered
+
+
+def _readlist_to_dto(row: ReadList, book_ids: list[str]) -> ReadListDto:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "summary": row.summary,
+        "ordered": row.ordered,
+        "bookIds": book_ids,
+        "createdDate": row.created_date,
+        "lastModifiedDate": row.last_modified_date,
+        "filtered": row.filtered,
+    }
+
+
+async def create_readlist(
+    *,
+    name: str,
+    summary: str,
+    ordered: bool,
+    book_ids: Sequence[str],
+) -> ReadListDto:
+    now_iso = _now_iso()
+    rl_id = uuid.uuid4().hex[:16]
+    cleaned_ids = _dedupe_book_ids(book_ids)
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = ReadList(
+            id=rl_id,
+            name=name.strip(),
+            summary=summary,
+            ordered=ordered,
+            filtered=False,
+            created_date=now_iso,
+            last_modified_date=now_iso,
+        )
+        session.add(row)
+        await session.flush()
+        for pos, bid in enumerate(cleaned_ids):
+            session.add(ReadListItem(readlist_id=rl_id, book_id=bid, position=pos))
+        await session.flush()
+        return _readlist_to_dto(row, cleaned_ids)
+
+
+async def list_readlists(*, search: str = "") -> list[ReadListDto]:
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        rows = (await session.exec(select(ReadList).order_by(ReadList.created_date.desc()))).all()  # type: ignore[attr-defined]
+        if search.strip():
+            needle = search.strip().lower()
+            rows = [r for r in rows if needle in r.name.lower() or needle in r.summary.lower()]
+        if not rows:
+            return []
+        ids = [r.id for r in rows]
+        item_stmt = (
+            select(ReadListItem)
+            .where(ReadListItem.readlist_id.in_(ids))  # type: ignore[arg-type]
+            .order_by(ReadListItem.position.asc())  # type: ignore[attr-defined]
+        )
+        items = (await session.exec(item_stmt)).all()
+    items_by_rl: dict[str, list[str]] = {rid: [] for rid in ids}
+    for item in items:
+        items_by_rl.setdefault(item.readlist_id, []).append(item.book_id)
+    return [_readlist_to_dto(r, items_by_rl.get(r.id, [])) for r in rows]
+
+
+async def get_readlist(readlist_id: str) -> ReadListDto | None:
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = (await session.exec(select(ReadList).where(ReadList.id == readlist_id))).first()
+        if row is None:
+            return None
+        item_stmt = (
+            select(ReadListItem).where(ReadListItem.readlist_id == readlist_id).order_by(ReadListItem.position.asc())  # type: ignore[attr-defined]
+        )
+        items = (await session.exec(item_stmt)).all()
+    return _readlist_to_dto(row, [item.book_id for item in items])
+
+
+async def update_readlist(
+    readlist_id: str,
+    *,
+    name: str | None = None,
+    summary: str | None = None,
+    ordered: bool | None = None,
+    book_ids: Sequence[str] | None = None,
+) -> ReadListDto | None:
+    now_iso = _now_iso()
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = (await session.exec(select(ReadList).where(ReadList.id == readlist_id))).first()
+        if row is None:
+            return None
+        if name is not None:
+            row.name = name.strip()
+        if summary is not None:
+            row.summary = summary
+        if ordered is not None:
+            row.ordered = ordered
+        row.last_modified_date = now_iso
+
+        if book_ids is not None:
+            cleaned_ids = _dedupe_book_ids(book_ids)
+            await session.exec(
+                delete(ReadListItem).where(ReadListItem.readlist_id == readlist_id)  # type: ignore[arg-type]
+            )
+            for pos, bid in enumerate(cleaned_ids):
+                session.add(ReadListItem(readlist_id=readlist_id, book_id=bid, position=pos))
+            final_ids = cleaned_ids
+        else:
+            item_stmt = (
+                select(ReadListItem)
+                .where(ReadListItem.readlist_id == readlist_id)
+                .order_by(ReadListItem.position.asc())  # type: ignore[attr-defined]
+            )
+            final_ids = [item.book_id for item in (await session.exec(item_stmt)).all()]
+
+        await session.flush()
+        return _readlist_to_dto(row, final_ids)
+
+
+async def delete_readlist(readlist_id: str) -> bool:
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = (await session.exec(select(ReadList).where(ReadList.id == readlist_id))).first()
+        if row is None:
+            return False
+        await session.exec(
+            delete(ReadListItem).where(ReadListItem.readlist_id == readlist_id)  # type: ignore[arg-type]
+        )
+        await session.exec(delete(ReadList).where(ReadList.id == readlist_id))  # type: ignore[arg-type]
+        return True
