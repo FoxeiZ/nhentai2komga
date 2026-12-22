@@ -13,6 +13,13 @@ from sqlalchemy import create_engine
 from src.client.nhentai import NhentaiClientWithCache
 from src.config import Config
 from src.db import _migrate_user_id_columns
+from src.utils.auth import (
+    ADMIN_USER_ID,
+    create_api_key,
+    create_user,
+    delete_user,
+    ensure_bootstrap_admin,
+)
 
 from .conftest import make_test_gallery
 
@@ -29,9 +36,9 @@ def test_users_me_default_unconfigured_matches_openapi(client: TestClient) -> No
     spec = json.loads(Path("komga-openapi.json").read_text(encoding="utf-8"))
     required_fields = spec["components"]["schemas"]["UserDto"]["required"]
 
-    old_users = Config.auth_users
+    old_enabled = Config.auth_enabled
     old_key = Config.api_key
-    Config.set("AUTH_USERS", None)
+    Config.set("AUTH_ENABLED", False)
     Config.set("API_KEY", None)
     try:
         resp = client.get("/api/v2/users/me")
@@ -42,21 +49,16 @@ def test_users_me_default_unconfigured_matches_openapi(client: TestClient) -> No
         assert body["id"] == "default"
         assert body["sharedAllLibraries"] is True
     finally:
-        Config.set("AUTH_USERS", old_users)
+        Config.set("AUTH_ENABLED", old_enabled)
         Config.set("API_KEY", old_key)
 
 
-def test_multi_user_auth_and_state_isolation(client: TestClient) -> None:
-    users_json = json.dumps(
-        {
-            "alice": {"password": "pw-alice", "api_key": "key-alice", "email": "alice@example.test"},
-            "bob": {"password": "pw-bob", "api_key": "key-bob", "email": "bob@example.test"},
-        }
-    )
-    old_users = Config.auth_users
+async def test_sqlite_multi_user_auth_and_state_isolation(client: TestClient) -> None:
+    old_enabled = Config.auth_enabled
     old_key = Config.api_key
-    Config.set("AUTH_USERS", users_json)
+    Config.set("AUTH_ENABLED", True)
     Config.set("API_KEY", None)
+
     gid = 600001
     gallery = make_test_gallery(
         gid,
@@ -74,10 +76,21 @@ def test_multi_user_auth_and_state_isolation(client: TestClient) -> None:
             for i in range(1, 5)
         ],
     )
-    alice_key = {"X-API-Key": "key-alice"}
-    bob_basic = _basic_header("bob", "pw-bob")
-    bob_email_basic = _basic_header("bob@example.test", "pw-bob")
+    created_users: list[str] = []
     try:
+        admin_pw = await ensure_bootstrap_admin()
+        assert admin_pw is not None or (await ensure_bootstrap_admin()) is None
+
+        await create_user("alice-u1", "pw-alice-1", email="alice-u1@example.test")
+        created_users.append("alice-u1")
+        await create_user("bob-u1", "pw-bob-1", email="bob-u1@example.test")
+        created_users.append("bob-u1")
+
+        alice_key_dto = await create_api_key("alice-u1", "mihon-phone")
+        alice_key = {"X-API-Key": alice_key_dto["key"]}
+        bob_basic = _basic_header("bob-u1", "pw-bob-1")
+        bob_email_basic = _basic_header("bob-u1@example.test", "pw-bob-1")
+
         unauth = client.get("/api/v2/users/me")
         assert unauth.status_code == 401
         assert "www-authenticate" in {k.lower() for k in unauth.headers}
@@ -85,12 +98,11 @@ def test_multi_user_auth_and_state_isolation(client: TestClient) -> None:
         bad = client.get("/api/v2/users/me", headers={"X-API-Key": "wrong"})
         assert bad.status_code == 401
 
-        assert client.get("/api/v2/users/me", headers=alice_key).json()["id"] == "alice"
-        assert client.get("/api/v2/users/me", headers=bob_basic).json()["id"] == "bob"
-        assert client.get("/api/v2/users/me", headers=bob_email_basic).json()["id"] == "bob"
+        assert client.get("/api/v2/users/me", headers=alice_key).json()["id"] == "alice-u1"
+        assert client.get("/api/v2/users/me", headers=bob_basic).json()["id"] == "bob-u1"
+        assert client.get("/api/v2/users/me", headers=bob_email_basic).json()["id"] == "bob-u1"
 
         with patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery):
-            # alice marks page 3; bob stays unread
             assert (
                 client.patch(f"/api/v1/books/{gid}/read-progress", json={"page": 3}, headers=alice_key).status_code
                 == 204
@@ -101,7 +113,6 @@ def test_multi_user_auth_and_state_isolation(client: TestClient) -> None:
             assert alice_book["readProgress"]["completed"] is False
             assert "readProgress" not in bob_book
 
-            # bob marks completed; alice remains in progress at page 3
             assert (
                 client.patch(
                     f"/api/v1/books/{gid}/read-progress", json={"completed": True}, headers=bob_basic
@@ -113,7 +124,6 @@ def test_multi_user_auth_and_state_isolation(client: TestClient) -> None:
             assert alice_series["booksInProgressCount"] == 1
             assert bob_series["booksReadCount"] == 1
 
-            # alice creates a readlist; bob cannot see or modify it
             created = client.post(
                 "/api/v1/readlists",
                 json={"name": "Alice Only", "summary": "", "ordered": True, "bookIds": [str(gid)]},
@@ -134,7 +144,10 @@ def test_multi_user_auth_and_state_isolation(client: TestClient) -> None:
             assert client.delete(f"/api/v1/books/{gid}/read-progress", headers=alice_key).status_code == 204
             assert client.delete(f"/api/v1/books/{gid}/read-progress", headers=bob_basic).status_code == 204
     finally:
-        Config.set("AUTH_USERS", old_users)
+        for uid in created_users:
+            await delete_user(uid)
+        assert ADMIN_USER_ID == "admin"
+        Config.set("AUTH_ENABLED", old_enabled)
         Config.set("API_KEY", old_key)
 
 
@@ -189,7 +202,6 @@ def test_legacy_sqlite_migration_adds_user_id_and_preserves_rows(tmp_path: Path)
     try:
         with engine.begin() as sa_conn:
             _migrate_user_id_columns(sa_conn)
-            # idempotent second run
             _migrate_user_id_columns(sa_conn)
     finally:
         engine.dispose()
@@ -198,8 +210,6 @@ def test_legacy_sqlite_migration_adds_user_id_and_preserves_rows(tmp_path: Path)
     try:
         rows = conn.execute("SELECT user_id, book_id, page, completed FROM book_read_progress").fetchall()
         assert rows == [("default", "12345", 7, 1)]
-
-        # composite primary key now allows same book_id for a second user
         conn.execute(
             """
             INSERT INTO book_read_progress VALUES (
@@ -209,7 +219,6 @@ def test_legacy_sqlite_migration_adds_user_id_and_preserves_rows(tmp_path: Path)
             """
         )
         assert conn.execute("SELECT COUNT(*) FROM book_read_progress").fetchone()[0] == 2
-
         rl_rows = conn.execute("SELECT id, user_id, name FROM readlist").fetchall()
         assert rl_rows == [("rl-old", "default", "Legacy List")]
     finally:

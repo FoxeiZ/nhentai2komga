@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from src.client.nhentai import NhentaiClientWithCache
 from src.config import Config
+from src.utils.auth import create_api_key, create_user, delete_user
 
 from .conftest import make_test_gallery
 
@@ -94,22 +95,18 @@ def test_series_tachiyomi_read_progress_matches_openapi(client: TestClient) -> N
             client.delete(f"/api/v1/books/{gid}/read-progress")
 
 
-def test_readlist_tachiyomi_read_progress_and_user_isolation(client: TestClient) -> None:
+async def test_readlist_tachiyomi_read_progress_and_user_isolation(client: TestClient) -> None:
     spec = json.loads(Path("komga-openapi.json").read_text(encoding="utf-8"))
     required_fields = spec["components"]["schemas"]["TachiyomiReadProgressDto"]["required"]
 
-    users_json = json.dumps(
-        {
-            "alice": {"api_key": "t-alice"},
-            "bob": {"api_key": "t-bob"},
-        }
-    )
-    old_users = Config.auth_users
+    old_enabled = Config.auth_enabled
     old_key = Config.api_key
-    Config.set("AUTH_USERS", users_json)
+    Config.set("AUTH_ENABLED", True)
     Config.set("API_KEY", None)
-    alice = {"X-API-Key": "t-alice"}
-    bob = {"X-API-Key": "t-bob"}
+    await create_user("alice-t", "pw-alice-t", email="alice-t@example.test")
+    await create_user("bob-t", "pw-bob-t", email="bob-t@example.test")
+    alice = {"X-API-Key": (await create_api_key("alice-t", "test"))["key"]}
+    bob = {"X-API-Key": (await create_api_key("bob-t", "test"))["key"]}
     b1, b2, b3 = "620011", "620012", "620013"
 
     try:
@@ -179,5 +176,7 @@ def test_readlist_tachiyomi_read_progress_and_user_isolation(client: TestClient)
         for bid in (b1, b2, b3):
             client.delete(f"/api/v1/books/{bid}/read-progress", headers=alice)
     finally:
-        Config.set("AUTH_USERS", old_users)
+        await delete_user("alice-t")
+        await delete_user("bob-t")
+        Config.set("AUTH_ENABLED", old_enabled)
         Config.set("API_KEY", old_key)

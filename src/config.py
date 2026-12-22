@@ -54,7 +54,7 @@ class ConfigSingleton(Singleton):
             "METADATA_REFRESH_BATCH_LIMIT": 10,
             "METADATA_REFRESH_MAX_AGE_SECONDS": 604800,
             "API_KEY": None,
-            "AUTH_USERS": None,
+            "AUTH_ENABLED": False,
         }
 
         load_dotenv()
@@ -190,9 +190,9 @@ class ConfigSingleton(Singleton):
         return self._config.get("API_KEY", None)
 
     @property
-    def auth_users(self) -> str | None:
-        """optional JSON mapping of user id to password/api_key credentials"""
-        return self._config.get("AUTH_USERS", None)
+    def auth_enabled(self) -> bool:
+        """whether SQLite-backed user authentication is enforced"""
+        return bool(self._config.get("AUTH_ENABLED", False))
 
 
 Config = ConfigSingleton.get_instance()

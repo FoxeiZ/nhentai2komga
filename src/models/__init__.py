@@ -13,6 +13,7 @@ from .progress import BookReadProgress
 from .readlist import ReadList, ReadListItem
 from .series import DbObjsByRelation, Series
 from .tag import Artist, Category, Character, Group, Language, Parody, Tag
+from .user import UserAccount, UserApiKey
 
 __all__ = (
     "Artist",
@@ -36,4 +37,6 @@ __all__ = (
     "SeriesParodyLink",
     "SeriesTagLink",
     "Tag",
+    "UserAccount",
+    "UserApiKey",
 )

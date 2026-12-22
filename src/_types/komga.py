@@ -336,3 +336,40 @@ class TachiyomiReadProgressUpdateV2Dto(TypedDict):
 class SeriesSearchDto(TypedDict, total=False):
     condition: dict[str, object] | None
     fullTextSearch: str | None
+
+
+class ApiKeyDto(TypedDict):
+    id: str
+    userId: str
+    key: str
+    comment: str
+    createdDate: str
+    lastModifiedDate: str
+
+
+class ApiKeyRequestDto(TypedDict):
+    comment: str
+
+
+class ManagedUserDto(TypedDict):
+    id: str
+    email: str
+    roles: list[str]
+    createdAt: str
+    updatedAt: str
+
+
+class CreateUserRequestDto(TypedDict):
+    username: str
+    password: str
+    email: NotRequired[str]
+    role: NotRequired[str]
+
+
+class ResetPasswordRequestDto(TypedDict):
+    newPassword: str
+
+
+class ChangePasswordRequestDto(TypedDict):
+    currentPassword: str
+    newPassword: str

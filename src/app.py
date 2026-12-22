@@ -14,6 +14,7 @@ from .db import DatabaseManager
 from .downloader import DownloadPool
 from .manga import AutoDiscard
 from .routes import include_all_routes
+from .utils.auth import ensure_bootstrap_admin
 from .utils.logger import configure_uvicorn_logging
 from .utils.maintenance import MaintenanceScheduler
 
@@ -23,6 +24,7 @@ async def lifespan(app: FastAPI):
     configure_uvicorn_logging()
     db = DatabaseManager()
     await db.ensure_initialized()
+    await ensure_bootstrap_admin()
     scheduler = MaintenanceScheduler()
     scheduler.start()
     try:
