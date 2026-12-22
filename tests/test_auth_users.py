@@ -345,3 +345,23 @@ async def test_admin_user_crud_api_keys_and_password_endpoints(client: TestClien
             await delete_user("mgr-admin")
         Config.set("AUTH_ENABLED", old_enabled)
         Config.set("API_KEY", old_key)
+
+
+def test_admin_page_serves_html_and_requires_auth_when_enabled(client: TestClient) -> None:
+    old_enabled = Config.auth_enabled
+    old_key = Config.api_key
+    Config.set("AUTH_ENABLED", False)
+    Config.set("API_KEY", None)
+    try:
+        resp = client.get("/admin")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers["content-type"]
+        assert "/api/v1/admin/users" in resp.text
+        assert "/api/v2/users/me/api-keys" in resp.text
+        assert "[hidden] { display: none !important; }" in resp.text
+
+        Config.set("AUTH_ENABLED", True)
+        assert client.get("/admin").status_code == 401
+    finally:
+        Config.set("AUTH_ENABLED", old_enabled)
+        Config.set("API_KEY", old_key)

@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 from base64 import b64encode
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from .__about__ import __version__
 from .client.nhentai import NhentaiClient, NhentaiClientWithCache
@@ -14,7 +15,8 @@ from .db import DatabaseManager
 from .downloader import DownloadPool
 from .manga import AutoDiscard
 from .routes import include_all_routes
-from .utils.auth import ensure_bootstrap_admin
+from .routes.admin_page import render_admin_page
+from .utils.auth import AuthUser, ensure_bootstrap_admin, get_current_user
 from .utils.logger import configure_uvicorn_logging
 from .utils.maintenance import MaintenanceScheduler
 
@@ -78,6 +80,11 @@ async def generate_api_key():
 @app.get("/series/{series_id}", response_class=RedirectResponse)
 async def get_series(series_id: str):
     return f"/api/v1/series/{series_id}/html"
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def get_admin_page(_user: Annotated[AuthUser, Depends(get_current_user)]) -> HTMLResponse:
+    return HTMLResponse(content=render_admin_page())
 
 
 include_all_routes(app)
