@@ -1,9 +1,12 @@
-from fastapi import APIRouter, HTTPException, Response
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import StreamingResponse
 
 from .._types.komga import PageDto, ReadProgressUpdateDto
 from ..client.nhentai import NhentaiClientWithCache
 from ..manga import GalleryScanner, format_bytes
+from ..utils.auth import get_current_user_id
 from ..utils.library_state import delete_read_progress, set_read_progress
 from ..utils.logger import get_logger
 
@@ -156,7 +159,11 @@ async def _resolve_total_pages(gallery_id: int) -> int | None:
 
 
 @router.patch("/{book_id}/read-progress", status_code=204)
-async def mark_book_read_progress(book_id: str, body: ReadProgressUpdateDto) -> Response:
+async def mark_book_read_progress(
+    book_id: str,
+    body: ReadProgressUpdateDto,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> Response:
     gallery_id = _get_gallery_id_from_book_id(book_id)
     page = body.get("page")
     completed = body.get("completed")
@@ -168,6 +175,7 @@ async def mark_book_read_progress(book_id: str, body: ReadProgressUpdateDto) -> 
     total_pages = await _resolve_total_pages(gallery_id)
     await set_read_progress(
         str(gallery_id),
+        user_id=user_id,
         page=page,
         completed=completed,
         total_pages=total_pages,
@@ -176,7 +184,10 @@ async def mark_book_read_progress(book_id: str, body: ReadProgressUpdateDto) -> 
 
 
 @router.delete("/{book_id}/read-progress", status_code=204)
-async def delete_book_read_progress(book_id: str) -> Response:
+async def delete_book_read_progress(
+    book_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> Response:
     gallery_id = _get_gallery_id_from_book_id(book_id)
-    await delete_read_progress(str(gallery_id))
+    await delete_read_progress(str(gallery_id), user_id=user_id)
     return Response(status_code=204)

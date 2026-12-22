@@ -49,6 +49,7 @@ def apply_read_progress_to_series(dto: SeriesDto, progress: ReadProgressDto | No
 async def set_read_progress(
     book_id: str,
     *,
+    user_id: str = "default",
     page: int | None = None,
     completed: bool | None = None,
     total_pages: int | None = None,
@@ -57,7 +58,11 @@ async def set_read_progress(
     now_iso = _now_iso()
     db = DatabaseManager()
     async with db.session_scope() as session:
-        row = (await session.exec(select(BookReadProgress).where(BookReadProgress.book_id == book_id))).first()
+        stmt = select(BookReadProgress).where(
+            BookReadProgress.user_id == user_id,
+            BookReadProgress.book_id == book_id,
+        )
+        row = (await session.exec(stmt)).first()
         current_page = row.page if row else 1
         resolved_page = page if page is not None else (total_pages if completed and total_pages else current_page)
         resolved_completed = bool(total_pages and resolved_page >= total_pages) if completed is None else completed
@@ -69,6 +74,7 @@ async def set_read_progress(
             row.last_modified = now_iso
         else:
             row = BookReadProgress(
+                user_id=user_id,
                 book_id=book_id,
                 page=max(1, resolved_page),
                 completed=resolved_completed,
@@ -81,28 +87,46 @@ async def set_read_progress(
         return _progress_row_to_dto(row)
 
 
-async def delete_read_progress(book_id: str) -> None:
+async def delete_read_progress(book_id: str, *, user_id: str = "default") -> None:
     """remove stored read progress for a single book"""
     db = DatabaseManager()
     async with db.session_scope() as session:
         await session.exec(
-            delete(BookReadProgress).where(BookReadProgress.book_id == book_id)  # type: ignore[arg-type]
+            delete(BookReadProgress).where(
+                BookReadProgress.user_id == user_id,  # type: ignore[arg-type]
+                BookReadProgress.book_id == book_id,  # type: ignore[arg-type]
+            )
         )
 
 
-async def get_read_progress(book_id: str) -> ReadProgressDto | None:
+async def get_read_progress(book_id: str, *, user_id: str = "default") -> ReadProgressDto | None:
     db = DatabaseManager()
     async with db.session_scope() as session:
-        row = (await session.exec(select(BookReadProgress).where(BookReadProgress.book_id == book_id))).first()
+        stmt = select(BookReadProgress).where(
+            BookReadProgress.user_id == user_id,
+            BookReadProgress.book_id == book_id,
+        )
+        row = (await session.exec(stmt)).first()
     return _progress_row_to_dto(row) if row is not None else None
 
 
-async def get_read_progress_map(book_ids: Sequence[str]) -> dict[str, ReadProgressDto]:
+async def get_read_progress_map(book_ids: Sequence[str], *, user_id: str = "default") -> dict[str, ReadProgressDto]:
     if not book_ids:
         return {}
     db = DatabaseManager()
     async with db.session_scope() as session:
-        stmt = select(BookReadProgress).where(BookReadProgress.book_id.in_(book_ids))  # type: ignore[arg-type]
+        stmt = select(BookReadProgress).where(
+            BookReadProgress.user_id == user_id,
+            BookReadProgress.book_id.in_(book_ids),  # type: ignore[arg-type]
+        )
+        rows = (await session.exec(stmt)).all()
+    return {row.book_id: _progress_row_to_dto(row) for row in rows}
+
+
+async def list_read_progress(*, user_id: str = "default") -> dict[str, ReadProgressDto]:
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        stmt = select(BookReadProgress).where(BookReadProgress.user_id == user_id)
         rows = (await session.exec(stmt)).all()
     return {row.book_id: _progress_row_to_dto(row) for row in rows}
 
@@ -137,6 +161,7 @@ async def create_readlist(
     summary: str,
     ordered: bool,
     book_ids: Sequence[str],
+    user_id: str = "default",
 ) -> ReadListDto:
     now_iso = _now_iso()
     rl_id = uuid.uuid4().hex[:16]
@@ -145,6 +170,7 @@ async def create_readlist(
     async with db.session_scope() as session:
         row = ReadList(
             id=rl_id,
+            user_id=user_id,
             name=name.strip(),
             summary=summary,
             ordered=ordered,
@@ -160,10 +186,11 @@ async def create_readlist(
         return _readlist_to_dto(row, cleaned_ids)
 
 
-async def list_readlists(*, search: str = "") -> list[ReadListDto]:
+async def list_readlists(*, search: str = "", user_id: str = "default") -> list[ReadListDto]:
     db = DatabaseManager()
     async with db.session_scope() as session:
-        rows = (await session.exec(select(ReadList).order_by(ReadList.created_date.desc()))).all()  # type: ignore[attr-defined]
+        stmt = select(ReadList).where(ReadList.user_id == user_id).order_by(ReadList.created_date.desc())  # type: ignore[attr-defined]
+        rows = (await session.exec(stmt)).all()
         if search.strip():
             needle = search.strip().lower()
             rows = [r for r in rows if needle in r.name.lower() or needle in r.summary.lower()]
@@ -182,10 +209,11 @@ async def list_readlists(*, search: str = "") -> list[ReadListDto]:
     return [_readlist_to_dto(r, items_by_rl.get(r.id, [])) for r in rows]
 
 
-async def get_readlist(readlist_id: str) -> ReadListDto | None:
+async def get_readlist(readlist_id: str, *, user_id: str = "default") -> ReadListDto | None:
     db = DatabaseManager()
     async with db.session_scope() as session:
-        row = (await session.exec(select(ReadList).where(ReadList.id == readlist_id))).first()
+        stmt = select(ReadList).where(ReadList.id == readlist_id, ReadList.user_id == user_id)
+        row = (await session.exec(stmt)).first()
         if row is None:
             return None
         item_stmt = (
@@ -198,6 +226,7 @@ async def get_readlist(readlist_id: str) -> ReadListDto | None:
 async def update_readlist(
     readlist_id: str,
     *,
+    user_id: str = "default",
     name: str | None = None,
     summary: str | None = None,
     ordered: bool | None = None,
@@ -206,7 +235,8 @@ async def update_readlist(
     now_iso = _now_iso()
     db = DatabaseManager()
     async with db.session_scope() as session:
-        row = (await session.exec(select(ReadList).where(ReadList.id == readlist_id))).first()
+        stmt = select(ReadList).where(ReadList.id == readlist_id, ReadList.user_id == user_id)
+        row = (await session.exec(stmt)).first()
         if row is None:
             return None
         if name is not None:
@@ -237,14 +267,20 @@ async def update_readlist(
         return _readlist_to_dto(row, final_ids)
 
 
-async def delete_readlist(readlist_id: str) -> bool:
+async def delete_readlist(readlist_id: str, *, user_id: str = "default") -> bool:
     db = DatabaseManager()
     async with db.session_scope() as session:
-        row = (await session.exec(select(ReadList).where(ReadList.id == readlist_id))).first()
+        stmt = select(ReadList).where(ReadList.id == readlist_id, ReadList.user_id == user_id)
+        row = (await session.exec(stmt)).first()
         if row is None:
             return False
         await session.exec(
             delete(ReadListItem).where(ReadListItem.readlist_id == readlist_id)  # type: ignore[arg-type]
         )
-        await session.exec(delete(ReadList).where(ReadList.id == readlist_id))  # type: ignore[arg-type]
+        await session.exec(
+            delete(ReadList).where(
+                ReadList.id == readlist_id,  # type: ignore[arg-type]
+                ReadList.user_id == user_id,  # type: ignore[arg-type]
+            )
+        )
         return True

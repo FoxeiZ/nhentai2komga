@@ -54,6 +54,7 @@ class ConfigSingleton(Singleton):
             "METADATA_REFRESH_BATCH_LIMIT": 10,
             "METADATA_REFRESH_MAX_AGE_SECONDS": 604800,
             "API_KEY": None,
+            "AUTH_USERS": None,
         }
 
         load_dotenv()
@@ -187,6 +188,11 @@ class ConfigSingleton(Singleton):
     def api_key(self) -> str | None:
         """Get the API key for authentication."""
         return self._config.get("API_KEY", None)
+
+    @property
+    def auth_users(self) -> str | None:
+        """optional JSON mapping of user id to password/api_key credentials"""
+        return self._config.get("AUTH_USERS", None)
 
 
 Config = ConfigSingleton.get_instance()

@@ -10,7 +10,7 @@ from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, TypedDict
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from .._types.komga import (
@@ -40,6 +40,7 @@ from ..manga import (
     make_gallery_path,
     rewrite_cbz_comic_info,
 )
+from ..utils.auth import get_current_user_id
 from ..utils.cache import MetadataCacheManager
 from ..utils.library_state import apply_read_progress_to_series, get_read_progress, get_read_progress_map
 from ..utils.logger import get_logger
@@ -780,6 +781,7 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
 
 @router.get("")
 async def get_series(
+    user_id: Annotated[str, Depends(get_current_user_id)],
     search: str = "",
     library_id: Annotated[list[str] | None, Query()] = None,
     collection_id: Annotated[str | None, Query()] = None,
@@ -903,7 +905,7 @@ async def get_series(
         content.append(dto)
 
     if content:
-        progress_map = await get_read_progress_map([item["id"] for item in content])
+        progress_map = await get_read_progress_map([item["id"] for item in content], user_id=user_id)
         for item in content:
             apply_read_progress_to_series(item, progress_map.get(item["id"]))
 
@@ -940,7 +942,11 @@ async def get_series(
 
 
 @router.get("/{series_id}", response_model=None)
-async def get_series_by_id(series_id: str, request: Request) -> SeriesDto | HTMLResponse:
+async def get_series_by_id(
+    series_id: str,
+    request: Request,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> SeriesDto | HTMLResponse:
     """fetch metadata for a single gallery dynamically"""
     _client = NhentaiClientWithCache()
 
@@ -959,13 +965,13 @@ async def get_series_by_id(series_id: str, request: Request) -> SeriesDto | HTML
             return HTMLResponse(content=render_local_html_page(cbz_file, info, series_id))
         file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz_file.path)
         dto = cbz_to_series_dto(cbz_file, info, file_mtime_iso=file_mtime_iso)
-        return apply_read_progress_to_series(dto, await get_read_progress(str(gallery_id)))
+        return apply_read_progress_to_series(dto, await get_read_progress(str(gallery_id), user_id=user_id))
 
     if "text/html" in accept:
         return HTMLResponse(content=render_html_page(gallery, series_id))
 
     dto = gallery_to_series_dto(gallery)
-    return apply_read_progress_to_series(dto, await get_read_progress(str(gallery_id)))
+    return apply_read_progress_to_series(dto, await get_read_progress(str(gallery_id), user_id=user_id))
 
 
 @router.get("/{series_id}/html", response_class=HTMLResponse)
@@ -1041,6 +1047,7 @@ async def get_series_thumbnail(series_id: str):
 @router.get("/{series_id}/books")
 async def get_series_books(
     series_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
     unpaged: bool = True,
     media_status: MediaStatus = MediaStatus.READY,
     deleted: bool = False,
@@ -1080,7 +1087,7 @@ async def get_series_books(
             if pages_count > 0:
                 book_dto["media"]["pagesCount"] = pages_count
 
-    read_progress = await get_read_progress(str(gallery_id))
+    read_progress = await get_read_progress(str(gallery_id), user_id=user_id)
     if read_progress is not None:
         book_dto["readProgress"] = read_progress
 

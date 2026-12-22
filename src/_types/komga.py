@@ -296,3 +296,43 @@ class ReadListUpdateDto(TypedDict, total=False):
     summary: str
     ordered: bool
     bookIds: list[str]
+
+
+class UserDto(TypedDict):
+    id: str
+    email: str
+    roles: list[str]
+    sharedAllLibraries: bool
+    sharedLibrariesIds: list[str]
+    labelsAllow: list[str]
+    labelsExclude: list[str]
+
+
+class TachiyomiReadProgressDto(TypedDict):
+    booksCount: int
+    booksInProgressCount: int
+    booksReadCount: int
+    booksUnreadCount: int
+    lastReadContinuousIndex: int
+
+
+class TachiyomiReadProgressUpdateDto(TypedDict):
+    lastBookRead: int
+
+
+class TachiyomiReadProgressV2Dto(TypedDict):
+    booksCount: int
+    booksInProgressCount: int
+    booksReadCount: int
+    booksUnreadCount: int
+    lastReadContinuousNumberSort: float
+    maxNumberSort: float
+
+
+class TachiyomiReadProgressUpdateV2Dto(TypedDict):
+    lastBookNumberSortRead: float
+
+
+class SeriesSearchDto(TypedDict, total=False):
+    condition: dict[str, object] | None
+    fullTextSearch: str | None

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from .._types.komga import (
     BookDto,
@@ -11,6 +13,7 @@ from .._types.komga import (
 )
 from ..client.nhentai import NhentaiClientWithCache
 from ..manga import GalleryScanner
+from ..utils.auth import get_current_user_id
 from ..utils.library_state import (
     create_readlist,
     delete_readlist,
@@ -76,17 +79,21 @@ def _gallery_id_from_book_id(book_id: str) -> int | None:
 
 @router.get("", response_model=PageWrapperDto[ReadListDto])
 async def get_readlists(
+    user_id: Annotated[str, Depends(get_current_user_id)],
     search: str = "",
     page: int = Query(default=0, ge=0),
     size: int = Query(default=20, ge=1, le=200),
     unpaged: bool = False,
 ) -> PageWrapperDto[ReadListDto]:
-    items = await list_readlists(search=search)
+    items = await list_readlists(search=search, user_id=user_id)
     return _paginate_items(items, page=page, size=size, unpaged=unpaged)
 
 
 @router.post("", response_model=ReadListDto)
-async def create_new_readlist(body: ReadListCreationDto) -> ReadListDto:
+async def create_new_readlist(
+    body: ReadListCreationDto,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> ReadListDto:
     if not body["name"].strip():
         raise HTTPException(status_code=400, detail="Readlist name must not be empty")
     if not body["bookIds"]:
@@ -96,24 +103,33 @@ async def create_new_readlist(body: ReadListCreationDto) -> ReadListDto:
         summary=body["summary"],
         ordered=body["ordered"],
         book_ids=body["bookIds"],
+        user_id=user_id,
     )
 
 
 @router.get("/{readlist_id}", response_model=ReadListDto)
-async def get_readlist_by_id(readlist_id: str) -> ReadListDto:
-    dto = await get_readlist(readlist_id)
+async def get_readlist_by_id(
+    readlist_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> ReadListDto:
+    dto = await get_readlist(readlist_id, user_id=user_id)
     if dto is None:
         raise HTTPException(status_code=404, detail="Readlist not found")
     return dto
 
 
 @router.patch("/{readlist_id}", response_model=ReadListDto)
-async def update_readlist_by_id(readlist_id: str, body: ReadListUpdateDto) -> ReadListDto:
+async def update_readlist_by_id(
+    readlist_id: str,
+    body: ReadListUpdateDto,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> ReadListDto:
     name = body.get("name")
     if name is not None and not name.strip():
         raise HTTPException(status_code=400, detail="Readlist name must not be empty")
     dto = await update_readlist(
         readlist_id,
+        user_id=user_id,
         name=name,
         summary=body.get("summary"),
         ordered=body.get("ordered"),
@@ -125,8 +141,11 @@ async def update_readlist_by_id(readlist_id: str, body: ReadListUpdateDto) -> Re
 
 
 @router.delete("/{readlist_id}", status_code=204)
-async def delete_readlist_by_id(readlist_id: str) -> Response:
-    deleted = await delete_readlist(readlist_id)
+async def delete_readlist_by_id(
+    readlist_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> Response:
+    deleted = await delete_readlist(readlist_id, user_id=user_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Readlist not found")
     return Response(status_code=204)
@@ -135,11 +154,12 @@ async def delete_readlist_by_id(readlist_id: str) -> Response:
 @router.get("/{readlist_id}/books", response_model=PageWrapperDto[BookDto])
 async def get_readlist_books(
     readlist_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
     page: int = Query(default=0, ge=0),
     size: int = Query(default=20, ge=1, le=200),
     unpaged: bool = False,
 ) -> PageWrapperDto[BookDto]:
-    rl = await get_readlist(readlist_id)
+    rl = await get_readlist(readlist_id, user_id=user_id)
     if rl is None:
         raise HTTPException(status_code=404, detail="Readlist not found")
 
@@ -180,7 +200,7 @@ async def get_readlist_books(
         normalized_ids.append(book_dto["id"])
 
     if normalized_ids:
-        progress_map = await get_read_progress_map(normalized_ids)
+        progress_map = await get_read_progress_map(normalized_ids, user_id=user_id)
         for book_dto in books:
             rp = progress_map.get(book_dto["id"])
             if rp is not None:

@@ -5,6 +5,7 @@ class ReadList(SQLModel, table=True):
     __tablename__ = "readlist"  # type: ignore
 
     id: str = Field(primary_key=True)
+    user_id: str = Field(default="default", index=True)
     name: str = Field(index=True)
     summary: str = Field(default="")
     ordered: bool = Field(default=True)

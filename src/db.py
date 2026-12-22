@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -17,7 +17,58 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from sqlite3 import Connection
 
+    from sqlalchemy.engine import Connection as SAConnection
     from sqlalchemy.pool import ConnectionPoolEntry
+
+
+def _table_columns(sync_conn: SAConnection, table_name: str) -> set[str]:
+    rows = sync_conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+    return {str(row[1]) for row in rows}
+
+
+def _migrate_user_id_columns(sync_conn: SAConnection) -> None:
+    progress_cols = _table_columns(sync_conn, "book_read_progress")
+    if progress_cols and "user_id" not in progress_cols:
+        # rebuild table so SQLite upgrades primary key to (user_id, book_id) without losing rows
+        sync_conn.execute(
+            text(
+                """
+                CREATE TABLE book_read_progress_v2 (
+                    user_id VARCHAR NOT NULL DEFAULT 'default',
+                    book_id VARCHAR NOT NULL,
+                    page INTEGER NOT NULL DEFAULT 1,
+                    completed BOOLEAN NOT NULL DEFAULT 0,
+                    device_id VARCHAR NOT NULL DEFAULT 'nhentai2komga',
+                    device_name VARCHAR NOT NULL DEFAULT 'nhentai2komga',
+                    read_date VARCHAR NOT NULL,
+                    created VARCHAR NOT NULL,
+                    last_modified VARCHAR NOT NULL,
+                    PRIMARY KEY (user_id, book_id)
+                )
+                """
+            )
+        )
+        sync_conn.execute(
+            text(
+                """
+                INSERT INTO book_read_progress_v2 (
+                    user_id, book_id, page, completed, device_id, device_name,
+                    read_date, created, last_modified
+                )
+                SELECT
+                    'default', book_id, page, completed, device_id, device_name,
+                    read_date, created, last_modified
+                FROM book_read_progress
+                """
+            )
+        )
+        sync_conn.execute(text("DROP TABLE book_read_progress"))
+        sync_conn.execute(text("ALTER TABLE book_read_progress_v2 RENAME TO book_read_progress"))
+
+    readlist_cols = _table_columns(sync_conn, "readlist")
+    if readlist_cols and "user_id" not in readlist_cols:
+        sync_conn.execute(text("ALTER TABLE readlist ADD COLUMN user_id VARCHAR NOT NULL DEFAULT 'default'"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_readlist_user_id ON readlist (user_id)"))
 
 
 class DatabaseManager(Singleton):
@@ -86,6 +137,7 @@ class DatabaseManager(Singleton):
 
         async with self._engine.begin() as conn:
             await conn.run_sync(SQLModel.metadata.create_all)
+            await conn.run_sync(_migrate_user_id_columns)
 
     async def close(self) -> None:
         if self._engine is not None:
