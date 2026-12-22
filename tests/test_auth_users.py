@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -223,3 +224,124 @@ def test_legacy_sqlite_migration_adds_user_id_and_preserves_rows(tmp_path: Path)
         assert rl_rows == [("rl-old", "default", "Legacy List")]
     finally:
         conn.close()
+
+
+async def test_admin_user_crud_api_keys_and_password_endpoints(client: TestClient) -> None:
+    spec = json.loads(Path("komga-openapi.json").read_text(encoding="utf-8"))
+    api_key_required = spec["components"]["schemas"]["ApiKeyDto"]["required"]
+
+    old_enabled = Config.auth_enabled
+    old_key = Config.api_key
+    Config.set("AUTH_ENABLED", True)
+    Config.set("API_KEY", None)
+
+    admin_pw = await ensure_bootstrap_admin()
+    if admin_pw is None:
+        # existing admin row from earlier session test: create a temporary admin account
+        admin_secret = secrets.token_urlsafe(12)
+        await create_user("mgr-admin", admin_secret, email="mgr-admin@example.test", roles=("USER", "ADMIN"))
+        admin_id = "mgr-admin"
+    else:
+        admin_id = ADMIN_USER_ID
+        admin_secret = admin_pw
+
+    admin_hdr = _basic_header(admin_id, admin_secret)
+    try:
+        # auth status
+        status_resp = client.get("/api/v1/admin/auth-status", headers=admin_hdr)
+        assert status_resp.status_code == 200
+        assert status_resp.json()["authEnabled"] is True
+        assert status_resp.json()["isAdmin"] is True
+
+        # admin creates regular user
+        create_resp = client.post(
+            "/api/v1/admin/users",
+            json={"username": "carol", "password": "pw-carol-1", "email": "carol@example.test", "role": "USER"},
+            headers=admin_hdr,
+        )
+        assert create_resp.status_code == 201
+        assert "password_hash" not in create_resp.json()
+        assert create_resp.json()["id"] == "carol"
+
+        # duplicate rejected with 409
+        dup_resp = client.post(
+            "/api/v1/admin/users",
+            json={"username": "carol", "password": "pw-carol-2"},
+            headers=admin_hdr,
+        )
+        assert dup_resp.status_code == 409
+
+        # cannot delete root admin
+        assert client.delete("/api/v1/admin/users/admin", headers=admin_hdr).status_code == 400
+
+        # non-admin cannot access admin user CRUD
+        carol_hdr = _basic_header("carol", "pw-carol-1")
+        assert client.get("/api/v1/admin/users", headers=carol_hdr).status_code == 403
+        assert client.delete("/api/v1/admin/users/carol", headers=carol_hdr).status_code == 403
+
+        # admin lists users
+        listed = client.get("/api/v1/admin/users", headers=admin_hdr)
+        assert listed.status_code == 200
+        assert "carol" in {u["id"] for u in listed.json()}
+
+        # carol creates, lists (masked), uses, and revokes an API key
+        key_resp = client.post("/api/v2/users/me/api-keys", json={"comment": "tablet"}, headers=carol_hdr)
+        assert key_resp.status_code == 200
+        key_body = key_resp.json()
+        for field in api_key_required:
+            assert field in key_body
+        raw_key = key_body["key"]
+        key_id = key_body["id"]
+        assert raw_key.startswith("nh2k_")
+
+        keys_list = client.get("/api/v2/users/me/api-keys", headers=carol_hdr).json()
+        matching = [k for k in keys_list if k["id"] == key_id]
+        assert len(matching) == 1
+        assert matching[0]["key"] != raw_key
+        assert "..." in matching[0]["key"]
+
+        assert client.get("/api/v2/users/me", headers={"X-API-Key": raw_key}).json()["id"] == "carol"
+        assert client.delete(f"/api/v2/users/me/api-keys/{key_id}", headers=carol_hdr).status_code == 204
+        assert client.get("/api/v2/users/me", headers={"X-API-Key": raw_key}).status_code == 401
+
+        # carol changes own password
+        assert (
+            client.post(
+                "/api/v2/users/me/password",
+                json={"currentPassword": "wrong", "newPassword": "pw-carol-new"},
+                headers=carol_hdr,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v2/users/me/password",
+                json={"currentPassword": "pw-carol-1", "newPassword": "pw-carol-new"},
+                headers=carol_hdr,
+            ).status_code
+            == 204
+        )
+        assert client.get("/api/v2/users/me", headers=carol_hdr).status_code == 401
+        carol_new_hdr = _basic_header("carol", "pw-carol-new")
+        assert client.get("/api/v2/users/me", headers=carol_new_hdr).json()["id"] == "carol"
+
+        # admin resets carol password
+        assert (
+            client.post(
+                "/api/v1/admin/users/carol/reset-password",
+                json={"newPassword": "pw-carol-reset"},
+                headers=admin_hdr,
+            ).status_code
+            == 204
+        )
+        assert client.get("/api/v2/users/me", headers=_basic_header("carol", "pw-carol-reset")).status_code == 200
+
+        # admin deletes carol
+        assert client.delete("/api/v1/admin/users/carol", headers=admin_hdr).status_code == 204
+        assert client.get("/api/v2/users/me", headers=_basic_header("carol", "pw-carol-reset")).status_code == 401
+    finally:
+        await delete_user("carol")
+        if admin_id == "mgr-admin":
+            await delete_user("mgr-admin")
+        Config.set("AUTH_ENABLED", old_enabled)
+        Config.set("API_KEY", old_key)

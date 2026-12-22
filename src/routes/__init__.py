@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from .admin_users import router as admin_users_router
 from .authors import router as authors_router
 from .books import router as books_router
 from .collections import router as collections_router
@@ -16,6 +17,7 @@ from .users import router as users_router
 
 
 def include_all_routes(app: FastAPI, prefix: str = "/api/v1") -> None:
+    app.include_router(admin_users_router, prefix=prefix)
     app.include_router(libraries_router, prefix=prefix)
     app.include_router(maintenance_router, prefix=prefix)
     app.include_router(series_router, prefix=prefix)
