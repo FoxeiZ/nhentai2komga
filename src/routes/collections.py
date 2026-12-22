@@ -2,10 +2,11 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .._types.komga import CollectionDto, PageWrapperDto, SeriesDto
 from ..manga import GalleryScanner
+from ..utils.auth import get_current_user_id
 from ..utils.logger import get_logger
 from .series import (
     EMPTY_SORT,
@@ -104,6 +105,7 @@ async def get_collection(collection_id: str) -> CollectionDto:
 @router.get("/{collection_id}/series")
 async def get_collection_series(
     collection_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
     library_id: Annotated[list[str] | None, Query()] = None,
     status: Annotated[list[str] | None, Query()] = None,
     read_status: Annotated[list[str] | None, Query()] = None,
@@ -147,16 +149,17 @@ async def get_collection_series(
     if library_id:
         requested_languages, _ = _parse_library_filters(library_id)
 
+    normalized_read_statuses: set[str] | None = None
     if read_status:
-        normalized_read_statuses = {entry.strip().upper() for entry in read_status if entry.strip()}
-        invalid_statuses = normalized_read_statuses - set(VALID_READ_STATUSES)
+        parsed_statuses = {entry.strip().upper() for entry in read_status if entry.strip()}
+        invalid_statuses = parsed_statuses - set(VALID_READ_STATUSES)
         if invalid_statuses:
             raise HTTPException(
                 status_code=400,
                 detail=f"Unsupported read_status value(s): {', '.join(sorted(invalid_statuses))}",
             )
-        if normalized_read_statuses and "UNREAD" not in normalized_read_statuses:
-            return _empty_series_page(page=page, size=size)
+        if parsed_statuses:
+            normalized_read_statuses = parsed_statuses
 
     return await build_offline_series_page(
         page=page,
@@ -168,4 +171,6 @@ async def get_collection_series(
         tags=tag,
         authors=author,
         publishers=publisher,
+        user_id=user_id,
+        read_statuses=normalized_read_statuses,
     )

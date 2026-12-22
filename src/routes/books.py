@@ -3,12 +3,13 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import StreamingResponse
 
-from .._types.komga import PageDto, ReadProgressUpdateDto
+from .._types.komga import BookDto, PageDto, ReadProgressUpdateDto
 from ..client.nhentai import NhentaiClientWithCache
 from ..manga import GalleryScanner, format_bytes
 from ..utils.auth import get_current_user_id
 from ..utils.library_state import delete_read_progress, set_read_progress
 from ..utils.logger import get_logger
+from .series import MediaStatus, build_single_book_dto
 
 logger = get_logger(__name__)
 
@@ -36,6 +37,18 @@ def _get_gallery_id_from_book_id(book_id: str) -> int:
 def get_books() -> Response:
     """intentional stub: top-level book listing is not supported by this bridge"""
     return Response(status_code=404, content="Won't be implemented")
+
+
+@router.get("/{book_id}", response_model=BookDto)
+async def get_book_by_id(
+    book_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> BookDto:
+    gallery_id = _get_gallery_id_from_book_id(book_id)
+    book_dto = await build_single_book_dto(gallery_id, media_status=MediaStatus.READY, user_id=user_id)
+    if book_dto is None:
+        raise HTTPException(status_code=404, detail="Book not found")
+    return book_dto
 
 
 @router.get("/{book_id}/pages")

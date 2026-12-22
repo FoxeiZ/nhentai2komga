@@ -42,7 +42,12 @@ from ..manga import (
 )
 from ..utils.auth import get_current_user_id
 from ..utils.cache import MetadataCacheManager
-from ..utils.library_state import apply_read_progress_to_series, get_read_progress, get_read_progress_map
+from ..utils.library_state import (
+    apply_read_progress_to_series,
+    get_read_progress,
+    get_read_progress_map,
+    list_read_progress,
+)
 from ..utils.logger import get_logger
 from ..utils.xml import LANGUAGE_ISO_MAP, ComicInfoDict
 
@@ -430,6 +435,49 @@ def _matches_offline_filters(
     return True
 
 
+def _series_read_status(dto: SeriesDto) -> str:
+    if dto["booksReadCount"] > 0:
+        return "READ"
+    if dto["booksInProgressCount"] > 0:
+        return "IN_PROGRESS"
+    return "UNREAD"
+
+
+def _paginate_series_dtos(
+    dtos: list[SeriesDto],
+    *,
+    page: int,
+    size: int,
+    unpaged: bool,
+) -> PageWrapperDto[SeriesDto]:
+    total_elements = len(dtos)
+    if unpaged:
+        page_size = total_elements if total_elements > 0 else size
+        page_items = dtos
+        total_pages = 1 if total_elements > 0 else 0
+        is_last = True
+    else:
+        page_size = size
+        start = page * page_size
+        page_items = dtos[start : start + page_size]
+        total_pages = (total_elements + page_size - 1) // page_size if total_elements > 0 else 0
+        is_last = page + 1 >= total_pages if total_pages > 0 else True
+
+    return PageWrapperDto[SeriesDto](
+        content=page_items,
+        empty=len(page_items) == 0,
+        first=page == 0,
+        last=is_last,
+        number=page,
+        numberOfElements=len(page_items),
+        size=page_size,
+        totalElements=total_elements,
+        totalPages=total_pages,
+        pageable=_make_pageable(page, page_size, paged=not unpaged),
+        sort=EMPTY_SORT,
+    )
+
+
 async def build_offline_series_page(
     *,
     page: int = 0,
@@ -443,6 +491,8 @@ async def build_offline_series_page(
     authors: list[str] | None = None,
     publishers: list[str] | None = None,
     include_cached_sqlite: bool = False,
+    user_id: str = "default",
+    read_statuses: set[str] | None = None,
 ) -> PageWrapperDto[SeriesDto]:
     cbz_files = await GalleryScanner.get_all_chapter_files()
     dtos: list[SeriesDto] = []
@@ -484,32 +534,111 @@ async def build_offline_series_page(
             ):
                 dtos.append(dto)
 
-    total_elements = len(dtos)
-    if unpaged:
-        page_size = total_elements if total_elements > 0 else size
-        page_items = dtos
-        total_pages = 1 if total_elements > 0 else 0
-        is_last = True
-    else:
-        page_size = size
-        start = page * page_size
-        page_items = dtos[start : start + page_size]
-        total_pages = (total_elements + page_size - 1) // page_size if total_elements > 0 else 0
-        is_last = page + 1 >= total_pages if total_pages > 0 else True
+    if dtos:
+        progress_map = await get_read_progress_map([d["id"] for d in dtos], user_id=user_id)
+        for dto in dtos:
+            apply_read_progress_to_series(dto, progress_map.get(dto["id"]))
+        if read_statuses:
+            dtos = [d for d in dtos if _series_read_status(d) in read_statuses]
 
-    return PageWrapperDto[SeriesDto](
-        content=page_items,
-        empty=len(page_items) == 0,
-        first=page == 0,
-        last=is_last,
-        number=page,
-        numberOfElements=len(page_items),
-        size=page_size,
-        totalElements=total_elements,
-        totalPages=total_pages,
-        pageable=_make_pageable(page, page_size, paged=not unpaged),
-        sort=EMPTY_SORT,
-    )
+    return _paginate_series_dtos(dtos, page=page, size=size, unpaged=unpaged)
+
+
+async def build_tracked_series_page(
+    *,
+    user_id: str,
+    read_statuses: set[str],
+    page: int = 0,
+    size: int = 25,
+    unpaged: bool = False,
+    search: str = "",
+    requested_languages: list[str] | None = None,
+    genres: list[str] | None = None,
+    tags: list[str] | None = None,
+    authors: list[str] | None = None,
+) -> PageWrapperDto[SeriesDto]:
+    progress_by_book = await list_read_progress(user_id=user_id)
+    matching_entries: list[tuple[str, str]] = []
+    for book_id, progress in progress_by_book.items():
+        status_label = "READ" if progress["completed"] else "IN_PROGRESS"
+        if status_label in read_statuses:
+            matching_entries.append((book_id, progress["lastModified"]))
+    if not matching_entries:
+        return _empty_series_page(page=page, size=size)
+
+    # show most recently read entries first
+    matching_entries.sort(key=lambda pair: pair[1], reverse=True)
+    nh_client = NhentaiClientWithCache()
+    dtos: list[SeriesDto] = []
+    for book_id, _ in matching_entries:
+        if not book_id.isdigit():
+            continue
+        gid = int(book_id)
+        cbz_file = await GalleryScanner.get_chapter_file(gid)
+        if cbz_file is not None:
+            info = await _read_cbz_info_safe(cbz_file)
+            file_mtime_iso = await asyncio.to_thread(_format_mtime_iso, cbz_file.path)
+            dto = cbz_to_series_dto(cbz_file, info, file_mtime_iso=file_mtime_iso)
+        else:
+            gallery = await nh_client.get_gallery(gid)
+            if not gallery:
+                continue
+            dto = gallery_to_series_dto(gallery)
+        apply_read_progress_to_series(dto, progress_by_book.get(book_id))
+        if _matches_offline_filters(
+            dto,
+            search=search.strip(),
+            requested_languages=requested_languages or [],
+            language_codes=[],
+            genres=genres or [],
+            tags=tags or [],
+            authors=authors or [],
+            publishers=[],
+        ):
+            dtos.append(dto)
+
+    return _paginate_series_dtos(dtos, page=page, size=size, unpaged=unpaged)
+
+
+async def build_single_book_dto(
+    gallery_id: int,
+    *,
+    media_status: MediaStatus = MediaStatus.READY,
+    user_id: str = "default",
+) -> BookDto | None:
+    """build a Komga BookDto for a gallery id from upstream/cache and local CBZ"""
+    gallery = await NhentaiClientWithCache().get_gallery(gallery_id)
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if not gallery and cbz_file is None:
+        return None
+
+    if not gallery and cbz_file is not None:
+        info = await _read_cbz_info_safe(cbz_file)
+        size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
+        book_dto = cbz_to_book_dto(
+            cbz_file,
+            info,
+            media_status=media_status,
+            size_bytes=size_bytes,
+            size_str=size_str,
+            file_mtime_iso=file_mtime_iso,
+            pages_count=pages_count,
+        )
+    else:
+        assert gallery is not None
+        book_dto = gallery_to_book_dto(gallery, media_status)
+        if cbz_file is not None:
+            size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
+            book_dto["sizeBytes"] = size_bytes
+            book_dto["size"] = size_str
+            book_dto["fileLastModified"] = file_mtime_iso
+            if pages_count > 0:
+                book_dto["media"]["pagesCount"] = pages_count
+
+    read_progress = await get_read_progress(str(gallery_id), user_id=user_id)
+    if read_progress is not None:
+        book_dto["readProgress"] = read_progress
+    return book_dto
 
 
 def gallery_to_series_dto(gallery: GalleryDetailResponse) -> SeriesDto:
@@ -802,17 +931,17 @@ async def get_series(
     if library_id:
         requested_languages, sort_type = _parse_library_filters(library_id)
 
+    normalized_read_statuses: set[str] | None = None
     if read_status:
-        normalized_read_statuses = {status.strip().upper() for status in read_status if status.strip()}
-        invalid_statuses = normalized_read_statuses - set(VALID_READ_STATUSES)
+        parsed_statuses = {status.strip().upper() for status in read_status if status.strip()}
+        invalid_statuses = parsed_statuses - set(VALID_READ_STATUSES)
         if invalid_statuses:
             raise HTTPException(
                 status_code=400,
                 detail=f"Unsupported read_status value(s): {', '.join(sorted(invalid_statuses))}",
             )
-        # all nhentai books are reported unread; return empty when caller excludes UNREAD
-        if normalized_read_statuses and "UNREAD" not in normalized_read_statuses:
-            return _empty_series_page(page=page)
+        if parsed_statuses:
+            normalized_read_statuses = parsed_statuses
 
     if deleted:
         return _empty_series_page(page=page)
@@ -826,10 +955,25 @@ async def get_series(
             genres=genre,
             tags=tag,
             authors=author,
+            user_id=user_id,
+            read_statuses=normalized_read_statuses,
         )
 
     if collection_id:
         return _empty_series_page(page=page)
+
+    if normalized_read_statuses and "UNREAD" not in normalized_read_statuses:
+        return await build_tracked_series_page(
+            user_id=user_id,
+            read_statuses=normalized_read_statuses,
+            page=page,
+            size=25,
+            search=search,
+            requested_languages=requested_languages,
+            genres=genre,
+            tags=tag,
+            authors=author,
+        )
 
     _client = NhentaiClientWithCache()
 
@@ -889,6 +1033,8 @@ async def get_series(
             tags=tag_list,
             authors=author_list,
             include_cached_sqlite=True,
+            user_id=user_id,
+            read_statuses=normalized_read_statuses,
         )
 
     list_items = page_data.get("result", [])
@@ -908,6 +1054,8 @@ async def get_series(
         progress_map = await get_read_progress_map([item["id"] for item in content], user_id=user_id)
         for item in content:
             apply_read_progress_to_series(item, progress_map.get(item["id"]))
+        if normalized_read_statuses:
+            content = [item for item in content if _series_read_status(item) in normalized_read_statuses]
 
     raw_per_page = page_data.get("per_page")
     page_size = raw_per_page if isinstance(raw_per_page, int) and raw_per_page > 0 else 25
@@ -1053,43 +1201,13 @@ async def get_series_books(
     deleted: bool = False,
 ) -> PageWrapperDto[BookDto]:
     """hallucinate the single Book layer required by Komga clients"""
-    _client = NhentaiClientWithCache()
-
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
     gallery_id = int(series_id)
 
-    gallery = await _client.get_gallery(gallery_id)
-    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if not gallery and cbz_file is None:
+    book_dto = await build_single_book_dto(gallery_id, media_status=media_status, user_id=user_id)
+    if book_dto is None:
         raise HTTPException(status_code=404, detail="Series not found")
-
-    if not gallery and cbz_file is not None:
-        info = await _read_cbz_info_safe(cbz_file)
-        size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
-        book_dto = cbz_to_book_dto(
-            cbz_file,
-            info,
-            media_status=media_status,
-            size_bytes=size_bytes,
-            size_str=size_str,
-            file_mtime_iso=file_mtime_iso,
-            pages_count=pages_count,
-        )
-    else:
-        assert gallery is not None
-        book_dto = gallery_to_book_dto(gallery, media_status)
-        if cbz_file is not None:
-            size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
-            book_dto["sizeBytes"] = size_bytes
-            book_dto["size"] = size_str
-            book_dto["fileLastModified"] = file_mtime_iso
-            if pages_count > 0:
-                book_dto["media"]["pagesCount"] = pages_count
-
-    read_progress = await get_read_progress(str(gallery_id), user_id=user_id)
-    if read_progress is not None:
-        book_dto["readProgress"] = read_progress
 
     page_size = 1 if unpaged else 20
     return PageWrapperDto[BookDto](
