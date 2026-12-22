@@ -23,6 +23,7 @@ from .._types.komga import (
     PageWrapperDto,
     SeriesDto,
     SeriesMetadata,
+    SeriesSearchDto,
     Sort,
 )
 from ..client.nhentai import NhentaiClientWithCache, UpstreamUnavailableError
@@ -49,6 +50,7 @@ from ..utils.library_state import (
     list_read_progress,
 )
 from ..utils.logger import get_logger
+from ..utils.series_search import parse_series_search
 from ..utils.xml import LANGUAGE_ISO_MAP, ComicInfoDict
 
 if TYPE_CHECKING:
@@ -908,21 +910,20 @@ def gallery_to_book_dto(gallery: GalleryDetailResponse, media_status: MediaStatu
     )
 
 
-@router.get("")
-async def get_series(
-    user_id: Annotated[str, Depends(get_current_user_id)],
+async def _query_series_page(
+    *,
+    user_id: str,
     search: str = "",
-    library_id: Annotated[list[str] | None, Query()] = None,
-    collection_id: Annotated[str | None, Query()] = None,
+    library_id: list[str] | None = None,
+    collection_id: str | None = None,
     page: int = 0,
     deleted: bool = False,
-    sort: Annotated[list[str] | None, Query()] = None,
-    genre: Annotated[list[str] | None, Query()] = None,
-    tag: Annotated[list[str] | None, Query()] = None,
-    author: Annotated[list[str] | None, Query()] = None,
-    read_status: Annotated[list[str] | None, Query()] = None,
+    genre: list[str] | None = None,
+    tag: list[str] | None = None,
+    author: list[str] | None = None,
+    languages: list[str] | None = None,
+    normalized_read_statuses: set[str] | None = None,
 ) -> PageWrapperDto[SeriesDto]:
-    """facade for nHentai search/list, supporting dynamic query translation"""
     if page < 0:
         raise HTTPException(status_code=400, detail="page must be >= 0")
 
@@ -930,18 +931,6 @@ async def get_series(
     sort_type = "date"
     if library_id:
         requested_languages, sort_type = _parse_library_filters(library_id)
-
-    normalized_read_statuses: set[str] | None = None
-    if read_status:
-        parsed_statuses = {status.strip().upper() for status in read_status if status.strip()}
-        invalid_statuses = parsed_statuses - set(VALID_READ_STATUSES)
-        if invalid_statuses:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported read_status value(s): {', '.join(sorted(invalid_statuses))}",
-            )
-        if parsed_statuses:
-            normalized_read_statuses = parsed_statuses
 
     if deleted:
         return _empty_series_page(page=page)
@@ -952,6 +941,7 @@ async def get_series(
             size=25,
             search=search,
             requested_languages=requested_languages,
+            language_codes=languages,
             genres=genre,
             tags=tag,
             authors=author,
@@ -1008,6 +998,8 @@ async def get_series(
     query_parts.extend(f'category:"{g}"' for g in genre_list)
     query_parts.extend(f'tag:"{t}"' for t in tag_list)
     query_parts.extend(f'artist:"{a}"' for a in author_list)
+    if languages:
+        query_parts.extend(f'language:"{lang}"' for lang in languages)
 
     has_language_filter = any(part.startswith("language:") for part in query_parts)
     if not has_language_filter and requested_languages:
@@ -1029,6 +1021,7 @@ async def get_series(
             size=25,
             search=search,
             requested_languages=requested_languages,
+            language_codes=languages,
             genres=genre_list,
             tags=tag_list,
             authors=author_list,
@@ -1086,6 +1079,75 @@ async def get_series(
         totalPages=total_pages,
         pageable=_make_pageable(page, page_size),
         sort=EMPTY_SORT,
+    )
+
+
+@router.get("")
+async def get_series(
+    user_id: Annotated[str, Depends(get_current_user_id)],
+    search: str = "",
+    library_id: Annotated[list[str] | None, Query()] = None,
+    collection_id: Annotated[str | None, Query()] = None,
+    page: int = 0,
+    deleted: bool = False,
+    sort: Annotated[list[str] | None, Query()] = None,
+    genre: Annotated[list[str] | None, Query()] = None,
+    tag: Annotated[list[str] | None, Query()] = None,
+    author: Annotated[list[str] | None, Query()] = None,
+    read_status: Annotated[list[str] | None, Query()] = None,
+) -> PageWrapperDto[SeriesDto]:
+    """facade for nHentai search/list, supporting dynamic query translation"""
+    normalized_read_statuses: set[str] | None = None
+    if read_status:
+        parsed_statuses = {status.strip().upper() for status in read_status if status.strip()}
+        invalid_statuses = parsed_statuses - set(VALID_READ_STATUSES)
+        if invalid_statuses:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported read_status value(s): {', '.join(sorted(invalid_statuses))}",
+            )
+        if parsed_statuses:
+            normalized_read_statuses = parsed_statuses
+
+    return await _query_series_page(
+        user_id=user_id,
+        search=search,
+        library_id=library_id,
+        collection_id=collection_id,
+        page=page,
+        deleted=deleted,
+        genre=genre,
+        tag=tag,
+        author=author,
+        normalized_read_statuses=normalized_read_statuses,
+    )
+
+
+@router.post("/list")
+async def post_series_list(
+    user_id: Annotated[str, Depends(get_current_user_id)],
+    body: SeriesSearchDto | None = None,
+    page: int = 0,
+    size: int = 25,
+    unpaged: bool = False,
+    sort: Annotated[list[str] | None, Query()] = None,
+) -> PageWrapperDto[SeriesDto]:
+    """Komga 1.19+ series search endpoint used by newer Mihon/Tachiyomi clients"""
+    parsed = parse_series_search(dict(body) if body is not None else None)
+    if parsed.empty_read_status:
+        return _empty_series_page(page=page, size=size)
+    return await _query_series_page(
+        user_id=user_id,
+        search=parsed.search,
+        library_id=parsed.library_ids or None,
+        collection_id=parsed.collection_id,
+        page=page,
+        deleted=parsed.deleted,
+        genre=parsed.genres or None,
+        tag=parsed.tags or None,
+        author=parsed.authors or None,
+        languages=parsed.languages or None,
+        normalized_read_statuses=parsed.read_statuses,
     )
 
 
