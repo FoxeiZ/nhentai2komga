@@ -9,10 +9,15 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
-from pyrate_limiter.extras.httpx_limiter import AsyncRateLimiterTransport
+import httpx2
 
-from src.client.nhentai import DoHAsyncTransport, NhentaiClient, NhentaiClientWithCache
+from src.client.nhentai import (
+    DoHAsyncTransport,
+    NhentaiClient,
+    NhentaiClientWithCache,
+    RateLimitTransport,
+    RetryAsyncTransport,
+)
 from src.config import Config
 
 
@@ -92,7 +97,7 @@ async def test_get_gallery_inflight() -> None:
 
 async def test_health_cdn_dependency() -> None:
     nhentai_client = NhentaiClientWithCache()
-    bad_response = httpx.Response(503, request=httpx.Request("GET", "https://nhentai.net/api/v2/cdn"))
+    bad_response = httpx2.Response(503, request=httpx2.Request("GET", "https://nhentai.net/api/v2/cdn"))
     good_config = {"image_servers": ["i.example"], "thumb_servers": ["t.example"]}
     old_cdn_config = nhentai_client._cdn_config
     old_updated = nhentai_client._cdn_config_updated_at
@@ -103,7 +108,7 @@ async def test_health_cdn_dependency() -> None:
             try:
                 await nhentai_client.get_cdn_config(fallback=False, bypass_cache=True)
                 raise AssertionError("expected CDN non-200 to raise when fallback=False")
-            except httpx.HTTPStatusError:
+            except httpx2.HTTPStatusError:
                 pass
             fallback = await nhentai_client.get_cdn_config(fallback=True, bypass_cache=True)
             assert fallback["image_servers"][0] == "i1.nhentai.net"
@@ -115,7 +120,7 @@ async def test_health_cdn_dependency() -> None:
             try:
                 await nhentai_client.get_cdn_config(fallback=False, bypass_cache=True)
                 raise AssertionError("expected bypass_cache to ignore cached CDN config")
-            except httpx.HTTPStatusError:
+            except httpx2.HTTPStatusError:
                 pass
     finally:
         nhentai_client._cdn_config = old_cdn_config
@@ -124,7 +129,7 @@ async def test_health_cdn_dependency() -> None:
 
 
 async def test_doh_hardening() -> None:
-    assert not issubclass(DoHAsyncTransport, AsyncRateLimiterTransport)
+    assert not issubclass(DoHAsyncTransport, RateLimitTransport)
     providers = dict(DoHAsyncTransport.DOH_PROVIDERS)
     assert providers["https://1.1.1.1/dns-query"] is None
     assert providers["https://dns.google/dns-query"] == "8.8.8.8"
@@ -132,15 +137,15 @@ async def test_doh_hardening() -> None:
 
     calls: list[tuple[str, str, str | None]] = []
 
-    class FakeInnerTransport(httpx.AsyncBaseTransport):
+    class FakeInnerTransport(httpx2.AsyncBaseTransport):
         def __init__(self, fail_hosts: set[str] | None = None) -> None:
             self.fail_hosts = fail_hosts or set()
 
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
             calls.append((request.url.host, request.headers.get("Host", ""), request.extensions.get("sni_hostname")))
             if request.url.host in self.fail_hosts:
-                raise httpx.ConnectError("simulated connect failure", request=request)
-            return httpx.Response(200, text="ok")
+                raise httpx2.ConnectError("simulated connect failure", request=request)
+            return httpx2.Response(200, text="ok")
 
     old_fail_open = Config.get("DOH_FAIL_OPEN")
     DoHAsyncTransport._dns_cache.clear()
@@ -150,9 +155,9 @@ async def test_doh_hardening() -> None:
         with patch("src.client.nhentai.dns.asyncquery.https", new_callable=AsyncMock) as mock_https:
             mock_https.side_effect = RuntimeError("doh down")
             try:
-                await transport.handle_async_request(httpx.Request("GET", "https://failclosed.example/"))
+                await transport.handle_async_request(httpx2.Request("GET", "https://failclosed.example/"))
                 raise AssertionError("expected ConnectError when DOH_FAIL_OPEN is False")
-            except httpx.ConnectError:
+            except httpx2.ConnectError:
                 pass
             assert calls == []
             bootstraps = [call.kwargs.get("bootstrap_address") for call in mock_https.call_args_list]
@@ -161,7 +166,7 @@ async def test_doh_hardening() -> None:
         DoHAsyncTransport._dns_cache.clear()
         Config.set("DOH_FAIL_OPEN", True)
         with patch("src.client.nhentai.dns.asyncquery.https", new_callable=AsyncMock, side_effect=RuntimeError("down")):
-            resp = await transport.handle_async_request(httpx.Request("GET", "https://failopen.example/"))
+            resp = await transport.handle_async_request(httpx2.Request("GET", "https://failopen.example/"))
             assert resp.status_code == 200
             assert calls[-1][0] == "failopen.example"
 
@@ -175,7 +180,7 @@ async def test_doh_hardening() -> None:
             new_callable=AsyncMock,
             return_value=(["198.51.100.1", "198.51.100.2"], 60.0),
         ):
-            resp = await failover_transport.handle_async_request(httpx.Request("GET", "https://multi.example/"))
+            resp = await failover_transport.handle_async_request(httpx2.Request("GET", "https://multi.example/"))
             assert resp.status_code == 200
             assert calls == [
                 ("198.51.100.1", "multi.example", "multi.example"),
@@ -213,3 +218,48 @@ async def test_dlbug06_cache_suffix_lowercase() -> None:
     finally:
         shutil.rmtree(cache_dir, ignore_errors=True)
         await cached_client._kv.remove(f"image_{media_id}_page_1", type="image")
+
+
+async def test_retry_transport_with_stamina() -> None:
+    class ScriptedTransport(httpx2.AsyncBaseTransport):
+        def __init__(self, outcomes: list[httpx2.Response | Exception]) -> None:
+            self.outcomes = list(outcomes)
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            self.calls += 1
+            item = self.outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    # retries transient 503 and ConnectError until 200
+    inner_ok = ScriptedTransport(
+        [
+            httpx2.Response(503, text="busy"),
+            httpx2.ConnectError("reset"),
+            httpx2.Response(200, text="recovered"),
+        ]
+    )
+    retry_ok = RetryAsyncTransport(inner_ok, attempts=3, wait_initial=0.0, wait_max=0.0, wait_jitter=0.0)
+    resp = await retry_ok.handle_async_request(httpx2.Request("GET", "https://retry.example/"))
+    assert resp.status_code == 200
+    assert inner_ok.calls == 3
+
+    # exhausted retries return the final retryable response
+    inner_exhaust = ScriptedTransport([httpx2.Response(503), httpx2.Response(503)])
+    retry_exhaust = RetryAsyncTransport(inner_exhaust, attempts=2, wait_initial=0.0, wait_max=0.0, wait_jitter=0.0)
+    resp_exhaust = await retry_exhaust.handle_async_request(httpx2.Request("GET", "https://retry.example/"))
+    assert resp_exhaust.status_code == 503
+    assert inner_exhaust.calls == 2
+
+    # non-retryable status (404) and disallowed method (DELETE) are not retried
+    inner_404 = ScriptedTransport([httpx2.Response(404)])
+    retry_404 = RetryAsyncTransport(inner_404, attempts=3, wait_initial=0.0, wait_max=0.0, wait_jitter=0.0)
+    assert (await retry_404.handle_async_request(httpx2.Request("GET", "https://retry.example/"))).status_code == 404
+    assert inner_404.calls == 1
+
+    inner_del = ScriptedTransport([httpx2.Response(503)])
+    retry_del = RetryAsyncTransport(inner_del, attempts=3, wait_initial=0.0, wait_max=0.0, wait_jitter=0.0)
+    assert (await retry_del.handle_async_request(httpx2.Request("DELETE", "https://retry.example/"))).status_code == 503
+    assert inner_del.calls == 1

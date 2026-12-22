@@ -17,9 +17,9 @@ import dns.message
 import dns.rdatatype
 import dns.rdtypes.IN.A
 import dns.rdtypes.IN.AAAA
-import httpx
+import httpx2
+import stamina
 from fastapi import HTTPException
-from httpx_retries import Retry, RetryTransport
 from pyrate_limiter import Limiter, limiter_factory
 
 from ..__about__ import __version__
@@ -59,15 +59,101 @@ def is_ip(host: str) -> bool:
         return False
 
 
-class RateLimitTransport(httpx.AsyncBaseTransport):
-    """compose pyrate-limiter rate limiting around any async httpx transport"""
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 431, 500, 502, 503, 504, 522, 524})
+_RETRYABLE_METHODS = frozenset({"GET", "POST"})
+_RETRYABLE_EXCEPTIONS = (
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.ReadTimeout,
+    httpx2.WriteTimeout,
+    httpx2.RemoteProtocolError,
+)
 
-    def __init__(self, limiter: Limiter, transport: httpx.AsyncBaseTransport) -> None:
+
+class _RetryableStatusError(Exception):
+    def __init__(self, response: httpx2.Response) -> None:
+        super().__init__(f"retryable HTTP status {response.status_code}")
+        self.response = response
+
+
+class RetryAsyncTransport(httpx2.AsyncBaseTransport):
+    """wrap an async httpx2 transport with stamina/tenacity retries"""
+
+    def __init__(
+        self,
+        transport: httpx2.AsyncBaseTransport,
+        *,
+        attempts: int = 4,
+        wait_initial: float = 1.0,
+        wait_max: float = 30.0,
+        wait_jitter: float = 0.5,
+        status_forcelist: frozenset[int] = _RETRYABLE_STATUS_CODES,
+        allowed_methods: frozenset[str] = _RETRYABLE_METHODS,
+    ) -> None:
+        self._transport = transport
+        self._attempts = max(1, attempts)
+        self._wait_initial = wait_initial
+        self._wait_max = wait_max
+        self._wait_jitter = wait_jitter
+        self._status_forcelist = status_forcelist
+        self._allowed_methods = allowed_methods
+
+    def _parse_retry_after(self, response: httpx2.Response) -> float | None:
+        raw = response.headers.get("Retry-After")
+        if not raw:
+            return None
+        try:
+            delay = float(raw.strip())
+        except ValueError:
+            return None
+        return max(0.0, min(delay, self._wait_max))
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method.upper() not in self._allowed_methods:
+            return await self._transport.handle_async_request(request)
+
+        last_response: httpx2.Response | None = None
+        try:
+            async for attempt in stamina.retry_context(
+                on=(*_RETRYABLE_EXCEPTIONS, _RetryableStatusError),
+                attempts=self._attempts,
+                wait_initial=self._wait_initial,
+                wait_max=self._wait_max,
+                wait_jitter=self._wait_jitter,
+            ):
+                with attempt:
+                    response = await self._transport.handle_async_request(request)
+                    if response.status_code in self._status_forcelist:
+                        last_response = response
+                        if attempt.num < self._attempts:
+                            retry_after = self._parse_retry_after(response)
+                            await response.aclose()
+                            if retry_after is not None and retry_after > 0:
+                                await asyncio.sleep(retry_after)
+                            raise _RetryableStatusError(response)
+                    return response
+        except _RetryableStatusError as exc:
+            return exc.response
+
+        if last_response is not None:
+            return last_response
+        raise httpx2.ConnectError(f"request failed after {self._attempts} attempts", request=request)
+
+    @override
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+
+class RateLimitTransport(httpx2.AsyncBaseTransport):
+    """compose pyrate-limiter rate limiting around any async httpx2 transport"""
+
+    def __init__(self, limiter: Limiter, transport: httpx2.AsyncBaseTransport) -> None:
         self._limiter = limiter
         self._transport = transport
 
     @override
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         await self._limiter.try_acquire_async(__name__)
         return await self._transport.handle_async_request(request)
 
@@ -76,7 +162,7 @@ class RateLimitTransport(httpx.AsyncBaseTransport):
         await self._transport.aclose()
 
 
-class DoHAsyncTransport(httpx.AsyncBaseTransport):
+class DoHAsyncTransport(httpx2.AsyncBaseTransport):
     # non-IP DoH providers carry a bootstrap_address so fallback lookups do not leak to system DNS
     DOH_PROVIDERS: ClassVar[tuple[tuple[str, str | None], ...]] = (
         ("https://1.1.1.1/dns-query", None),
@@ -84,7 +170,7 @@ class DoHAsyncTransport(httpx.AsyncBaseTransport):
         ("https://dns.quad9.net/dns-query", "9.9.9.9"),
     )
     DOH_URL_LIST: ClassVar[list[str]] = [url for url, _ in DOH_PROVIDERS]
-    DOH_HOST_LIST: ClassVar[list[str]] = [httpx.URL(url).host for url, _ in DOH_PROVIDERS]
+    DOH_HOST_LIST: ClassVar[list[str]] = [httpx2.URL(url).host for url, _ in DOH_PROVIDERS]
 
     DNS_CACHE_TTL = 60.0  # seconds, default TTL if not provided by DNS response
     DNS_MIN_TTL = 15.0  # seconds, lower clamp for short upstream TTLs
@@ -97,15 +183,15 @@ class DoHAsyncTransport(httpx.AsyncBaseTransport):
     _dns_locks: ClassVar[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, tuple[asyncio.Lock, int]]]] = (
         weakref.WeakKeyDictionary()
     )
-    _http_client: ClassVar[httpx.AsyncClient | None] = None
+    _http_client: ClassVar[httpx2.AsyncClient | None] = None
 
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
-        self._transport: httpx.AsyncBaseTransport = transport or httpx.AsyncHTTPTransport()
+    def __init__(self, transport: httpx2.AsyncBaseTransport | None = None) -> None:
+        self._transport: httpx2.AsyncBaseTransport = transport or httpx2.AsyncHTTPTransport()
 
     @classmethod
-    def get_http_client(cls) -> httpx.AsyncClient:
+    def get_http_client(cls) -> httpx2.AsyncClient:
         if cls._http_client is None or cls._http_client.is_closed:
-            cls._http_client = httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=5, max_connections=10))
+            cls._http_client = httpx2.AsyncClient(limits=httpx2.Limits(max_keepalive_connections=5, max_connections=10))
         return cls._http_client
 
     @classmethod
@@ -139,12 +225,12 @@ class DoHAsyncTransport(httpx.AsyncBaseTransport):
         else:
             loop_locks[host] = (lock, refs)
 
-    def _build_doh_request(self, request: httpx.Request, original_host: str, resolved_ip: str) -> httpx.Request:
+    def _build_doh_request(self, request: httpx2.Request, original_host: str, resolved_ip: str) -> httpx2.Request:
         headers = request.headers.copy()
         headers["Host"] = original_host
         extensions = dict(request.extensions)
         extensions["sni_hostname"] = original_host
-        return httpx.Request(
+        return httpx2.Request(
             method=request.method,
             url=request.url.copy_with(host=resolved_ip),
             headers=headers,
@@ -252,16 +338,16 @@ class DoHAsyncTransport(httpx.AsyncBaseTransport):
 
     async def _send_with_ip_failover(
         self,
-        request: httpx.Request,
+        request: httpx2.Request,
         original_host: str,
         resolved_ips: list[str],
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         last_error: Exception | None = None
         for idx, ip in enumerate(resolved_ips):
             doh_request = self._build_doh_request(request, original_host, ip)
             try:
                 response = await self._transport.handle_async_request(doh_request)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            except (httpx2.ConnectError, httpx2.ConnectTimeout) as e:
                 last_error = e
                 logger.warning("connection to %s (%s) failed: %s", original_host, ip, e)
                 if idx + 1 < len(resolved_ips):
@@ -274,10 +360,10 @@ class DoHAsyncTransport(httpx.AsyncBaseTransport):
 
         if last_error is not None:
             raise last_error
-        raise httpx.ConnectError(f"DoH resolution failed for {original_host}", request=request)
+        raise httpx2.ConnectError(f"DoH resolution failed for {original_host}", request=request)
 
     @override
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         original_host = request.url.host
         if is_ip(original_host) or original_host in self.DOH_HOST_LIST:
             return await self._transport.handle_async_request(request)
@@ -287,7 +373,7 @@ class DoHAsyncTransport(httpx.AsyncBaseTransport):
             if Config.doh_fail_open:
                 logger.warning("DoH failed for %s; falling back to system DNS (DOH_FAIL_OPEN=true)", original_host)
                 return await self._transport.handle_async_request(request)
-            raise httpx.ConnectError(f"DoH resolution failed for {original_host}", request=request)
+            raise httpx2.ConnectError(f"DoH resolution failed for {original_host}", request=request)
 
         return await self._send_with_ip_failover(request, original_host, resolved_ips)
 
@@ -303,21 +389,13 @@ class NhentaiClient(Singleton):
     def __init__(self) -> None:
         super().__init__()
         self._created_instances.add(self)
-        limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
-        doh_transport = DoHAsyncTransport(httpx.AsyncHTTPTransport(limits=limits))
+        limits = httpx2.Limits(max_keepalive_connections=5, max_connections=10)
+        doh_transport = DoHAsyncTransport(httpx2.AsyncHTTPTransport(limits=limits))
         rate_limited_transport = RateLimitTransport(limiter_factory.create_inmemory_limiter(), doh_transport)
-        self._client = httpx.AsyncClient(
+        self._client = httpx2.AsyncClient(
             limits=limits,
             headers={"User-Agent": f"nhentai2komga/{__version__} (https://github.com/FoxeiZ/nhentai2komga)"},
-            transport=RetryTransport(
-                transport=rate_limited_transport,
-                retry=Retry(
-                    total=3,
-                    backoff_factor=1,
-                    status_forcelist=[500, 502, 503, 504, 429, 431, 408, 522, 524],
-                    allowed_methods=["GET", "POST"],
-                ),
-            ),
+            transport=RetryAsyncTransport(rate_limited_transport),
             follow_redirects=True,
         )
         self._cdn_config: CdnConfigResponse | None = None
