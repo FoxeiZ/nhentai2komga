@@ -13,7 +13,13 @@ from ..models import BookReadProgress, ReadList, ReadListItem
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from .._types.komga import ReadListDto, ReadProgressDto, SeriesDto
+    from .._types.komga import (
+        ReadListDto,
+        ReadProgressDto,
+        SeriesDto,
+        TachiyomiReadProgressDto,
+        TachiyomiReadProgressV2Dto,
+    )
 
 
 def _now_iso() -> str:
@@ -129,6 +135,89 @@ async def list_read_progress(*, user_id: str = "default") -> dict[str, ReadProgr
         stmt = select(BookReadProgress).where(BookReadProgress.user_id == user_id)
         rows = (await session.exec(stmt)).all()
     return {row.book_id: _progress_row_to_dto(row) for row in rows}
+
+
+async def get_series_tachiyomi_progress(book_id: str, *, user_id: str = "default") -> TachiyomiReadProgressV2Dto:
+    progress = await get_read_progress(book_id, user_id=user_id)
+    if progress is None:
+        return {
+            "booksCount": 1,
+            "booksInProgressCount": 0,
+            "booksReadCount": 0,
+            "booksUnreadCount": 1,
+            "lastReadContinuousNumberSort": 0.0,
+            "maxNumberSort": 1.0,
+        }
+    if progress["completed"]:
+        return {
+            "booksCount": 1,
+            "booksInProgressCount": 0,
+            "booksReadCount": 1,
+            "booksUnreadCount": 0,
+            "lastReadContinuousNumberSort": 1.0,
+            "maxNumberSort": 1.0,
+        }
+    return {
+        "booksCount": 1,
+        "booksInProgressCount": 1,
+        "booksReadCount": 0,
+        "booksUnreadCount": 0,
+        "lastReadContinuousNumberSort": 0.0,
+        "maxNumberSort": 1.0,
+    }
+
+
+def _normalize_progress_book_id(raw_book_id: str) -> str:
+    return raw_book_id.split("-", maxsplit=1)[0] if "-" in raw_book_id else raw_book_id
+
+
+async def get_readlist_tachiyomi_progress(
+    book_ids: Sequence[str],
+    *,
+    user_id: str = "default",
+) -> TachiyomiReadProgressDto:
+    normalized = [_normalize_progress_book_id(bid) for bid in book_ids]
+    progress_map = await get_read_progress_map(normalized, user_id=user_id)
+    books_read = 0
+    books_in_progress = 0
+    last_continuous = 0
+    continuous_open = True
+    for bid in normalized:
+        progress = progress_map.get(bid)
+        if progress is not None and progress["completed"]:
+            books_read += 1
+            if continuous_open:
+                last_continuous += 1
+        elif progress is not None:
+            books_in_progress += 1
+            continuous_open = False
+        else:
+            continuous_open = False
+    total = len(normalized)
+    return {
+        "booksCount": total,
+        "booksInProgressCount": books_in_progress,
+        "booksReadCount": books_read,
+        "booksUnreadCount": total - books_read - books_in_progress,
+        "lastReadContinuousIndex": last_continuous,
+    }
+
+
+async def set_readlist_tachiyomi_progress(
+    book_ids: Sequence[str],
+    last_book_read: int,
+    *,
+    user_id: str = "default",
+) -> None:
+    normalized = [_normalize_progress_book_id(bid) for bid in book_ids]
+    clamped = max(0, min(last_book_read, len(normalized)))
+    for idx, bid in enumerate(normalized):
+        if not bid.isdigit():
+            continue
+        if idx < clamped:
+            await set_read_progress(bid, user_id=user_id, completed=True)
+        else:
+            await delete_read_progress(bid, user_id=user_id)
 
 
 def _dedupe_book_ids(book_ids: Sequence[str]) -> list[str]:

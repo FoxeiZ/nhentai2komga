@@ -10,6 +10,7 @@ from .maintenance import router as maintenance_router
 from .publishers import router as publishers_router
 from .readlists import router as readlists_router
 from .series import router as series_router
+from .series_v2 import router as series_v2_router
 from .tags import router as tags_router
 from .users import router as users_router
 
@@ -26,6 +27,7 @@ def include_all_routes(app: FastAPI, prefix: str = "/api/v1") -> None:
     app.include_router(publishers_router, prefix=prefix)
     app.include_router(readlists_router, prefix=prefix)
     app.include_router(tags_router, prefix=prefix)
+    app.include_router(series_v2_router, prefix="/api/v2")
     app.include_router(users_router, prefix="/api/v2")
 
 

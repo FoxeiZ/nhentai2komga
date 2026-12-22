@@ -10,6 +10,8 @@ from .._types.komga import (
     ReadListCreationDto,
     ReadListDto,
     ReadListUpdateDto,
+    TachiyomiReadProgressDto,
+    TachiyomiReadProgressUpdateDto,
 )
 from ..client.nhentai import NhentaiClientWithCache
 from ..manga import GalleryScanner
@@ -19,7 +21,9 @@ from ..utils.library_state import (
     delete_readlist,
     get_read_progress_map,
     get_readlist,
+    get_readlist_tachiyomi_progress,
     list_readlists,
+    set_readlist_tachiyomi_progress,
     update_readlist,
 )
 from .series import (
@@ -207,3 +211,30 @@ async def get_readlist_books(
                 book_dto["readProgress"] = rp
 
     return _paginate_items(books, page=page, size=size, unpaged=unpaged)
+
+
+@router.get("/{readlist_id}/read-progress/tachiyomi", response_model=TachiyomiReadProgressDto)
+async def get_readlist_read_progress_tachiyomi(
+    readlist_id: str,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> TachiyomiReadProgressDto:
+    rl = await get_readlist(readlist_id, user_id=user_id)
+    if rl is None:
+        raise HTTPException(status_code=404, detail="Readlist not found")
+    return await get_readlist_tachiyomi_progress(rl["bookIds"], user_id=user_id)
+
+
+@router.put("/{readlist_id}/read-progress/tachiyomi", status_code=204)
+async def update_readlist_read_progress_tachiyomi(
+    readlist_id: str,
+    body: TachiyomiReadProgressUpdateDto,
+    user_id: Annotated[str, Depends(get_current_user_id)],
+) -> Response:
+    rl = await get_readlist(readlist_id, user_id=user_id)
+    if rl is None:
+        raise HTTPException(status_code=404, detail="Readlist not found")
+    last_book_read = body["lastBookRead"]
+    if last_book_read < 0:
+        raise HTTPException(status_code=400, detail="lastBookRead must be >= 0")
+    await set_readlist_tachiyomi_progress(rl["bookIds"], last_book_read, user_id=user_id)
+    return Response(status_code=204)
