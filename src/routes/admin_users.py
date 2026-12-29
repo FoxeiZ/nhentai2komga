@@ -5,7 +5,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 
-from .._types.komga import CreateUserRequestDto, ManagedUserDto, ResetPasswordRequestDto
+from .._types.komga import (
+    CreateUserRequestDto,
+    ManagedUserDto,
+    ResetPasswordRequestDto,
+    UpdateUserRolesRequestDto,
+)
 from ..client.nhentai import NhentaiClientWithCache
 from ..config import Config
 from ..utils.auth import (
@@ -14,8 +19,10 @@ from ..utils.auth import (
     delete_user,
     get_current_user,
     list_users,
+    normalize_roles,
     require_admin,
     update_password,
+    update_user_roles,
 )
 
 router = APIRouter(
@@ -64,11 +71,14 @@ async def admin_create_user(
     body: CreateUserRequestDto,
     _admin: Annotated[AuthUser, Depends(require_admin)],
 ) -> ManagedUserDto:
-    role_raw = (body.get("role") or "USER").strip().upper()
-    if role_raw not in ("USER", "ADMIN"):
-        raise HTTPException(status_code=400, detail="Role must be USER or ADMIN")
-    roles: tuple[str, ...] = ("USER", "ADMIN") if role_raw == "ADMIN" else ("USER",)
     try:
+        if "roles" in body:
+            roles = normalize_roles(body["roles"])
+        else:
+            role_raw = (body.get("role") or "USER").strip().upper()
+            if role_raw not in ("USER", "ADMIN"):
+                raise HTTPException(status_code=400, detail="Role must be USER or ADMIN")
+            roles = ("USER", "ADMIN") if role_raw == "ADMIN" else ("USER",)
         return await create_user(
             body["username"],
             body["password"],
@@ -79,6 +89,21 @@ async def admin_create_user(
         msg = str(exc)
         status = 409 if "already exists" in msg else 400
         raise HTTPException(status_code=status, detail=msg) from exc
+
+
+@router.patch("/users/{user_id}/roles", response_model=ManagedUserDto)
+async def admin_update_user_roles(
+    user_id: str,
+    body: UpdateUserRolesRequestDto,
+    _admin: Annotated[AuthUser, Depends(require_admin)],
+) -> ManagedUserDto:
+    try:
+        updated = await update_user_roles(user_id, body["roles"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return updated
 
 
 @router.delete("/users/{user_id}", status_code=204)

@@ -274,10 +274,42 @@ async def test_admin_user_crud_api_keys_and_password_endpoints(client: TestClien
         # cannot delete root admin
         assert client.delete("/api/v1/admin/users/admin", headers=admin_hdr).status_code == 400
 
-        # non-admin cannot access admin user CRUD
+        # non-admin cannot access admin user CRUD or edit roles
         carol_hdr = _basic_header("carol", "pw-carol-1")
         assert client.get("/api/v1/admin/users", headers=carol_hdr).status_code == 403
         assert client.delete("/api/v1/admin/users/carol", headers=carol_hdr).status_code == 403
+        assert (
+            client.patch("/api/v1/admin/users/carol/roles", json={"roles": ["ADMIN"]}, headers=carol_hdr).status_code
+            == 403
+        )
+
+        # admin updates carol roles/permissions and invalid updates are rejected
+        assert client.patch("/api/v1/admin/users/carol/roles", json={"roles": []}, headers=admin_hdr).status_code == 400
+        assert (
+            client.patch("/api/v1/admin/users/carol/roles", json={"roles": ["BOGUS"]}, headers=admin_hdr).status_code
+            == 400
+        )
+        assert (
+            client.patch("/api/v1/admin/users/admin/roles", json={"roles": ["USER"]}, headers=admin_hdr).status_code
+            == 400
+        )
+        assert (
+            client.patch(
+                "/api/v1/admin/users/missing-user/roles", json={"roles": ["READ"]}, headers=admin_hdr
+            ).status_code
+            == 404
+        )
+        role_resp = client.patch("/api/v1/admin/users/carol/roles", json={"roles": ["READ"]}, headers=admin_hdr)
+        assert role_resp.status_code == 200
+        assert role_resp.json()["roles"] == ["READ"]
+        assert client.post("/api/v1/downloads/999991/cancel", headers=carol_hdr).status_code == 403
+
+        role_resp = client.patch(
+            "/api/v1/admin/users/carol/roles", json={"roles": ["READ", "DOWNLOAD"]}, headers=admin_hdr
+        )
+        assert role_resp.status_code == 200
+        assert role_resp.json()["roles"] == ["READ", "DOWNLOAD"]
+        assert client.post("/api/v1/downloads/999991/cancel", headers=carol_hdr).status_code == 200
 
         # admin lists users
         listed = client.get("/api/v1/admin/users", headers=admin_hdr)
@@ -357,6 +389,7 @@ def test_admin_page_serves_html_and_requires_auth_when_enabled(client: TestClien
         assert resp.status_code == 200
         assert "text/html" in resp.headers["content-type"]
         assert "/api/v1/admin/users" in resp.text
+        assert "/roles" in resp.text
         assert "/api/v2/users/me/api-keys" in resp.text
         assert "[hidden] { display: none !important; }" in resp.text
 

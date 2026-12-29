@@ -35,6 +35,7 @@ _ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
     "USER": frozenset({Permission.READ, Permission.DOWNLOAD}),
     "ADMIN": frozenset(Permission),
 }
+ALLOWED_ROLE_TOKENS: frozenset[str] = frozenset({*_ROLE_PERMISSIONS.keys(), *(p.value for p in Permission)})
 _SCRYPT_N = 16384
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -68,6 +69,16 @@ def _mask_api_key(raw_key: str) -> str:
 def _parse_roles(raw_roles: str) -> tuple[str, ...]:
     roles = tuple(part.strip().upper() for part in raw_roles.split(",") if part.strip())
     return roles or ("USER",)
+
+
+def normalize_roles(roles: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    normalized = tuple(dict.fromkeys(r.strip().upper() for r in roles if r.strip()))
+    if not normalized:
+        raise ValueError("at least one role or permission is required")
+    invalid = [token for token in normalized if token not in ALLOWED_ROLE_TOKENS]
+    if invalid:
+        raise ValueError(f"invalid role or permission: {', '.join(invalid)}")
+    return normalized
 
 
 def _permissions_for_roles(roles: tuple[str, ...]) -> frozenset[Permission]:
@@ -222,6 +233,23 @@ async def get_user_by_id(user_id: str) -> ManagedUserDto | None:
     async with db.session_scope() as session:
         row = (await session.exec(select(UserAccount).where(UserAccount.id == user_id))).first()
     return _row_to_managed_dto(row) if row is not None else None
+
+
+async def update_user_roles(user_id: str, roles: list[str] | tuple[str, ...]) -> ManagedUserDto | None:
+    normalized = normalize_roles(roles)
+    if user_id == ADMIN_USER_ID and "ADMIN" not in normalized:
+        raise ValueError("cannot remove ADMIN role from root admin user")
+    now_iso = _now_iso()
+
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        row = (await session.exec(select(UserAccount).where(UserAccount.id == user_id))).first()
+        if row is None:
+            return None
+        row.roles = ",".join(normalized)
+        row.updated_at = now_iso
+        await session.flush()
+        return _row_to_managed_dto(row)
 
 
 async def update_password(user_id: str, new_password: str) -> bool:

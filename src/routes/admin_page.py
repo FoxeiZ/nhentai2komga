@@ -5,215 +5,141 @@ _ADMIN_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>nhentai2komga - Users</title>
+<title>nhentai2komga admin</title>
 <style>
-  :root {
-    --bg: #f6f7f8;
-    --card: #ffffff;
-    --border: #d8dce0;
-    --text: #1f2328;
-    --muted: #5f6770;
-    --accent: #0969da;
-    --accent-hover: #0550ae;
-    --danger: #b42318;
-    --ok-bg: #eef7f0;
-    --ok-border: #b7dfc0;
-    --ok-text: #1c5b2a;
-    --err-bg: #fdf1f0;
-    --err-border: #f0c2be;
-    --err-text: #8c1d18;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #141414;
-      --card: #1d1d1f;
-      --border: #323236;
-      --text: #e6e6e8;
-      --muted: #9a9aa2;
-      --accent: #4c9aff;
-      --accent-hover: #73b0ff;
-      --danger: #f07178;
-      --ok-bg: #172b1c;
-      --ok-border: #2c5c37;
-      --ok-text: #9be0aa;
-      --err-bg: #2e1918;
-      --err-border: #63312d;
-      --err-text: #f5aba5;
-    }
-  }
   [hidden] { display: none !important; }
-  * { box-sizing: border-box; }
   body {
-    margin: 0;
-    padding: 24px 16px;
-    background: var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    max-width: 760px;
+    margin: 24px auto;
+    padding: 0 12px;
+    font-family: sans-serif;
     font-size: 14px;
-    line-height: 1.45;
+    line-height: 1.4;
   }
-  .wrap { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-  header {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--border);
-  }
-  h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  h2 { margin: 0 0 12px 0; font-size: 15px; font-weight: 600; }
-  .meta { color: var(--muted); font-size: 13px; }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 16px;
-  }
-  .notice {
-    border-radius: 6px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    font-size: 13px;
-  }
-  .notice.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
-  .notice.err { background: var(--err-bg); border-color: var(--err-border); color: var(--err-text); }
-  .key-box {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 12px;
-    padding: 10px 12px;
-    border-radius: 6px;
-    background: var(--ok-bg);
-    border: 1px solid var(--ok-border);
-    color: var(--ok-text);
-  }
-  .key-box code { flex: 1; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
-  th, td {
-    text-align: left;
-    padding: 8px 6px;
-    border-bottom: 1px solid var(--border);
-    vertical-align: middle;
-  }
-  th { font-weight: 600; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+  header { margin-bottom: 16px; border-bottom: 1px solid #999; padding-bottom: 8px; }
+  h1 { margin: 0 0 4px 0; font-size: 18px; }
+  h2 { margin: 20px 0 8px 0; font-size: 15px; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
+  th, td { text-align: left; padding: 6px; border-bottom: 1px solid #ccc; }
   td.actions { white-space: nowrap; text-align: right; }
-  form.row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
+  fieldset { margin: 10px 0; padding: 10px; border: 1px solid #999; }
+  input[type="text"], input[type="email"], input[type="password"] { padding: 4px; margin: 2px 4px 2px 0; }
+  label.perm { margin-right: 10px; white-space: nowrap; }
+  .notice-ok { color: #1a662b; }
+  .notice-err { color: #a11a1a; }
+  .muted { color: #555; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #181818; color: #e4e4e4; }
+    header, fieldset { border-color: #555; }
+    th, td { border-color: #3a3a3a; }
+    input, button { background: #262626; color: #e4e4e4; border: 1px solid #555; }
+    .notice-ok { color: #8ad697; }
+    .notice-err { color: #f29696; }
+    .muted { color: #aaa; }
   }
-  input, select, button {
-    font: inherit;
-    padding: 6px 10px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-  }
-  input { flex: 1; min-width: 140px; }
-  button {
-    cursor: pointer;
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #ffffff;
-    font-weight: 500;
-  }
-  button:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-  button.secondary { background: transparent; color: var(--text); border-color: var(--border); }
-  button.secondary:hover { background: var(--bg); }
-  button.danger { background: transparent; color: var(--danger); border-color: var(--border); }
-  button.danger:hover { border-color: var(--danger); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  .empty { color: var(--muted); margin: 4px 0 12px 0; font-size: 13px; }
-  .reset-bar { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
-  .reset-bar span { color: var(--muted); font-size: 13px; white-space: nowrap; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <h1>nhentai2komga</h1>
-    <div class="meta" id="header-meta">Loading status...</div>
-  </header>
+<header>
+  <h1>nhentai2komga</h1>
+  <div id="header-meta" class="muted">Loading...</div>
+</header>
 
-  <div id="notice" class="notice" hidden></div>
+<p id="notice" role="status" hidden></p>
 
-  <section id="auth-disabled-note" class="card" hidden>
-    Authentication is currently disabled (<code>AUTH_ENABLED=false</code>). You can pre-create accounts below,
-    then set <code>AUTH_ENABLED=true</code> in <code>.env.local</code> and restart the server to enforce login.
-  </section>
+<p id="auth-disabled-note" hidden>
+  Authentication is disabled (<code>AUTH_ENABLED=false</code>).
+  Set <code>AUTH_ENABLED=true</code> and restart to enforce login.
+</p>
 
-  <section id="users-section" class="card" hidden>
-    <h2>Users</h2>
-    <table id="users-table">
-      <thead>
-        <tr><th>Username</th><th>Email</th><th>Roles</th><th></th></tr>
-      </thead>
-      <tbody id="users-tbody"></tbody>
-    </table>
-    <p id="users-empty" class="empty" hidden>No user accounts created yet.</p>
+<section id="users-section" hidden>
+  <h2>Users</h2>
+  <table id="users-table">
+    <thead>
+      <tr><th>Username</th><th>Email</th><th>Roles / Permissions</th><th></th></tr>
+    </thead>
+    <tbody id="users-tbody"></tbody>
+  </table>
+  <p id="users-empty" class="muted" hidden>No users yet.</p>
 
-    <form id="create-user-form" class="row">
-      <input name="username" placeholder="Username (min 3 chars)" required minlength="3" autocomplete="off">
-      <input name="email" type="email" placeholder="Email (optional)" autocomplete="off">
-      <input name="password" type="password" placeholder="Password (min 6 chars)" required minlength="6">
-      <select name="role" aria-label="Role">
-        <option value="USER">USER</option>
-        <option value="ADMIN">ADMIN</option>
-      </select>
-      <button type="submit">Create user</button>
+  <fieldset id="roles-editor" hidden>
+    <legend id="roles-legend">Edit permissions</legend>
+    <div id="roles-checkboxes"></div>
+    <p class="muted">USER grants READ and DOWNLOAD. ADMIN grants all permissions.</p>
+    <button id="roles-save" type="button">Save permissions</button>
+    <button id="roles-cancel" type="button">Cancel</button>
+  </fieldset>
+
+  <fieldset id="reset-bar" hidden>
+    <legend id="reset-label">Reset password</legend>
+    <input id="reset-input" type="password" placeholder="New password (min 6 chars)" minlength="6">
+    <button id="reset-confirm" type="button">Save</button>
+    <button id="reset-cancel" type="button">Cancel</button>
+  </fieldset>
+
+  <fieldset>
+    <legend>Create user</legend>
+    <form id="create-user-form">
+      <div>
+        <input
+          name="username"
+          type="text"
+          placeholder="Username (min 3 chars)"
+          required
+          minlength="3"
+          autocomplete="off"
+        >
+        <input name="email" type="email" placeholder="Email (optional)" autocomplete="off">
+        <input name="password" type="password" placeholder="Password (min 6 chars)" required minlength="6">
+      </div>
+      <div id="create-roles-box"></div>
+      <p><button type="submit">Create user</button></p>
     </form>
+  </fieldset>
+</section>
 
-    <div id="reset-bar" class="reset-bar" hidden>
-      <span id="reset-label">Reset password</span>
-      <input id="reset-input" type="password" placeholder="New password (min 6 chars)" minlength="6">
-      <button id="reset-confirm" type="button">Save</button>
-      <button id="reset-cancel" type="button" class="secondary">Cancel</button>
-    </div>
-  </section>
+<section id="keys-section" hidden>
+  <h2>API keys</h2>
+  <p id="new-key-box" hidden>
+    New key (copy now, masked on reload): <code id="new-key-value"></code>
+    <button id="copy-key-btn" type="button">Copy</button>
+  </p>
+  <table id="keys-table">
+    <thead>
+      <tr><th>Comment</th><th>Preview</th><th>Created</th><th></th></tr>
+    </thead>
+    <tbody id="keys-tbody"></tbody>
+  </table>
+  <p id="keys-empty" class="muted" hidden>No API keys yet.</p>
 
-  <section id="keys-section" class="card" hidden>
-    <h2>API keys</h2>
-    <div id="new-key-box" class="key-box" hidden>
-      <code id="new-key-value"></code>
-      <button id="copy-key-btn" type="button" class="secondary">Copy</button>
-    </div>
-    <table id="keys-table">
-      <thead>
-        <tr><th>Comment</th><th>Preview</th><th>Created</th><th></th></tr>
-      </thead>
-      <tbody id="keys-tbody"></tbody>
-    </table>
-    <p id="keys-empty" class="empty" hidden>No API keys yet.</p>
+  <form id="create-key-form">
+    <input name="comment" type="text" placeholder="Device label (e.g. mihon-phone)" required autocomplete="off">
+    <button type="submit">Create key</button>
+  </form>
+</section>
 
-    <form id="create-key-form" class="row">
-      <input name="comment" placeholder="Device label (e.g. mihon-phone)" required autocomplete="off">
-      <button type="submit">Create key</button>
-    </form>
-  </section>
-
-  <section id="password-section" class="card" hidden>
-    <h2>Password</h2>
-    <form id="change-pw-form" class="row">
-      <input name="currentPassword" type="password" placeholder="Current password" required>
-      <input name="newPassword" type="password" placeholder="New password (min 6 chars)" required minlength="6">
-      <button type="submit">Update password</button>
-    </form>
-  </section>
-</div>
+<section id="password-section" hidden>
+  <h2>Change password</h2>
+  <form id="change-pw-form">
+    <input name="currentPassword" type="password" placeholder="Current password" required>
+    <input name="newPassword" type="password" placeholder="New password (min 6 chars)" required minlength="6">
+    <button type="submit">Update password</button>
+  </form>
+</section>
 
 <script>
 (() => {
+  const ROLE_OPTIONS = ["USER", "ADMIN", "READ", "DOWNLOAD", "DELETE"];
   const noticeEl = document.getElementById("notice");
   const headerMeta = document.getElementById("header-meta");
   const disabledNote = document.getElementById("auth-disabled-note");
   const usersSection = document.getElementById("users-section");
   const usersTbody = document.getElementById("users-tbody");
   const usersEmpty = document.getElementById("users-empty");
+  const rolesEditor = document.getElementById("roles-editor");
+  const rolesLegend = document.getElementById("roles-legend");
+  const rolesCheckboxes = document.getElementById("roles-checkboxes");
+  const createRolesBox = document.getElementById("create-roles-box");
   const keysSection = document.getElementById("keys-section");
   const keysTbody = document.getElementById("keys-tbody");
   const keysEmpty = document.getElementById("keys-empty");
@@ -225,11 +151,35 @@ _ADMIN_HTML = """<!DOCTYPE html>
   const resetInput = document.getElementById("reset-input");
 
   let resetTargetId = null;
+  let rolesTargetId = null;
 
   function notify(msg, isError = false) {
     noticeEl.textContent = msg;
-    noticeEl.className = isError ? "notice err" : "notice ok";
+    noticeEl.className = isError ? "notice-err" : "notice-ok";
     noticeEl.hidden = false;
+  }
+
+  function renderRoleCheckboxes(container, selectedRoles, lockAdmin = false) {
+    container.textContent = "";
+    const selected = new Set(selectedRoles);
+    for (const token of ROLE_OPTIONS) {
+      const label = document.createElement("label");
+      label.className = "perm";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = token;
+      cb.checked = selected.has(token);
+      if (lockAdmin && token === "ADMIN") {
+        cb.checked = true;
+        cb.disabled = true;
+      }
+      label.append(cb, document.createTextNode(" " + token));
+      container.appendChild(label);
+    }
+  }
+
+  function getCheckedRoles(container) {
+    return Array.from(container.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value);
   }
 
   async function api(url, opts = {}) {
@@ -248,11 +198,10 @@ _ADMIN_HTML = """<!DOCTYPE html>
     return data;
   }
 
-  function makeBtn(label, cls, onClick, disabled = false) {
+  function makeBtn(label, onClick, disabled = false) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = label;
-    btn.className = cls;
     btn.disabled = disabled;
     btn.addEventListener("click", onClick);
     return btn;
@@ -273,16 +222,24 @@ _ADMIN_HTML = """<!DOCTYPE html>
       rolesTd.textContent = u.roles.join(", ");
       const actTd = document.createElement("td");
       actTd.className = "actions";
-      actTd.appendChild(makeBtn("Reset password", "secondary", () => {
+      actTd.appendChild(makeBtn("Edit permissions", () => {
+        rolesTargetId = u.id;
+        rolesLegend.textContent = `Edit permissions for ${u.id}`;
+        renderRoleCheckboxes(rolesCheckboxes, u.roles, u.id === "admin");
+        rolesEditor.hidden = false;
+        resetBar.hidden = true;
+      }));
+      actTd.appendChild(document.createTextNode(" "));
+      actTd.appendChild(makeBtn("Reset password", () => {
         resetTargetId = u.id;
-        resetLabel.textContent = `New password for ${u.id}:`;
+        resetLabel.textContent = `New password for ${u.id}`;
         resetInput.value = "";
         resetBar.hidden = false;
+        rolesEditor.hidden = true;
         resetInput.focus();
       }));
-      const spacer = document.createTextNode(" ");
-      actTd.appendChild(spacer);
-      actTd.appendChild(makeBtn("Delete", "danger", async () => {
+      actTd.appendChild(document.createTextNode(" "));
+      actTd.appendChild(makeBtn("Delete", async () => {
         try {
           await api(`/api/v1/admin/users/${encodeURIComponent(u.id)}`, { method: "DELETE" });
           notify(`Deleted user ${u.id}.`);
@@ -311,7 +268,7 @@ _ADMIN_HTML = """<!DOCTYPE html>
       dTd.textContent = k.createdDate;
       const actTd = document.createElement("td");
       actTd.className = "actions";
-      actTd.appendChild(makeBtn("Revoke", "danger", async () => {
+      actTd.appendChild(makeBtn("Revoke", async () => {
         try {
           await api(`/api/v2/users/me/api-keys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
           notify(`Revoked key ${k.comment}.`);
@@ -326,11 +283,12 @@ _ADMIN_HTML = """<!DOCTYPE html>
   }
 
   async function init() {
+    renderRoleCheckboxes(createRolesBox, ["USER"], false);
     try {
       const status = await api("/api/v1/admin/auth-status");
-      const stateLabel = status.authEnabled ? "Auth: Enabled" : "Auth: Disabled";
+      const stateLabel = status.authEnabled ? "Auth enabled" : "Auth disabled";
       const roles = status.currentUser.roles.join(", ");
-      headerMeta.textContent = `${stateLabel} | Signed in: ${status.currentUser.id} (${roles})`;
+      headerMeta.textContent = `${stateLabel} | ${status.currentUser.id} (${roles})`;
       disabledNote.hidden = status.authEnabled;
       usersSection.hidden = !status.isAdmin;
       keysSection.hidden = !status.authEnabled;
@@ -343,19 +301,51 @@ _ADMIN_HTML = """<!DOCTYPE html>
     }
   }
 
+  document.getElementById("roles-save").addEventListener("click", async () => {
+    if (!rolesTargetId) return;
+    const roles = getCheckedRoles(rolesCheckboxes);
+    if (roles.length === 0) {
+      notify("Select at least one role or permission.", true);
+      return;
+    }
+    try {
+      await api(`/api/v1/admin/users/${encodeURIComponent(rolesTargetId)}/roles`, {
+        method: "PATCH",
+        body: JSON.stringify({ roles }),
+      });
+      notify(`Updated permissions for ${rolesTargetId}.`);
+      rolesEditor.hidden = true;
+      rolesTargetId = null;
+      await loadUsers();
+    } catch (err) {
+      notify(err.message, true);
+    }
+  });
+
+  document.getElementById("roles-cancel").addEventListener("click", () => {
+    rolesEditor.hidden = true;
+    rolesTargetId = null;
+  });
+
   document.getElementById("create-user-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const roles = getCheckedRoles(createRolesBox);
+    if (roles.length === 0) {
+      notify("Select at least one role or permission.", true);
+      return;
+    }
     const payload = {
       username: String(fd.get("username") || "").trim(),
       password: String(fd.get("password") || ""),
-      role: String(fd.get("role") || "USER"),
+      roles,
     };
     const email = String(fd.get("email") || "").trim();
     if (email) payload.email = email;
     try {
       await api("/api/v1/admin/users", { method: "POST", body: JSON.stringify(payload) });
       e.target.reset();
+      renderRoleCheckboxes(createRolesBox, ["USER"], false);
       notify(`Created user ${payload.username}.`);
       await loadUsers();
     } catch (err) {
@@ -402,7 +392,7 @@ _ADMIN_HTML = """<!DOCTYPE html>
       newKeyVal.textContent = created.key;
       newKeyBox.hidden = false;
       e.target.reset();
-      notify("API key created. Copy it now; it will be masked after reload.");
+      notify("API key created.");
       await loadKeys();
     } catch (err) {
       notify(err.message, true);
@@ -412,9 +402,9 @@ _ADMIN_HTML = """<!DOCTYPE html>
   document.getElementById("copy-key-btn").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(newKeyVal.textContent || "");
-      notify("API key copied to clipboard.");
+      notify("Copied.");
     } catch (_) {
-      notify("Copy failed; select the key text manually.", true);
+      notify("Copy failed; select the text manually.", true);
     }
   });
 
