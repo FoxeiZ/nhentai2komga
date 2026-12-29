@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .._types.komga import DownloadQueueResponse
 from ..client.nhentai import NhentaiClientWithCache
 from ..downloader import DownloadPool
+from ..enums import Permission
+from ..utils.auth import require_permission
 
 router = APIRouter(
     prefix="/downloads",
@@ -42,14 +44,14 @@ async def list_downloads(
     }
 
 
-@router.post("/{series_id}/cancel")
+@router.post("/{series_id}/cancel", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def cancel_download(series_id: str) -> dict[str, object]:
     gallery_id = _parse_series_id(series_id)
     cancelled = await DownloadPool().cancel(gallery_id, wait=True)
     return {"seriesId": str(gallery_id), "cancelled": cancelled}
 
 
-@router.post("/{series_id}/retry")
+@router.post("/{series_id}/retry", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def retry_download(series_id: str) -> dict[str, str]:
     gallery_id = _parse_series_id(series_id)
     pool = DownloadPool()

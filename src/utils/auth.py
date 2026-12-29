@@ -17,10 +17,13 @@ from sqlmodel import col, or_, select
 
 from ..config import Config
 from ..db import DatabaseManager
+from ..enums import Permission
 from ..models import UserAccount, UserApiKey
 from .logger import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .._types.komga import ApiKeyDto, ManagedUserDto, UserDto
 
 logger = get_logger(__name__)
@@ -28,6 +31,10 @@ logger = get_logger(__name__)
 DEFAULT_USER_ID = "default"
 ADMIN_USER_ID = "admin"
 _DEFAULT_ROLES = ("USER", "ADMIN")
+_ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
+    "USER": frozenset({Permission.READ, Permission.DOWNLOAD}),
+    "ADMIN": frozenset(Permission),
+}
 _SCRYPT_N = 16384
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -63,6 +70,20 @@ def _parse_roles(raw_roles: str) -> tuple[str, ...]:
     return roles or ("USER",)
 
 
+def _permissions_for_roles(roles: tuple[str, ...]) -> frozenset[Permission]:
+    granted: set[Permission] = set()
+    for token in roles:
+        normalized = token.strip().upper()
+        if role_perms := _ROLE_PERMISSIONS.get(normalized):
+            granted.update(role_perms)
+        else:
+            try:
+                granted.add(Permission(normalized))
+            except ValueError:
+                continue
+    return frozenset(granted)
+
+
 @dataclass(frozen=True, slots=True)
 class AuthUser:
     id: str
@@ -70,8 +91,16 @@ class AuthUser:
     roles: tuple[str, ...] = ("USER",)
 
     @property
+    def permissions(self) -> frozenset[Permission]:
+        return _permissions_for_roles(self.roles)
+
+    def has_permission(self, permission: Permission) -> bool:
+        perms = self.permissions
+        return Permission.ADMIN in perms or permission in perms
+
+    @property
     def is_admin(self) -> bool:
-        return "ADMIN" in self.roles
+        return self.has_permission(Permission.ADMIN)
 
     def to_dto(self) -> UserDto:
         return {
@@ -366,7 +395,19 @@ def get_current_user_id(user: Annotated[AuthUser, Depends(get_current_user)]) ->
     return user.id
 
 
+def require_permission(permission: Permission) -> Callable[[AuthUser], AuthUser]:
+    def _checker(user: Annotated[AuthUser, Depends(get_current_user)]) -> AuthUser:
+        if not user.has_permission(permission):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Missing required permission: {permission.value}",
+            )
+        return user
+
+    return _checker
+
+
 def require_admin(user: Annotated[AuthUser, Depends(get_current_user)]) -> AuthUser:
-    if not user.is_admin:
+    if not user.has_permission(Permission.ADMIN):
         raise HTTPException(status_code=403, detail="Admin privileges required")
     return user

@@ -138,8 +138,18 @@ def test_html_escaping(client: TestClient) -> None:
 
 
 def test_health_status_codes(client: TestClient) -> None:
-    with patch.object(NhentaiClientWithCache, "ping", new_callable=AsyncMock, return_value=False):
+    with (
+        patch.object(NhentaiClientWithCache, "ping", new_callable=AsyncMock) as mock_ping,
+        patch.object(NhentaiClientWithCache, "get_cdn_config", new_callable=AsyncMock) as mock_cdn,
+    ):
         response = client.get("/health")
+        assert response.status_code == 200
+        assert response.json()["status"] == "ok"
+        mock_ping.assert_not_awaited()
+        mock_cdn.assert_not_awaited()
+
+    with patch.object(NhentaiClientWithCache, "ping", new_callable=AsyncMock, return_value=False):
+        response = client.get("/api/v1/admin/health")
         assert response.status_code == 503
         assert response.json()["status"] == "error"
 
@@ -149,7 +159,7 @@ def test_health_status_codes(client: TestClient) -> None:
             NhentaiClientWithCache, "get_cdn_config", new_callable=AsyncMock, side_effect=RuntimeError("cdn down")
         ) as mock_cdn,
     ):
-        response = client.get("/health")
+        response = client.get("/api/v1/admin/health")
         assert response.status_code == 503
         assert response.json()["message"] == "Failed to retrieve CDN configuration"
         mock_cdn.assert_awaited_once_with(fallback=False, bypass_cache=True)
@@ -163,7 +173,7 @@ def test_health_status_codes(client: TestClient) -> None:
             return_value={"image_servers": [], "thumb_servers": []},
         ),
     ):
-        response = client.get("/health")
+        response = client.get("/api/v1/admin/health")
         assert response.status_code == 200
         assert response.json()["status"] == "ok"
 

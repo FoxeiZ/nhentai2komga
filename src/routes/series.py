@@ -29,7 +29,7 @@ from .._types.komga import (
 from ..client.nhentai import NhentaiClientWithCache, UpstreamUnavailableError
 from ..config import Config
 from ..downloader import DownloadPool
-from ..enums import DownloadStatus, FileStatus
+from ..enums import DownloadStatus, FileStatus, Permission
 from ..manga import (
     SUPPORTED_IMAGE_TYPES,
     SUPPORTED_LANGUAGES,
@@ -41,7 +41,7 @@ from ..manga import (
     make_gallery_path,
     rewrite_cbz_comic_info,
 )
-from ..utils.auth import get_current_user_id
+from ..utils.auth import get_current_user_id, require_permission
 from ..utils.cache import MetadataCacheManager
 from ..utils.library_state import (
     apply_read_progress_to_series,
@@ -1535,22 +1535,26 @@ def _build_html_page(
         btnDownload.style.display = "none";
         btnDelete.style.display = "inline-block";
         btnDelete.textContent = "Delete";
+        btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "inline-block";
       }} else if (data.status === "downloading" || data.status === "pending") {{
         btnDownload.style.display = "none";
         btnDelete.style.display = "inline-block";
         btnDelete.textContent = "Cancel";
+        btnDelete.dataset.action = "cancel";
         btnRedownload.style.display = "none";
       }} else if (data.status === "partial") {{
         btnDownload.style.display = "inline-block";
         btnDownload.textContent = "Resume Download";
         btnDelete.style.display = "inline-block";
         btnDelete.textContent = "Delete";
+        btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "inline-block";
       }} else {{
         btnDownload.style.display = "inline-block";
         btnDownload.textContent = "Download";
         btnDelete.style.display = "none";
+        btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "none";
       }}
     }} catch (e) {{
@@ -1559,8 +1563,17 @@ def _build_html_page(
   }}
 
   async function performAction(action) {{
+    if (action === "delete") {{
+      const btnDelete = document.getElementById("btn-delete");
+      if (btnDelete && btnDelete.dataset.action === "cancel") {{
+        action = "cancel";
+      }}
+    }}
+    const url = action === "cancel"
+      ? `/api/v1/downloads/${{seriesId}}/cancel`
+      : `/api/v1/series/${{seriesId}}/` + action;
     try {{
-      const res = await fetch(`/api/v1/series/${{seriesId}}/` + action, {{ method: "POST" }});
+      const res = await fetch(url, {{ method: "POST" }});
       if (res.ok) {{
         updateStatus();
       }} else {{
@@ -1667,7 +1680,7 @@ def _remove_dir_if_exists(target_dir: Path) -> None:
         shutil.rmtree(target_dir)
 
 
-@router.post("/{series_id}/download")
+@router.post("/{series_id}/download", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def start_download(series_id: str):
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
@@ -1698,7 +1711,7 @@ async def start_download(series_id: str):
     return {"status": result, "message": messages.get(result, result)}
 
 
-@router.post("/{series_id}/delete")
+@router.post("/{series_id}/delete", dependencies=[Depends(require_permission(Permission.DELETE))])
 async def delete_series(series_id: str):
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
@@ -1745,7 +1758,7 @@ async def delete_series(series_id: str):
     return {"message": "deleted"}
 
 
-@router.post("/{series_id}/redownload")
+@router.post("/{series_id}/redownload", dependencies=[Depends(require_permission(Permission.DELETE))])
 async def redownload_series(series_id: str):
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
@@ -1753,7 +1766,7 @@ async def redownload_series(series_id: str):
     return await start_download(series_id)
 
 
-@router.post("/{series_id}/refresh")
+@router.post("/{series_id}/refresh", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def refresh_series_metadata(series_id: str):
     """bypass metadata cache, refresh SQLite, and rewrite ComicInfo.xml for a local CBZ if present"""
     if not series_id.isdigit():

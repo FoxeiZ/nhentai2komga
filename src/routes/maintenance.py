@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
+from ..enums import Permission
+from ..utils.auth import require_permission
 from ..utils.maintenance import prune_disk_cache, refresh_stale_offline_metadata
 
 router = APIRouter(
     prefix="/maintenance",
     tags=["maintenance"],
+    dependencies=[Depends(require_permission(Permission.ADMIN))],
 )
 
 

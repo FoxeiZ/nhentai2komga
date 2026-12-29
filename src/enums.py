@@ -1,4 +1,11 @@
-from enum import Enum
+from enum import Enum, StrEnum
+
+
+class Permission(StrEnum):
+    READ = "READ"
+    DOWNLOAD = "DOWNLOAD"
+    DELETE = "DELETE"
+    ADMIN = "ADMIN"
 
 
 class DownloadStatus(Enum):

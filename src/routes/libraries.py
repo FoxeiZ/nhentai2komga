@@ -1,7 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
 from .._types.komga import LibraryDto
-from ..config import Config
 
 router = APIRouter(
     prefix="/libraries",
@@ -13,7 +12,7 @@ def _make_library(library_id: str, name: str) -> LibraryDto:
     return {
         "id": library_id,
         "name": name,
-        "root": Config.gallery_path,
+        "root": "/library",
         "analyzeDimensions": False,
         "convertToCbz": False,
         "emptyTrashAfterScan": False,

@@ -41,14 +41,10 @@ async def test_dead01_02_03_04_cleanup(client: TestClient) -> None:
 
     assert not hasattr(app_module, "user_ctx")
     assert not hasattr(app_module, "context_middleware")
-    for path in ("/", "/generate-api-key"):
-        resp = client.get(path)
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["stub"] is True
-        assert "note" in body
-        assert "api_key" in body
-        assert "original_data" in body
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    assert root_resp.json() == {"service": "nhentai2komga", "status": "ok"}
+    assert client.get("/generate-api-key").status_code == 404
 
     assert "__del__" not in CbzPage.__dict__
 

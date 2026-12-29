@@ -3,8 +3,10 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import JSONResponse
 
 from .._types.komga import CreateUserRequestDto, ManagedUserDto, ResetPasswordRequestDto
+from ..client.nhentai import NhentaiClientWithCache
 from ..config import Config
 from ..utils.auth import (
     AuthUser,
@@ -31,6 +33,23 @@ async def get_auth_status(
         "currentUser": user.to_dto(),
         "isAdmin": user.is_admin,
     }
+
+
+@router.get("/health")
+async def admin_health_check(
+    _admin: Annotated[AuthUser, Depends(require_admin)],
+) -> JSONResponse:
+    nhentai_client = NhentaiClientWithCache()
+    nhentai_ping = await nhentai_client.ping()
+    if not nhentai_ping:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "nhentai API is unreachable"})
+    try:
+        await nhentai_client.get_cdn_config(fallback=False, bypass_cache=True)
+    except Exception:
+        return JSONResponse(
+            status_code=503, content={"status": "error", "message": "Failed to retrieve CDN configuration"}
+        )
+    return JSONResponse(status_code=200, content={"status": "ok", "message": "Upstream service is healthy"})
 
 
 @router.get("/users", response_model=list[ManagedUserDto])
