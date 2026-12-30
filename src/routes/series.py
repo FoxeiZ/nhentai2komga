@@ -35,13 +35,14 @@ from ..manga import (
     SUPPORTED_LANGUAGES,
     GalleryCbzFile,
     GalleryScanner,
+    check_file_status,
     check_file_status_gallery,
     clean_and_parse_title,
     format_bytes,
     make_gallery_path,
     rewrite_cbz_comic_info,
 )
-from ..utils.auth import get_current_user_id, require_permission
+from ..utils.auth import AuthUser, get_current_user, get_current_user_id, require_permission
 from ..utils.cache import MetadataCacheManager
 from ..utils.library_state import (
     apply_read_progress_to_series,
@@ -1151,6 +1152,97 @@ async def post_series_list(
     )
 
 
+_MAX_BATCH_STATUS_ITEMS = 100
+
+
+class BatchStatusItemDto(TypedDict):
+    id: int
+    title: str
+    language: str
+
+
+class BatchStatusRequestDto(TypedDict):
+    items: list[BatchStatusItemDto]
+
+
+class BatchStatusEntryDto(TypedDict):
+    fileStatus: str
+    downloadStatus: str | None
+    downloaded: int | None
+    failed: int
+    total: int | None
+    progress: float
+
+
+class BatchStatusResponseDto(TypedDict):
+    permissions: list[str]
+    statuses: dict[str, BatchStatusEntryDto]
+
+
+@router.post("/status", response_model=BatchStatusResponseDto)
+async def post_series_status(
+    body: BatchStatusRequestDto,
+    user: Annotated[AuthUser, Depends(get_current_user)],
+) -> BatchStatusResponseDto:
+    """check local library and download queue status for a batch of galleries without upstream calls"""
+    items = body["items"]
+    if len(items) > _MAX_BATCH_STATUS_ITEMS:
+        raise HTTPException(status_code=400, detail=f"Too many items (max {_MAX_BATCH_STATUS_ITEMS})")
+
+    pool = DownloadPool()
+    statuses: dict[str, BatchStatusEntryDto] = {}
+    for item in items:
+        gallery_id = item["id"]
+        if isinstance(gallery_id, bool) or gallery_id <= 0:
+            raise HTTPException(status_code=400, detail="Each item id must be a positive integer")
+
+        raw_title = str(item.get("title") or "")
+        language = str(item.get("language") or "english").strip().lower() or "english"
+        parsed_title = clean_and_parse_title(raw_title)
+
+        try:
+            if await GalleryScanner.get_chapter_file(gallery_id) is not None:
+                file_status_value = FileStatus.CONVERTED.value
+            else:
+                file_status = await check_file_status(
+                    gallery_id=gallery_id,
+                    gallery_title=parsed_title,
+                    gallery_language=language,
+                )
+                file_status_value = file_status.value
+        except ValueError:
+            file_status_value = FileStatus.NOT_FOUND.value
+
+        download_status: str | None = None
+        downloaded: int | None = None
+        failed = 0
+        total: int | None = None
+        progress = 100.0 if file_status_value in (FileStatus.CONVERTED.value, FileStatus.COMPLETED.value) else 0.0
+
+        progress_ctx = await pool.get_progress(gallery_id)
+        if progress_ctx is not None:
+            async with progress_ctx.context_lock() as p:
+                download_status = "partial" if p.status == DownloadStatus.MISSING else p.status.value
+                downloaded = p.downloaded_images
+                failed = p.failed_images
+                total = p.total_images
+                progress = p.progress_percentage
+
+        statuses[str(gallery_id)] = {
+            "fileStatus": file_status_value,
+            "downloadStatus": download_status,
+            "downloaded": downloaded,
+            "failed": failed,
+            "total": total,
+            "progress": progress,
+        }
+
+    return {
+        "permissions": sorted(perm.value for perm in user.permissions),
+        "statuses": statuses,
+    }
+
+
 @router.get("/{series_id}", response_model=None)
 async def get_series_by_id(
     series_id: str,
@@ -1505,12 +1597,31 @@ def _build_html_page(
 
 <script>
   const seriesId = {safe_series_id_js};
+  let pollTimer = null;
+  let lastStatus = null;
+
+  function isActiveStatus(status) {{
+    return status === "downloading" || status === "pending";
+  }}
+
+  function stopPolling() {{
+    if (pollTimer !== null) {{
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }}
+  }}
+
+  function startPolling() {{
+    if (document.hidden || pollTimer !== null) return;
+    pollTimer = setInterval(updateStatus, 2000);
+  }}
   
   async function updateStatus() {{
     try {{
       const res = await fetch(`/api/v1/series/${{seriesId}}/download-status`);
       if (!res.ok) return;
       const data = await res.json();
+      lastStatus = data.status;
       
       const statusEl = document.getElementById("status-val");
       const progressContainer = document.getElementById("progress-sec");
@@ -1557,8 +1668,15 @@ def _build_html_page(
         btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "none";
       }}
+
+      if (isActiveStatus(data.status) && !document.hidden) {{
+        startPolling();
+      }} else {{
+        stopPolling();
+      }}
     }} catch (e) {{
       console.error(e);
+      stopPolling();
     }}
   }}
 
@@ -1575,7 +1693,7 @@ def _build_html_page(
     try {{
       const res = await fetch(url, {{ method: "POST" }});
       if (res.ok) {{
-        updateStatus();
+        await updateStatus();
       }} else {{
         alert("Action failed: " + await res.text());
       }}
@@ -1583,8 +1701,15 @@ def _build_html_page(
       alert("Error: " + e);
     }}
   }}
-  
-  setInterval(updateStatus, 2000);
+
+  document.addEventListener("visibilitychange", () => {{
+    if (document.hidden) {{
+      stopPolling();
+    }} else if (isActiveStatus(lastStatus)) {{
+      updateStatus();
+    }}
+  }});
+  window.addEventListener("pagehide", stopPolling);
   window.onload = updateStatus;
 </script>
 </body>
