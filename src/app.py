@@ -61,4 +61,17 @@ async def get_admin_page(_user: Annotated[AuthUser, Depends(get_current_user)]) 
     return HTMLResponse(content=render_admin_page())
 
 
+@app.api_route("/admin/logout", methods=["GET", "POST"], response_class=HTMLResponse)
+async def logout_admin_page() -> HTMLResponse:
+    return HTMLResponse(
+        content='<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Signed out</title>'
+        '<body><p>Signed out.</p><p><a href="/admin">Sign in again</a></p></body></html>',
+        status_code=401,
+        headers={
+            "WWW-Authenticate": 'Basic realm="nhentai2komga"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 include_all_routes(app)

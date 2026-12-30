@@ -391,7 +391,16 @@ def test_admin_page_serves_html_and_requires_auth_when_enabled(client: TestClien
         assert "/api/v1/admin/users" in resp.text
         assert "/roles" in resp.text
         assert "/api/v2/users/me/api-keys" in resp.text
+        assert "/admin/logout" in resp.text
+        assert "/cdn-cgi/access/logout" in resp.text
         assert "[hidden] { display: none !important; }" in resp.text
+
+        assert Path("src/templates/admin.html").is_file()
+        for method in ("GET", "POST"):
+            logout_resp = client.request(method, "/admin/logout")
+            assert logout_resp.status_code == 401
+            assert logout_resp.headers.get("www-authenticate") == 'Basic realm="nhentai2komga"'
+            assert logout_resp.headers.get("cache-control") == "no-store"
 
         Config.set("AUTH_ENABLED", True)
         assert client.get("/admin").status_code == 401
