@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.0
+// @version      0.1.1
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -27,9 +27,9 @@
     converted: { text: "Converted", color: "" },
     completed: { text: "Downloaded", color: "" },
     missing: { text: "Partial", color: "" },
-    in_diff_lang: { text: "In diff lang", color: "#f5d742" },
-    available: { text: "Available", color: "#9ee37d" },
-    fuzzy: { text: "Maybe available", color: "#f5a742" },
+    in_diff_lang: { text: "In diff lang", color: "var(--info)" },
+    available: { text: "Available", color: "var(--success)" },
+    fuzzy: { text: "Maybe available", color: "var(--warning)" },
   };
 
   GM_addStyle(`
@@ -37,12 +37,15 @@
       position: absolute;
       top: 4px;
       left: 4px;
+      max-width: calc(100% - 8px);
+      box-sizing: border-box;
       padding: 2px 6px;
       font-size: 12px;
       line-height: 1.3;
-      background: #1f1f1f;
-      color: #f0f0f0;
-      border: 1px solid #555;
+      background: var(--bg-raised);
+      color: var(--text-bright);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
       pointer-events: none;
       z-index: 5;
     }
@@ -58,46 +61,93 @@
     }
     .n2k-status-text {
       font-size: 13px;
-      color: #d8d8d8;
+      color: var(--text-primary);
       margin-right: 4px;
     }
+    .n2k-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45em;
+      vertical-align: middle;
+      margin: 0;
+      padding: 10px 12px;
+      border: 1px solid transparent;
+      border-radius: 3px;
+      outline: 0;
+      font: inherit;
+      font-weight: 700;
+      line-height: 18px;
+      text-align: center;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 0.12s, border-color 0.12s, color 0.12s;
+    }
+    .n2k-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .n2k-btn-primary {
+      background-color: var(--accent);
+      color: white;
+    }
+    .n2k-btn-primary:hover {
+      background-color: var(--accent-hover);
+      color: white;
+    }
+    .n2k-btn-secondary {
+      background-color: var(--bg-elevated);
+      color: var(--text-bright);
+    }
+    .n2k-btn-secondary:hover {
+      background-color: var(--bg-input);
+      color: var(--text-bright);
+    }
     .n2k-btn-danger {
-      background: #8b2020 !important;
-      color: #fff !important;
+      background-color: var(--accent-dark);
+      color: white;
+    }
+    .n2k-btn-danger:hover {
+      background-color: var(--error);
+      color: white;
     }
     .n2k-modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.65);
+      background: var(--overlay);
       display: flex;
       align-items: center;
       justify-content: center;
       z-index: 99999;
     }
     .n2k-modal {
-      background: #1e1e1e;
-      color: #ececec;
-      border: 1px solid #666;
+      background: var(--bg-raised);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      box-shadow: 0 10px 30px var(--shadow);
       padding: 16px;
       width: min(420px, 92vw);
-      font-family: sans-serif;
       font-size: 14px;
     }
     .n2k-modal h3 {
       margin: 0 0 12px 0;
       font-size: 16px;
+      color: var(--text-bright);
     }
     .n2k-modal label {
       display: block;
       margin: 8px 0 4px 0;
+      color: var(--text-secondary);
     }
     .n2k-modal input {
       width: 100%;
       box-sizing: border-box;
-      padding: 6px;
-      background: #2b2b2b;
-      color: #ececec;
-      border: 1px solid #666;
+      padding: 8px 10px;
+      background: var(--bg-input);
+      color: var(--text-bright);
+      border: var(--input-border, 1px solid var(--border));
+      border-radius: 3px;
     }
     .n2k-modal-actions {
       display: flex;
@@ -107,6 +157,7 @@
     .n2k-modal-msg {
       margin-top: 8px;
       font-size: 13px;
+      color: var(--text-secondary);
     }
   `);
 
@@ -200,7 +251,7 @@
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.textContent = "Save";
-    saveBtn.className = "btn btn-primary";
+    saveBtn.className = "n2k-btn n2k-btn-primary";
     saveBtn.addEventListener("click", () => {
       GM_setValue(KEY_SERVER_URL, urlInput.value.trim().replace(/\/+$/, "") || DEFAULT_SERVER_URL);
       GM_setValue(KEY_API_KEY, keyInput.value.trim());
@@ -211,7 +262,7 @@
     const testBtn = document.createElement("button");
     testBtn.type = "button";
     testBtn.textContent = "Test";
-    testBtn.className = "btn btn-secondary";
+    testBtn.className = "n2k-btn n2k-btn-secondary";
     testBtn.addEventListener("click", async () => {
       const serverUrl = urlInput.value.trim().replace(/\/+$/, "");
       const apiKey = keyInput.value.trim();
@@ -232,7 +283,7 @@
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.textContent = "Cancel";
-    cancelBtn.className = "btn btn-secondary";
+    cancelBtn.className = "n2k-btn n2k-btn-secondary";
     cancelBtn.addEventListener("click", () => backdrop.remove());
 
     actions.append(saveBtn, testBtn, cancelBtn);
@@ -241,7 +292,8 @@
     backdrop.addEventListener("click", (ev) => {
       if (ev.target === backdrop) backdrop.remove();
     });
-    document.body.appendChild(backdrop);
+    // mount inside #app so nhentai theme css variables apply
+    (document.querySelector("#app") || document.body).appendChild(backdrop);
   }
 
   GM_registerMenuCommand("n2k settings", () => openSettingsDialog(() => window.location.reload()));
@@ -259,7 +311,12 @@
     return match ? Number(match[1]) : null;
   }
 
-  function detectCardLanguage(dataTags) {
+  function detectCardLanguage(card) {
+    if (card.classList.contains("lang-jp")) return "japanese";
+    if (card.classList.contains("lang-cn")) return "chinese";
+    if (card.classList.contains("lang-gb")) return "english";
+    // fallback for legacy data-tags markup
+    const dataTags = card.getAttribute("data-tags");
     if (!dataTags) return "english";
     const tokens = String(dataTags).split(/\s+/);
     if (tokens.includes("6346")) return "japanese";
@@ -280,10 +337,6 @@
     const cover = card.querySelector("a.cover");
     if (!cover) return;
 
-    const old = cover.querySelector(".n2k-badge");
-    if (old) old.remove();
-    cover.classList.remove("n2k-dimmed");
-
     let text = "";
     let color = "";
     if (entry.downloadStatus === "pending") {
@@ -292,16 +345,29 @@
       text = `Downloading ${formatProgress(entry)}`;
     } else {
       const meta = BADGE_LABELS[entry.fileStatus];
-      if (!meta) return;
+      if (!meta) {
+        const old = cover.querySelector(".n2k-badge");
+        if (old) old.remove();
+        cover.classList.remove("n2k-dimmed");
+        return;
+      }
       text = meta.text;
       color = meta.color;
     }
+
+    // skip dom mutation when badge already matches to avoid observer loops
+    const existing = cover.querySelector(".n2k-badge");
+    if (existing && existing.textContent === text && existing.dataset.color === color) {
+      return;
+    }
+    if (existing) existing.remove();
 
     cover.style.position = "relative";
     cover.classList.add("n2k-dimmed");
     const badge = document.createElement("div");
     badge.className = "n2k-badge";
     badge.textContent = text;
+    badge.dataset.color = color;
     if (color) badge.style.color = color;
     cover.appendChild(badge);
   }
@@ -339,7 +405,7 @@
       pendingItems.push({
         id,
         title: caption.textContent.trim(),
-        language: detectCardLanguage(card.getAttribute("data-tags")),
+        language: detectCardLanguage(card),
       });
     }
 
@@ -399,30 +465,38 @@
     return btn;
   }
 
-  function setupDetailPage(galleryId) {
-    const buttonsContainer = document.querySelector("#info .buttons");
-    if (!buttonsContainer) return;
+  function isOwnMutation(mutations) {
+    const isOwnNode = (node) =>
+      node.nodeType === Node.ELEMENT_NODE &&
+      (node.classList.contains("n2k-badge") ||
+        node.classList.contains("n2k-row") ||
+        node.classList.contains("n2k-modal-backdrop") ||
+        Boolean(node.closest(".n2k-row, .n2k-modal-backdrop")));
 
-    const row = document.createElement("div");
-    row.className = "n2k-row";
-    buttonsContainer.insertAdjacentElement("afterend", row);
+    return mutations.every((m) => {
+      if (isOwnNode(m.target)) return true;
+      const changed = [...m.addedNodes, ...m.removedNodes];
+      return changed.length > 0 && changed.every(isOwnNode);
+    });
+  }
 
-    if (!hasConfig()) {
-      row.appendChild(
-        makeDetailButton("Configure n2k", "btn btn-secondary", () =>
-          openSettingsDialog(() => {
-            row.remove();
-            setupDetailPage(galleryId);
-          }),
-        ),
-      );
-      return;
+  function refreshCardBadgesForId(galleryId, entry) {
+    const pattern = new RegExp(`/g/${galleryId}/?(?:\\?|#|$)`);
+    for (const card of document.querySelectorAll("div.gallery")) {
+      const cover = card.querySelector("a.cover");
+      if (cover && pattern.test(cover.getAttribute("href") || "")) {
+        applyCardBadge(card, entry);
+      }
     }
+  }
 
+  function createDetailController(galleryId) {
+    let row = null;
     let pollTimer = null;
     let canDelete = false;
     let lastEntry = null;
-    const { title, language } = getDetailMetadata();
+    let destroyed = false;
+    let fetchStarted = false;
 
     function isActive(status) {
       return status === "pending" || status === "downloading";
@@ -436,12 +510,55 @@
     }
 
     function startPolling() {
-      if (document.hidden || pollTimer !== null) return;
+      if (destroyed || document.hidden || pollTimer !== null) return;
       pollTimer = setInterval(pollDownloadStatus, POLL_INTERVAL_MS);
+    }
+
+    function isGalleryDomReady() {
+      const idEl = document.querySelector("#gallery_id");
+      if (!idEl) return true;
+      const digits = (idEl.textContent || "").replace(/\D+/g, "");
+      return !digits || Number(digits) === galleryId;
+    }
+
+    function mountRow() {
+      if (!isGalleryDomReady()) return false;
+      const buttonsContainer = document.querySelector("#info .buttons");
+      if (!buttonsContainer) return false;
+      if (row && row.isConnected && row.previousElementSibling === buttonsContainer) {
+        return true;
+      }
+      if (row) row.remove();
+      row = document.createElement("div");
+      row.className = "n2k-row";
+      row.dataset.galleryId = String(galleryId);
+      buttonsContainer.insertAdjacentElement("afterend", row);
+      return true;
+    }
+
+    function renderUnconfigured() {
+      if (!row) return;
+      row.textContent = "";
+      row.appendChild(
+        makeDetailButton("Configure n2k", "n2k-btn n2k-btn-secondary", () =>
+          openSettingsDialog(() => {
+            if (destroyed) return;
+            if (!hasConfig()) {
+              renderUnconfigured();
+              return;
+            }
+            fetchStarted = true;
+            fetchInitialStatus();
+          }),
+        ),
+      );
     }
 
     function renderRow(entry) {
       lastEntry = entry;
+      cardStatusCache.set(String(galleryId), entry);
+      refreshCardBadgesForId(galleryId, entry);
+      if (!row) return;
       row.textContent = "";
 
       const fs = entry.fileStatus;
@@ -452,7 +569,7 @@
         span.className = "n2k-status-text";
         span.textContent = "n2k: Pending...";
         row.appendChild(span);
-        row.appendChild(makeDetailButton("Cancel", "btn btn-secondary", () => runAction("cancel")));
+        row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
         return;
       }
 
@@ -461,22 +578,22 @@
         span.className = "n2k-status-text";
         span.textContent = `n2k: Downloading ${formatProgress(entry)}`;
         row.appendChild(span);
-        row.appendChild(makeDetailButton("Cancel", "btn btn-secondary", () => runAction("cancel")));
+        row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
         return;
       }
 
       if (fs === "converted" || fs === "completed") {
         const openLink = document.createElement("a");
-        openLink.className = "btn btn-primary";
+        openLink.className = "n2k-btn n2k-btn-primary";
         openLink.href = `${getServerUrl()}/series/${galleryId}`;
         openLink.target = "_blank";
         openLink.rel = "noreferrer";
         openLink.textContent = fs === "converted" ? "Open in n2k" : "Downloaded";
         row.appendChild(openLink);
-        row.appendChild(makeDetailButton("Refresh metadata", "btn btn-secondary", () => runAction("refresh")));
+        row.appendChild(makeDetailButton("Refresh metadata", "n2k-btn n2k-btn-secondary", () => runAction("refresh")));
         if (canDelete) {
-          row.appendChild(makeDetailButton("Redownload", "btn btn-secondary", () => runAction("redownload")));
-          row.appendChild(makeDetailButton("Delete", "btn btn-secondary n2k-btn-danger", () => runAction("delete")));
+          row.appendChild(makeDetailButton("Redownload", "n2k-btn n2k-btn-secondary", () => runAction("redownload")));
+          row.appendChild(makeDetailButton("Delete", "n2k-btn n2k-btn-danger", () => runAction("delete")));
         }
         return;
       }
@@ -491,11 +608,11 @@
       }
 
       const addLabel = fs === "missing" || ds === "partial" ? "Resume in n2k" : "Add to n2k";
-      row.appendChild(makeDetailButton(addLabel, "btn btn-primary", () => runAction("download")));
+      row.appendChild(makeDetailButton(addLabel, "n2k-btn n2k-btn-primary", () => runAction("download")));
 
       if (fs === "missing" && canDelete) {
-        row.appendChild(makeDetailButton("Redownload", "btn btn-secondary", () => runAction("redownload")));
-        row.appendChild(makeDetailButton("Delete", "btn btn-secondary n2k-btn-danger", () => runAction("delete")));
+        row.appendChild(makeDetailButton("Redownload", "n2k-btn n2k-btn-secondary", () => runAction("redownload")));
+        row.appendChild(makeDetailButton("Delete", "n2k-btn n2k-btn-danger", () => runAction("delete")));
       }
 
       if (ds === "failed" || ds === "cancelled") {
@@ -507,16 +624,19 @@
     }
 
     async function fetchInitialStatus() {
+      if (destroyed || !row) return;
       row.textContent = "";
       const loading = document.createElement("span");
       loading.className = "n2k-status-text";
       loading.textContent = "n2k: Checking...";
       row.appendChild(loading);
 
+      const { title, language } = getDetailMetadata();
       try {
         const res = await gmRequest("POST", "/api/v1/series/status", {
           items: [{ id: galleryId, title, language }],
         });
+        if (destroyed) return;
         const perms = new Set(res.data?.permissions || []);
         canDelete = perms.has("DELETE") || perms.has("ADMIN");
         const entry = res.data?.statuses?.[String(galleryId)] || {
@@ -534,22 +654,26 @@
           stopPolling();
         }
       } catch (err) {
+        if (destroyed || !row) return;
         row.textContent = "";
         const errSpan = document.createElement("span");
         errSpan.className = "n2k-status-text";
         errSpan.textContent = `n2k error: ${err.message}`;
         row.appendChild(errSpan);
-        row.appendChild(makeDetailButton("Settings", "btn btn-secondary", () => openSettingsDialog(fetchInitialStatus)));
+        row.appendChild(
+          makeDetailButton("Settings", "n2k-btn n2k-btn-secondary", () => openSettingsDialog(fetchInitialStatus)),
+        );
       }
     }
 
     async function pollDownloadStatus() {
-      if (document.hidden) {
+      if (destroyed || document.hidden) {
         stopPolling();
         return;
       }
       try {
         const res = await gmRequest("GET", `/api/v1/series/${galleryId}/download-status`);
+        if (destroyed) return;
         const data = res.data || {};
         if (isActive(data.status)) {
           renderRow({
@@ -578,35 +702,118 @@
 
       try {
         await gmRequest("POST", path);
-        await fetchInitialStatus();
+        if (!destroyed) await fetchInitialStatus();
       } catch (err) {
         window.alert(`n2k ${action} failed: ${err.message}`);
       }
     }
 
-    document.addEventListener("visibilitychange", () => {
+    function onVisibilityChange() {
+      if (destroyed) return;
       if (document.hidden) {
         stopPolling();
       } else if (lastEntry && isActive(lastEntry.downloadStatus)) {
         pollDownloadStatus();
         startPolling();
       }
-    });
+    }
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", stopPolling);
 
-    fetchInitialStatus();
+    function ensureMounted() {
+      if (destroyed) return;
+      const hadRow = Boolean(row && row.isConnected);
+      if (!mountRow()) return;
+      if (!hasConfig()) {
+        if (!hadRow) renderUnconfigured();
+        return;
+      }
+      if (!fetchStarted) {
+        fetchStarted = true;
+        fetchInitialStatus();
+      } else if (!hadRow && lastEntry) {
+        // re-render cached state if svelte replaced #info .buttons
+        renderRow(lastEntry);
+      }
+    }
+
+    function destroy() {
+      destroyed = true;
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", stopPolling);
+      if (row) {
+        row.remove();
+        row = null;
+      }
+    }
+
+    return { galleryId, ensureMounted, destroy };
   }
 
-  if (isChallengePage() || isReaderPage()) return;
+  let currentPath = "";
+  let activeDetail = null;
 
-  const detailId = getDetailGalleryId();
-  if (detailId !== null) {
-    setupDetailPage(detailId);
-    // also scan related galleries section on detail pages
-    scheduleListingScan();
-  } else {
-    scheduleListingScan();
-    const observer = new MutationObserver(() => scheduleListingScan());
-    observer.observe(document.body, { childList: true, subtree: true });
+  function teardownDetail() {
+    if (activeDetail) {
+      activeDetail.destroy();
+      activeDetail = null;
+    }
   }
+
+  function handleRoute(force) {
+    if (isChallengePage()) {
+      teardownDetail();
+      return;
+    }
+    const path = window.location.pathname;
+    if (!force && path === currentPath) {
+      if (activeDetail) activeDetail.ensureMounted();
+      return;
+    }
+    currentPath = path;
+
+    if (isReaderPage()) {
+      teardownDetail();
+      return;
+    }
+
+    const detailId = getDetailGalleryId();
+    if (detailId !== null) {
+      if (!activeDetail || activeDetail.galleryId !== detailId) {
+        teardownDetail();
+        activeDetail = createDetailController(detailId);
+      }
+      activeDetail.ensureMounted();
+    } else {
+      teardownDetail();
+    }
+    scheduleListingScan();
+  }
+
+  function hookHistoryNavigation() {
+    for (const method of ["pushState", "replaceState"]) {
+      const original = window.history[method];
+      if (typeof original !== "function") continue;
+      window.history[method] = function (...args) {
+        const result = original.apply(this, args);
+        setTimeout(() => handleRoute(false), 0);
+        return result;
+      };
+    }
+    window.addEventListener("popstate", () => handleRoute(false));
+  }
+
+  hookHistoryNavigation();
+  handleRoute(true);
+
+  const observer = new MutationObserver((mutations) => {
+    if (isOwnMutation(mutations)) return;
+    handleRoute(false);
+    if (!isChallengePage() && !isReaderPage()) {
+      scheduleListingScan();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
 })();
