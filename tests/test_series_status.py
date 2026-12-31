@@ -133,3 +133,15 @@ def test_render_html_page_polls_only_while_active_and_visible() -> None:
     assert 'document.addEventListener("visibilitychange"' in html
     assert 'window.addEventListener("pagehide", stopPolling)' in html
     assert "stopPolling();" in html
+
+
+def test_render_html_page_mobile_layout_prevents_cover_stretch_and_overflow() -> None:
+    html = render_html_page(make_test_gallery(950201), "950201")  # type: ignore[arg-type]
+    assert "align-items: flex-start;" in html
+    assert "flex-shrink: 0;" in html
+    assert "object-fit: cover;" in html
+    assert "min-width: 0;" in html
+    assert "overflow-wrap: anywhere;" in html
+    assert "@media (max-width: 520px)" in html
+    assert "flex-direction: column;" in html
+    assert "max-width: 240px;" in html
