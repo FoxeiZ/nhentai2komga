@@ -14,6 +14,10 @@ def _empty_str_set() -> set[str]:
     return set()
 
 
+def _empty_parsed_list() -> list[ParsedSeriesSearch]:
+    return []
+
+
 @dataclass(slots=True)
 class ParsedSeriesSearch:
     search: str = ""
@@ -26,6 +30,7 @@ class ParsedSeriesSearch:
     deleted: bool = False
     read_statuses: set[str] | None = None
     empty_read_status: bool = False
+    any_of_branches: list[ParsedSeriesSearch] = field(default_factory=_empty_parsed_list)
     _search_terms: list[str] = field(default_factory=_empty_str_list)
     _included_read_statuses: set[str] = field(default_factory=_empty_str_set)
     _excluded_read_statuses: set[str] = field(default_factory=_empty_str_set)
@@ -99,10 +104,20 @@ def _apply_condition(node: dict[str, Any], out: ParsedSeriesSearch) -> None:
 
     any_of = _as_list(node.get("anyOf"))
     if any_of is not None:
-        for child in any_of:
-            child_dict = _as_dict(child)
-            if child_dict is not None:
-                _apply_condition(child_dict, out)
+        children = [child_dict for child in any_of if (child_dict := _as_dict(child)) is not None]
+        if len(children) == 1:
+            _apply_condition(children[0], out)
+            return
+        if children and all(
+            (rs := _as_dict(child.get("readStatus"))) is not None and rs.get("operator") == "is" for child in children
+        ):
+            for child in children:
+                _apply_read_status_condition(cast("dict[str, Any]", child["readStatus"]), out)
+            return
+        # preserve multi-branch anyOf instead of silently flattening into allOf
+        for child in children:
+            branch = parse_series_search({"condition": child})
+            out.any_of_branches.append(branch)
         return
 
     if (op := _as_dict(node.get("libraryId"))) is not None:

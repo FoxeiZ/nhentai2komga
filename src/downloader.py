@@ -606,15 +606,32 @@ class DownloadPool(Singleton):
             logger.info("cancelled download for gallery ID %d", gallery_id)
         return cancelled
 
+    def _is_active_unlocked(self, gallery_id: int) -> bool:
+        return (
+            gallery_id in self._reserved
+            or gallery_id in self._progress
+            or (gallery_id in self._tasks and not self._tasks[gallery_id].done())
+            or (gallery_id in self._save_tasks and not self._save_tasks[gallery_id].done())
+        )
+
+    @asynccontextmanager
+    async def reserve(self, gallery_id: int):
+        """reserve a gallery ID while no download, conversion, or save is active"""
+        async with self._lock:
+            if self._is_active_unlocked(gallery_id):
+                yield False
+                return
+            self._reserved.add(gallery_id)
+        try:
+            yield True
+        finally:
+            async with self._lock:
+                self._reserved.discard(gallery_id)
+
     async def is_active(self, gallery_id: int) -> bool:
         """Return whether a download, conversion, or save is active for the gallery."""
         async with self._lock:
-            return (
-                gallery_id in self._reserved
-                or gallery_id in self._progress
-                or (gallery_id in self._tasks and not self._tasks[gallery_id].done())
-                or (gallery_id in self._save_tasks and not self._save_tasks[gallery_id].done())
-            )
+            return self._is_active_unlocked(gallery_id)
 
     async def get_progress(self, gallery_id: int) -> DownloadProgressWithLock | None:
         """Get download progress for a specific gallery."""

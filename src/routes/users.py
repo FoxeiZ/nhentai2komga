@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from .._types.komga import ApiKeyDto, ApiKeyRequestDto, ChangePasswordRequestDto, UserDto
+from ..config import Config
 from ..utils.auth import (
     AuthUser,
     authenticate_password,
@@ -68,6 +69,11 @@ async def change_my_password(
     body: ChangePasswordRequestDto,
     user: Annotated[AuthUser, Depends(get_current_user)],
 ) -> Response:
+    if not Config.auth_enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="Enable AUTH_ENABLED=true and sign in with a user account to change your password",
+        )
     verified = await authenticate_password(user.id, body["currentPassword"])
     if verified is None:
         raise HTTPException(status_code=400, detail="Current password is incorrect")

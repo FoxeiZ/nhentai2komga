@@ -51,7 +51,7 @@ from ..utils.library_state import (
     list_read_progress,
 )
 from ..utils.logger import get_logger
-from ..utils.series_search import parse_series_search
+from ..utils.series_search import ParsedSeriesSearch, parse_series_search
 from ..utils.xml import LANGUAGE_ISO_MAP, ComicInfoDict
 
 if TYPE_CHECKING:
@@ -446,12 +446,65 @@ def _series_read_status(dto: SeriesDto) -> str:
     return "UNREAD"
 
 
+def _resolve_sort_params(sort: list[str] | None) -> tuple[str | None, tuple[str, bool] | None]:
+    """parse Komga/Spring sort params into (upstream_sort_type, (dto_field_key, reverse))"""
+    if not sort:
+        return None, None
+    upstream_sort: str | None = None
+    dto_sort: tuple[str, bool] | None = None
+    field_map = {
+        "metadata.titlesort": "title_sort",
+        "title": "title_sort",
+        "name": "name",
+        "createddate": "created",
+        "created": "created",
+        "lastmodifieddate": "last_modified",
+        "lastmodified": "last_modified",
+        "metadata.releasedate": "release_date",
+    }
+    for raw in sort:
+        for token in raw.split(";"):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            parts = [p.strip() for p in cleaned.split(",", maxsplit=1)]
+            key = parts[0].lower()
+            direction = parts[1].lower() if len(parts) > 1 else "asc"
+            reverse = direction == "desc"
+            if key in VALID_SORT_VALUES and upstream_sort is None:
+                upstream_sort = key
+            elif key in field_map and dto_sort is None:
+                dto_sort = (field_map[key], reverse)
+    return upstream_sort, dto_sort
+
+
+def _apply_dto_sort(dtos: list[SeriesDto], dto_sort: tuple[str, bool] | None) -> Sort:
+    if dto_sort is None:
+        return EMPTY_SORT
+    field_key, reverse = dto_sort
+
+    def _sort_key(dto: SeriesDto) -> str:
+        if field_key == "title_sort":
+            return dto["metadata"]["titleSort"].lower()
+        if field_key == "name":
+            return dto["name"].lower()
+        if field_key == "created":
+            return dto["created"] or ""
+        if field_key == "last_modified":
+            return dto["lastModified"] or ""
+        return dto["metadata"].get("releaseDate") or ""
+
+    dtos.sort(key=_sort_key, reverse=reverse)
+    return {"empty": False, "sorted": True, "unsorted": False}
+
+
 def _paginate_series_dtos(
     dtos: list[SeriesDto],
     *,
     page: int,
     size: int,
     unpaged: bool,
+    sort_meta: Sort = EMPTY_SORT,
 ) -> PageWrapperDto[SeriesDto]:
     total_elements = len(dtos)
     if unpaged:
@@ -477,8 +530,33 @@ def _paginate_series_dtos(
         totalElements=total_elements,
         totalPages=total_pages,
         pageable=_make_pageable(page, page_size, paged=not unpaged),
-        sort=EMPTY_SORT,
+        sort=sort_meta,
     )
+
+
+def _matches_any_of_branches(
+    dto: SeriesDto,
+    branches: list[ParsedSeriesSearch],
+    *,
+    requested_languages: list[str],
+) -> bool:
+    for branch in branches:
+        if branch.empty_read_status:
+            continue
+        if branch.read_statuses and _series_read_status(dto) not in branch.read_statuses:
+            continue
+        if _matches_offline_filters(
+            dto,
+            search=branch.search,
+            requested_languages=requested_languages,
+            language_codes=branch.languages,
+            genres=branch.genres,
+            tags=branch.tags,
+            authors=branch.authors,
+            publishers=[],
+        ):
+            return True
+    return False
 
 
 async def build_offline_series_page(
@@ -496,6 +574,8 @@ async def build_offline_series_page(
     include_cached_sqlite: bool = False,
     user_id: str = "default",
     read_statuses: set[str] | None = None,
+    any_of_branches: list[ParsedSeriesSearch] | None = None,
+    dto_sort: tuple[str, bool] | None = None,
 ) -> PageWrapperDto[SeriesDto]:
     cbz_files = await GalleryScanner.get_all_chapter_files()
     dtos: list[SeriesDto] = []
@@ -543,8 +623,15 @@ async def build_offline_series_page(
             apply_read_progress_to_series(dto, progress_map.get(dto["id"]))
         if read_statuses:
             dtos = [d for d in dtos if _series_read_status(d) in read_statuses]
+        if any_of_branches:
+            dtos = [
+                d
+                for d in dtos
+                if _matches_any_of_branches(d, any_of_branches, requested_languages=requested_languages or [])
+            ]
 
-    return _paginate_series_dtos(dtos, page=page, size=size, unpaged=unpaged)
+    sort_meta = _apply_dto_sort(dtos, dto_sort)
+    return _paginate_series_dtos(dtos, page=page, size=size, unpaged=unpaged, sort_meta=sort_meta)
 
 
 async def build_tracked_series_page(
@@ -918,28 +1005,39 @@ async def _query_series_page(
     library_id: list[str] | None = None,
     collection_id: str | None = None,
     page: int = 0,
+    size: int = 25,
+    unpaged: bool = False,
+    sort: list[str] | None = None,
     deleted: bool = False,
     genre: list[str] | None = None,
     tag: list[str] | None = None,
     author: list[str] | None = None,
     languages: list[str] | None = None,
     normalized_read_statuses: set[str] | None = None,
+    any_of_branches: list[ParsedSeriesSearch] | None = None,
 ) -> PageWrapperDto[SeriesDto]:
     if page < 0:
         raise HTTPException(status_code=400, detail="page must be >= 0")
+    if size < 1 or size > 200:
+        raise HTTPException(status_code=400, detail="size must be between 1 and 200")
 
     requested_languages: list[str] = []
     sort_type = "date"
     if library_id:
         requested_languages, sort_type = _parse_library_filters(library_id)
 
+    upstream_sort, dto_sort = _resolve_sort_params(sort)
+    if upstream_sort is not None:
+        sort_type = upstream_sort
+
     if deleted:
-        return _empty_series_page(page=page)
+        return _empty_series_page(page=page, size=size)
 
     if collection_id == OFFLINE_COLLECTION_ID:
         return await build_offline_series_page(
             page=page,
-            size=25,
+            size=size,
+            unpaged=unpaged,
             search=search,
             requested_languages=requested_languages,
             language_codes=languages,
@@ -948,23 +1046,47 @@ async def _query_series_page(
             authors=author,
             user_id=user_id,
             read_statuses=normalized_read_statuses,
+            any_of_branches=any_of_branches,
+            dto_sort=dto_sort,
         )
 
     if collection_id:
-        return _empty_series_page(page=page)
+        return _empty_series_page(page=page, size=size)
 
     if normalized_read_statuses and "UNREAD" not in normalized_read_statuses:
-        return await build_tracked_series_page(
+        tracked = await build_tracked_series_page(
             user_id=user_id,
             read_statuses=normalized_read_statuses,
             page=page,
-            size=25,
+            size=size,
+            unpaged=unpaged,
             search=search,
             requested_languages=requested_languages,
             genres=genre,
             tags=tag,
             authors=author,
         )
+        if dto_sort is not None or any_of_branches:
+            items = list(tracked["content"])
+            if any_of_branches:
+                items = [
+                    item
+                    for item in items
+                    if _matches_any_of_branches(item, any_of_branches, requested_languages=requested_languages)
+                ]
+            sort_meta = _apply_dto_sort(items, dto_sort)
+            return _paginate_series_dtos(items, page=page, size=size, unpaged=unpaged, sort_meta=sort_meta)
+        return tracked
+
+    if any_of_branches:
+        logger.warning("upstream search cannot express multi-branch anyOf; applying first branch only")
+        first = any_of_branches[0]
+        if not search and first.search:
+            search = first.search
+        genre = list(genre or []) + first.genres
+        tag = list(tag or []) + first.tags
+        author = list(author or []) + first.authors
+        languages = list(languages or []) + first.languages
 
     _client = NhentaiClientWithCache()
 
@@ -1019,7 +1141,8 @@ async def _query_series_page(
         logger.warning("upstream listing failed (%s), falling back to local CBZ and SQLite cache", exc)
         return await build_offline_series_page(
             page=page,
-            size=25,
+            size=size,
+            unpaged=unpaged,
             search=search,
             requested_languages=requested_languages,
             language_codes=languages,
@@ -1029,6 +1152,8 @@ async def _query_series_page(
             include_cached_sqlite=True,
             user_id=user_id,
             read_statuses=normalized_read_statuses,
+            any_of_branches=any_of_branches,
+            dto_sort=dto_sort,
         )
 
     list_items = page_data.get("result", [])
@@ -1051,8 +1176,20 @@ async def _query_series_page(
         if normalized_read_statuses:
             content = [item for item in content if _series_read_status(item) in normalized_read_statuses]
 
+    sort_meta = _apply_dto_sort(content, dto_sort)
+    if upstream_sort is not None and sort_meta == EMPTY_SORT:
+        sort_meta: Sort = {"empty": False, "sorted": True, "unsorted": False}
+
     raw_per_page = page_data.get("per_page")
-    page_size = raw_per_page if isinstance(raw_per_page, int) and raw_per_page > 0 else 25
+    upstream_page_size = raw_per_page if isinstance(raw_per_page, int) and raw_per_page > 0 else 25
+    if unpaged:
+        page_size = len(content) if content else size
+    elif size < len(content):
+        content = content[:size]
+        page_size = size
+    else:
+        page_size = upstream_page_size if size == 25 else size
+
     raw_num_pages = page_data.get("num_pages", 0)
     total_pages = max(raw_num_pages, 0)
     if not content and total_pages == 0:
@@ -1062,11 +1199,11 @@ async def _query_series_page(
         if isinstance(raw_total, int) and raw_total >= 0:
             total_elements = raw_total
         elif total_pages > 0:
-            total_elements = total_pages * page_size
+            total_elements = total_pages * upstream_page_size
         else:
-            total_elements = page * page_size + len(content)
+            total_elements = page * upstream_page_size + len(content)
             total_pages = page + 1
-    is_last = page + 1 >= total_pages if total_pages > 0 else True
+    is_last = True if unpaged else (page + 1 >= total_pages if total_pages > 0 else True)
 
     return PageWrapperDto[SeriesDto](
         content=content,
@@ -1078,8 +1215,8 @@ async def _query_series_page(
         size=page_size,
         totalElements=total_elements,
         totalPages=total_pages,
-        pageable=_make_pageable(page, page_size),
-        sort=EMPTY_SORT,
+        pageable=_make_pageable(page, page_size, paged=not unpaged),
+        sort=sort_meta,
     )
 
 
@@ -1090,6 +1227,8 @@ async def get_series(
     library_id: Annotated[list[str] | None, Query()] = None,
     collection_id: Annotated[str | None, Query()] = None,
     page: int = 0,
+    size: int = 25,
+    unpaged: bool = False,
     deleted: bool = False,
     sort: Annotated[list[str] | None, Query()] = None,
     genre: Annotated[list[str] | None, Query()] = None,
@@ -1116,6 +1255,9 @@ async def get_series(
         library_id=library_id,
         collection_id=collection_id,
         page=page,
+        size=size,
+        unpaged=unpaged,
+        sort=sort,
         deleted=deleted,
         genre=genre,
         tag=tag,
@@ -1143,12 +1285,16 @@ async def post_series_list(
         library_id=parsed.library_ids or None,
         collection_id=parsed.collection_id,
         page=page,
+        size=size,
+        unpaged=unpaged,
+        sort=sort,
         deleted=parsed.deleted,
         genre=parsed.genres or None,
         tag=parsed.tags or None,
         author=parsed.authors or None,
         languages=parsed.languages or None,
         normalized_read_statuses=parsed.read_statuses,
+        any_of_branches=parsed.any_of_branches or None,
     )
 
 
@@ -1905,33 +2051,34 @@ async def refresh_series_metadata(series_id: str):
     gallery_id = int(series_id)
 
     pool = DownloadPool()
-    if await pool.is_active(gallery_id):
-        raise HTTPException(status_code=409, detail="Cannot refresh metadata while download/save is active")
+    async with pool.reserve(gallery_id) as reserved:
+        if not reserved:
+            raise HTTPException(status_code=409, detail="Cannot refresh metadata while download/save is active")
 
-    _client = NhentaiClientWithCache()
-    gallery = await _client.get_gallery(gallery_id, bypass_cache=True)
-    if not gallery:
-        raise HTTPException(status_code=404, detail="Series not found")
+        _client = NhentaiClientWithCache()
+        gallery = await _client.get_gallery(gallery_id, bypass_cache=True)
+        if not gallery:
+            raise HTTPException(status_code=404, detail="Series not found")
 
-    cbz_updated = False
-    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if cbz_file is not None:
-        try:
-            await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, gallery, cbz_file._info_file)
-            cbz_file.invalidate_info_cache()
-            await cbz_file.get_info()
-            cbz_updated = True
-        except Exception as e:
-            logger.error("failed to rewrite ComicInfo.xml for gallery %d: %s", gallery_id, e)
-            raise HTTPException(status_code=500, detail=f"Failed to update local CBZ metadata: {e}") from e
+        cbz_updated = False
+        cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+        if cbz_file is not None:
+            try:
+                await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, gallery, cbz_file._info_file)
+                cbz_file.invalidate_info_cache()
+                await cbz_file.get_info()
+                cbz_updated = True
+            except Exception as e:
+                logger.error("failed to rewrite ComicInfo.xml for gallery %d: %s", gallery_id, e)
+                raise HTTPException(status_code=500, detail=f"Failed to update local CBZ metadata: {e}") from e
 
-    return {
-        "status": "refreshed",
-        "seriesId": series_id,
-        "tagsCount": len(gallery.get("tags", [])),
-        "cbzUpdated": cbz_updated,
-        "series": gallery_to_series_dto(gallery),
-    }
+        return {
+            "status": "refreshed",
+            "seriesId": series_id,
+            "tagsCount": len(gallery.get("tags", [])),
+            "cbzUpdated": cbz_updated,
+            "series": gallery_to_series_dto(gallery),
+        }
 
 
 @router.get("/{series_id}/suggestions")

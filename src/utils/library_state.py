@@ -211,13 +211,55 @@ async def set_readlist_tachiyomi_progress(
 ) -> None:
     normalized = [_normalize_progress_book_id(bid) for bid in book_ids]
     clamped = max(0, min(last_book_read, len(normalized)))
-    for idx, bid in enumerate(normalized):
-        if not bid.isdigit():
-            continue
-        if idx < clamped:
-            await set_read_progress(bid, user_id=user_id, completed=True)
-        else:
-            await delete_read_progress(bid, user_id=user_id)
+    read_ids = list(dict.fromkeys(bid for idx, bid in enumerate(normalized) if idx < clamped and bid.isdigit()))
+    read_set = set(read_ids)
+    unread_ids = list(
+        dict.fromkeys(
+            bid for idx, bid in enumerate(normalized) if idx >= clamped and bid.isdigit() and bid not in read_set
+        )
+    )
+    if not read_ids and not unread_ids:
+        return
+
+    now_iso = _now_iso()
+    db = DatabaseManager()
+    async with db.session_scope() as session:
+        if unread_ids:
+            await session.exec(
+                delete(BookReadProgress).where(
+                    BookReadProgress.user_id == user_id,  # type: ignore[arg-type]
+                    BookReadProgress.book_id.in_(unread_ids),  # type: ignore[arg-type]
+                )
+            )
+        if read_ids:
+            existing_rows = (
+                await session.exec(
+                    select(BookReadProgress).where(
+                        BookReadProgress.user_id == user_id,
+                        BookReadProgress.book_id.in_(read_ids),  # type: ignore[arg-type]
+                    )
+                )
+            ).all()
+            existing_by_id = {row.book_id: row for row in existing_rows}
+            for bid in read_ids:
+                row = existing_by_id.get(bid)
+                if row is not None:
+                    row.page = max(1, row.page)
+                    row.completed = True
+                    row.read_date = now_iso
+                    row.last_modified = now_iso
+                else:
+                    session.add(
+                        BookReadProgress(
+                            user_id=user_id,
+                            book_id=bid,
+                            page=1,
+                            completed=True,
+                            read_date=now_iso,
+                            created=now_iso,
+                            last_modified=now_iso,
+                        )
+                    )
 
 
 def _dedupe_book_ids(book_ids: Sequence[str]) -> list[str]:
