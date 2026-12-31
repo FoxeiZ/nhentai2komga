@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.2
+// @version      0.1.3
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -573,6 +573,8 @@
     let row = null;
     let pollTimer = null;
     let canDelete = false;
+    let komgaEnabled = false;
+    let komgaLookupRequested = false;
     let lastEntry = null;
     let destroyed = false;
     let fetchStarted = false;
@@ -670,6 +672,21 @@
         openLink.rel = "noreferrer";
         openLink.textContent = fs === "converted" ? "Open in n2k" : "Downloaded";
         row.appendChild(openLink);
+
+        const komgaUrl = normalizeServerUrl(entry.komgaUrl);
+        if (komgaUrl) {
+          const komgaLink = document.createElement("a");
+          komgaLink.className = "n2k-btn n2k-btn-secondary";
+          komgaLink.href = komgaUrl;
+          komgaLink.target = "_blank";
+          komgaLink.rel = "noreferrer";
+          komgaLink.textContent = "Open in Komga";
+          row.appendChild(komgaLink);
+        } else if (komgaEnabled && !komgaLookupRequested) {
+          komgaLookupRequested = true;
+          resolveKomgaUrl();
+        }
+
         row.appendChild(makeDetailButton("Refresh metadata", "n2k-btn n2k-btn-secondary", () => runAction("refresh")));
         if (canDelete) {
           row.appendChild(makeDetailButton("Redownload", "n2k-btn n2k-btn-secondary", () => runAction("redownload")));
@@ -703,6 +720,19 @@
       }
     }
 
+    async function resolveKomgaUrl() {
+      try {
+        const res = await gmRequest("GET", `/api/v1/series/${galleryId}/komga-url`);
+        if (destroyed || !lastEntry) return;
+        if (lastEntry.fileStatus !== "converted" && lastEntry.fileStatus !== "completed") return;
+        const validUrl = normalizeServerUrl(res.data?.url);
+        if (!validUrl) return;
+        renderRow({ ...lastEntry, komgaUrl: validUrl });
+      } catch (_) {
+        // leave button hidden when standalone komga lookup is unavailable
+      }
+    }
+
     async function fetchInitialStatus() {
       if (destroyed || !row) return;
       row.textContent = "";
@@ -719,6 +749,8 @@
         if (destroyed) return;
         const perms = new Set(res.data?.permissions || []);
         canDelete = perms.has("DELETE") || perms.has("ADMIN");
+        komgaEnabled = Boolean(res.data?.komgaEnabled);
+        komgaLookupRequested = false;
         const entry = res.data?.statuses?.[String(galleryId)] || {
           fileStatus: "not_found",
           downloadStatus: null,
@@ -726,6 +758,7 @@
           failed: 0,
           total: null,
           progress: 0,
+          komgaUrl: null,
         };
         renderRow(entry);
         if (isActive(entry.downloadStatus)) {

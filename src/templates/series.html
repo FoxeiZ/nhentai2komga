@@ -113,13 +113,18 @@
     margin-top: 20px;
     flex-wrap: wrap;
   }
-  button {
+  button,
+  .btn-link {
     padding: 10px 20px;
     font-size: 1rem;
     border-radius: 4px;
     border: none;
     cursor: pointer;
     font-weight: bold;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
   .btn-primary {
     background-color: var(--accent-color);
@@ -183,6 +188,7 @@
     <button id="btn-download" class="btn-primary" onclick="performAction('download')" style="display:none;">Download</button>
     <button id="btn-delete" class="btn-danger" onclick="performAction('delete')" style="display:none;">Delete</button>
     <button id="btn-redownload" class="btn-primary" onclick="performAction('redownload')" style="display:none; background-color: gray;">Redownload</button>
+    <a id="btn-komga" class="btn-primary btn-link" target="_blank" rel="noreferrer" style="display:none; background-color: #1565c0;">Open in Komga</a>
     <button id="btn-refresh" class="btn-primary" onclick="performAction('refresh')" style="background-color: #2e7d32;">Refresh Metadata</button>
   </div>
 </div>
@@ -191,6 +197,17 @@
   const seriesId = __SAFE_SERIES_ID_JS__;
   let pollTimer = null;
   let lastStatus = null;
+
+  function normalizeHttpUrl(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed.href;
+    } catch (_) {
+      return null;
+    }
+  }
 
   function isActiveStatus(status) {
     return status === "downloading" || status === "pending";
@@ -233,6 +250,16 @@
       const btnDownload = document.getElementById("btn-download");
       const btnDelete = document.getElementById("btn-delete");
       const btnRedownload = document.getElementById("btn-redownload");
+      const btnKomga = document.getElementById("btn-komga");
+      const komgaUrl = data.status === "completed" ? normalizeHttpUrl(data.komgaUrl) : null;
+
+      if (komgaUrl) {
+        btnKomga.href = komgaUrl;
+        btnKomga.style.display = "inline-flex";
+      } else {
+        btnKomga.removeAttribute("href");
+        btnKomga.style.display = "none";
+      }
 
       if (data.status === "completed") {
         btnDownload.style.display = "none";

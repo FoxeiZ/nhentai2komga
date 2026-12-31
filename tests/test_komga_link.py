@@ -12,6 +12,7 @@ import pytest
 from src.client.nhentai import NhentaiClientWithCache
 from src.config import Config
 from src.manga import GalleryScanner
+from src.routes.series import render_html_page
 from src.utils.komga_link import KomgaLinkResolver
 
 if TYPE_CHECKING:
@@ -226,3 +227,18 @@ async def test_resolver_close_all_closes_owned_client() -> None:
     assert http_client.is_closed is False
     await KomgaLinkResolver.close_all()
     assert http_client.is_closed is True
+
+
+def test_series_html_renders_komga_button_guarded_by_completed_status() -> None:
+    fake_gallery = {
+        "id": 987656,
+        "title": {"english": "Komga Html", "japanese": "", "pretty": "Komga Html"},
+        "tags": [],
+        "num_pages": 1,
+        "upload_date": 123456789,
+    }
+    html = render_html_page(fake_gallery, "987656")  # type: ignore[arg-type]
+    assert 'id="btn-komga"' in html
+    assert "function normalizeHttpUrl(raw)" in html
+    assert 'data.status === "completed" ? normalizeHttpUrl(data.komgaUrl) : null' in html
+    assert "Open in Komga" in html
