@@ -13,8 +13,6 @@ from .._types.komga import (
     TachiyomiReadProgressDto,
     TachiyomiReadProgressUpdateDto,
 )
-from ..client.nhentai import NhentaiClientWithCache
-from ..manga import GalleryScanner
 from ..utils.auth import get_current_user_id
 from ..utils.library_state import (
     create_readlist,
@@ -26,54 +24,13 @@ from ..utils.library_state import (
     set_readlist_tachiyomi_progress,
     update_readlist,
 )
-from .series import (
-    EMPTY_SORT,
-    MediaStatus,
-    _get_local_cbz_book_metrics,
-    _make_pageable,
-    _read_cbz_info_safe,
-    cbz_to_book_dto,
-    gallery_to_book_dto,
-)
+from ._common import paginate_items
+from .series_dto import MediaStatus, build_single_book_dto
 
 router = APIRouter(
     prefix="/readlists",
     tags=["readlists"],
 )
-
-
-def _paginate_items[T](
-    items: list[T],
-    *,
-    page: int,
-    size: int,
-    unpaged: bool,
-) -> PageWrapperDto[T]:
-    total_elements = len(items)
-    if unpaged:
-        page_size = total_elements if total_elements > 0 else size
-        page_items = items
-        total_pages = 1 if total_elements > 0 else 0
-        is_last = True
-    else:
-        page_size = size
-        start = page * page_size
-        page_items = items[start : start + page_size]
-        total_pages = (total_elements + page_size - 1) // page_size if total_elements > 0 else 0
-        is_last = page + 1 >= total_pages if total_pages > 0 else True
-    return PageWrapperDto[T](
-        content=page_items,
-        empty=len(page_items) == 0,
-        first=page == 0,
-        last=is_last,
-        number=page,
-        numberOfElements=len(page_items),
-        size=page_size,
-        totalElements=total_elements,
-        totalPages=total_pages,
-        pageable=_make_pageable(page, page_size, paged=not unpaged),
-        sort=EMPTY_SORT,
-    )
 
 
 def _gallery_id_from_book_id(book_id: str) -> int | None:
@@ -90,7 +47,7 @@ async def get_readlists(
     unpaged: bool = False,
 ) -> PageWrapperDto[ReadListDto]:
     items = await list_readlists(search=search, user_id=user_id)
-    return _paginate_items(items, page=page, size=size, unpaged=unpaged)
+    return paginate_items(items, page=page, size=size, unpaged=unpaged)
 
 
 @router.post("", response_model=ReadListDto)
@@ -167,39 +124,20 @@ async def get_readlist_books(
     if rl is None:
         raise HTTPException(status_code=404, detail="Readlist not found")
 
-    nh_client = NhentaiClientWithCache()
     books: list[BookDto] = []
     normalized_ids: list[str] = []
     for raw_book_id in rl["bookIds"]:
         gid = _gallery_id_from_book_id(raw_book_id)
         if gid is None:
             continue
-        cbz_file = await GalleryScanner.get_chapter_file(gid)
-        gallery = await nh_client.get_gallery(gid)
-        if not gallery and cbz_file is None:
+        book_dto = await build_single_book_dto(
+            gid,
+            media_status=MediaStatus.READY,
+            user_id=user_id,
+            include_progress=False,
+        )
+        if book_dto is None:
             continue
-        if not gallery and cbz_file is not None:
-            info = await _read_cbz_info_safe(cbz_file)
-            size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
-            book_dto = cbz_to_book_dto(
-                cbz_file,
-                info,
-                media_status=MediaStatus.READY,
-                size_bytes=size_bytes,
-                size_str=size_str,
-                file_mtime_iso=file_mtime_iso,
-                pages_count=pages_count,
-            )
-        else:
-            assert gallery is not None
-            book_dto = gallery_to_book_dto(gallery, MediaStatus.READY)
-            if cbz_file is not None:
-                size_bytes, size_str, file_mtime_iso, pages_count = await _get_local_cbz_book_metrics(cbz_file)
-                book_dto["sizeBytes"] = size_bytes
-                book_dto["size"] = size_str
-                book_dto["fileLastModified"] = file_mtime_iso
-                if pages_count > 0:
-                    book_dto["media"]["pagesCount"] = pages_count
         books.append(book_dto)
         normalized_ids.append(book_dto["id"])
 
@@ -210,7 +148,7 @@ async def get_readlist_books(
             if rp is not None:
                 book_dto["readProgress"] = rp
 
-    return _paginate_items(books, page=page, size=size, unpaged=unpaged)
+    return paginate_items(books, page=page, size=size, unpaged=unpaged)
 
 
 @router.get("/{readlist_id}/read-progress/tachiyomi", response_model=TachiyomiReadProgressDto)

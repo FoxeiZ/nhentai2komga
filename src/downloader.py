@@ -103,8 +103,6 @@ class DownloadProgressWithLock:
         async with self._lock:
             yield self._progress
 
-    # which one is better? both are fine i guess
-
     async def __aenter__(self):
         await self._lock.acquire()
         return self._progress

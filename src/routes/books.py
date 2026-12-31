@@ -9,7 +9,8 @@ from ..manga import GalleryScanner, format_bytes
 from ..utils.auth import get_current_user_id
 from ..utils.library_state import delete_read_progress, set_read_progress
 from ..utils.logger import get_logger
-from .series import MediaStatus, build_single_book_dto
+from ._common import resolve_total_pages as _resolve_total_pages
+from .series_dto import MediaStatus, build_single_book_dto
 
 logger = get_logger(__name__)
 
@@ -149,26 +150,6 @@ async def get_book_page(
 
     stream = _client.get_page_image_cache(page_number, str(gallery_id), page_path)
     return StreamingResponse(stream, media_type=mime)
-
-
-async def _resolve_total_pages(gallery_id: int) -> int | None:
-    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if cbz_file is not None:
-        try:
-            manifest = await cbz_file.get_page_manifest()
-            if manifest:
-                return len(manifest)
-        except Exception as exc:
-            logger.debug("failed to read local CBZ page count for gallery %d: %s", gallery_id, exc)
-    gallery = await NhentaiClientWithCache().get_gallery(gallery_id)
-    if gallery:
-        pages = gallery.get("pages", [])
-        if pages:
-            return len(pages)
-        num_pages = gallery.get("num_pages")
-        if num_pages and num_pages > 0:
-            return num_pages
-    return None
 
 
 @router.patch("/{book_id}/read-progress", status_code=204)

@@ -5,14 +5,13 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from .._types.komga import TachiyomiReadProgressUpdateV2Dto, TachiyomiReadProgressV2Dto
-from ..client.nhentai import NhentaiClientWithCache
-from ..manga import GalleryScanner
 from ..utils.auth import get_current_user_id
 from ..utils.library_state import (
     delete_read_progress,
     get_series_tachiyomi_progress,
     set_read_progress,
 )
+from ._common import resolve_total_pages as _resolve_total_pages
 
 router = APIRouter(
     prefix="/series",
@@ -24,23 +23,6 @@ def _parse_series_id(series_id: str) -> int:
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
     return int(series_id)
-
-
-async def _resolve_total_pages(gallery_id: int) -> int | None:
-    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if cbz_file is not None:
-        manifest = await cbz_file.get_page_manifest()
-        if manifest:
-            return len(manifest)
-    gallery = await NhentaiClientWithCache().get_gallery(gallery_id)
-    if gallery:
-        pages = gallery.get("pages", [])
-        if pages:
-            return len(pages)
-        num_pages = gallery.get("num_pages")
-        if num_pages and num_pages > 0:
-            return num_pages
-    return None
 
 
 @router.get("/{series_id}/read-progress/tachiyomi", response_model=TachiyomiReadProgressV2Dto)
