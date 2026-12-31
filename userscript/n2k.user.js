@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.3
+// @version      0.1.4
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -30,7 +30,6 @@
     missing: { text: "Partial", color: "" },
     in_diff_lang: { text: "In diff lang", color: "var(--info)" },
     available: { text: "Available", color: "var(--success)" },
-    fuzzy: { text: "Maybe available", color: "var(--warning)" },
   };
 
   GM_addStyle(`

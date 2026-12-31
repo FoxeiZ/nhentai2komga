@@ -387,3 +387,26 @@ async def test_exact_status_marks_duplicate_normalized_sibling_available() -> No
 def test_file_status_enum_removes_fuzzy_member() -> None:
     assert not hasattr(FileStatus, "MAYBE_AVALIABLE")
     assert "fuzzy" not in {member.value for member in FileStatus}
+
+
+def test_xml_seriesgroup_excludes_original_parody() -> None:
+    gallery = make_test_gallery(940301, title="Original Parody Test", language="english")
+    gallery["tags"] = [
+        {"id": 1, "type": "language", "name": "english", "slug": "english", "url": "", "count": 1},
+        {"id": 2, "type": "parody", "name": "original", "slug": "original", "url": "", "count": 1},
+    ]
+    writer = XMLIOWriter()
+    writer.from_gallery_info(gallery, folder="orig-test")  # type: ignore[arg-type]
+    parsed = ComicInfoXML.from_string(writer.to_string()).to_dict()
+    assert parsed["series_group"] == []
+
+    mixed = make_test_gallery(940302, title="Mixed Parody Test", language="english")
+    mixed["tags"] = [
+        {"id": 1, "type": "language", "name": "english", "slug": "english", "url": "", "count": 1},
+        {"id": 2, "type": "parody", "name": "Original", "slug": "original", "url": "", "count": 1},
+        {"id": 3, "type": "parody", "name": "touhou project", "slug": "touhou-project", "url": "", "count": 1},
+    ]
+    mixed_writer = XMLIOWriter()
+    mixed_writer.from_gallery_info(mixed, folder="mixed-test")  # type: ignore[arg-type]
+    mixed_parsed = ComicInfoXML.from_string(mixed_writer.to_string()).to_dict()
+    assert mixed_parsed["series_group"] == ["touhou project"]

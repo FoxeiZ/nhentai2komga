@@ -159,7 +159,9 @@ class XMLWriter:
         self.add_element("Writer", ", ".join(writers))
         self.add_element("Translator", gallery_info.get("scanlator", ""))
         self.add_element("Tags", ", ".join(tags))
-        self.add_element("SeriesGroup", ", ".join(parodies))
+        # omit generic "original" so Komga does not group unrelated works into one collection
+        series_groups = [p for p in parodies if p.strip().lower() != "original"]
+        self.add_element("SeriesGroup", ", ".join(series_groups))
         # canonical Komga mapping: categories -> Genre, characters -> Characters without synthetic markers
         self.add_element("Genre", ", ".join(categories))
         self.add_element("Characters", ", ".join(characters))
