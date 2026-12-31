@@ -78,7 +78,8 @@ async def test_resolver_matches_by_link_path_and_unique_title() -> None:
         calls += 1
         seen_headers.append(request.headers.get("X-API-Key"))
         body = json.loads(request.content.decode("utf-8"))
-        q = body["fullTextSearch"]
+        q = body.get("fullTextSearch")
+        title_cond = body.get("condition", {}).get("title", {}).get("value")
         if request.url.path == "/api/v1/books/list":
             if q == "699968":
                 return httpx.Response(
@@ -106,8 +107,23 @@ async def test_resolver_matches_by_link_path_and_unique_title() -> None:
                         ]
                     },
                 )
+            if title_cond == "Book Condition Title":
+                return httpx.Response(
+                    200,
+                    json={
+                        "content": [
+                            {
+                                "seriesId": "SER_COND",
+                                "url": "/lib/english/sample/699972.cbz",
+                                "metadata": {
+                                    "links": [{"label": "nhentai.net", "url": "https://nhentai.net/g/699972"}]
+                                },
+                            }
+                        ]
+                    },
+                )
             return httpx.Response(200, json={"content": []})
-        if request.url.path == "/api/v1/series/list" and q == "Unique Title":
+        if request.url.path == "/api/v1/series/list" and title_cond == "Unique Title":
             return httpx.Response(
                 200,
                 json={"content": [{"id": "SER_TITLE", "name": "Unique Title", "metadata": {"title": "Unique Title"}}]},
@@ -127,6 +143,9 @@ async def test_resolver_matches_by_link_path_and_unique_title() -> None:
 
         path_url = await resolver.resolve_series_url(699969, file_path=Path("/galleries/699969.cbz"))
         assert path_url == "https://komga.example.com/series/SER_PATH"
+
+        cond_url = await resolver.resolve_series_url(699972, title="Book Condition Title")
+        assert cond_url == "https://komga.example.com/series/SER_COND"
 
         title_url = await resolver.resolve_series_url(699970, title="Unique Title")
         assert title_url == "https://komga.example.com/series/SER_TITLE"

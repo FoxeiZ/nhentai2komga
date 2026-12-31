@@ -116,15 +116,15 @@ class KomgaLinkResolver:
         ttl = float(Config.komga_cache_ttl_seconds) if url is not None else _MISS_TTL_SECONDS
         self._cache[gallery_id] = (url, time.monotonic() + ttl)
 
-    async def _post_search(self, internal_url: str, path: str, query: str) -> list[dict[str, Any]]:
+    async def _post_search(self, internal_url: str, path: str, body: dict[str, Any]) -> list[dict[str, Any]]:
         url = f"{internal_url}{path}?page=0&size={_SEARCH_PAGE_SIZE}"
         client = self._get_client()
-        # komga 1.20 returns an empty 200 response when reusing a SESSION cookie on API-key POSTs
+        # komga 1.20+ returns an empty 200 response when reusing a SESSION cookie on API-key POSTs
         client.cookies.clear()
         response = await client.post(
             url,
             headers=self._headers(),
-            json={"fullTextSearch": query},
+            json=body,
         )
         if response.status_code != 200:
             logger.warning("komga lookup %s returned HTTP %s", path, response.status_code)
@@ -140,15 +140,8 @@ class KomgaLinkResolver:
             return []
         return [cast("dict[str, Any]", item) for item in cast("list[object]", content) if isinstance(item, dict)]
 
-    async def _lookup_series_id(
-        self,
-        internal_url: str,
-        gallery_id: int,
-        *,
-        title: str | None,
-        cbz_name: str | None,
-    ) -> str | None:
-        books = await self._post_search(internal_url, "/api/v1/books/list", str(gallery_id))
+    @staticmethod
+    def _match_book_series_id(books: list[dict[str, Any]], gallery_id: int, cbz_name: str | None) -> str | None:
         for book in books:
             raw_meta: object = book.get("metadata")
             links: object = cast("dict[str, object]", raw_meta).get("links") if isinstance(raw_meta, dict) else None
@@ -159,15 +152,38 @@ class KomgaLinkResolver:
             series_id = book.get("seriesId")
             if isinstance(series_id, str) and series_id and _path_matches_cbz(book.get("url"), gallery_id, cbz_name):
                 return series_id
+        return None
 
-        if not title:
+    async def _lookup_series_id(
+        self,
+        internal_url: str,
+        gallery_id: int,
+        *,
+        title: str | None,
+        cbz_name: str | None,
+    ) -> str | None:
+        normalized_target = _normalize_title(title) if title else ""
+        if title and normalized_target:
+            # komga fullTextSearch may skip numeric CBZ names/links; SQL title match is exact and Lucene-free
+            title_body: dict[str, Any] = {"condition": {"title": {"operator": "contains", "value": title}}}
+            books_by_title = await self._post_search(internal_url, "/api/v1/books/list", title_body)
+            matched = self._match_book_series_id(books_by_title, gallery_id, cbz_name)
+            if matched is not None:
+                return matched
+
+        books_by_id = await self._post_search(internal_url, "/api/v1/books/list", {"fullTextSearch": str(gallery_id)})
+        matched = self._match_book_series_id(books_by_id, gallery_id, cbz_name)
+        if matched is not None:
+            return matched
+
+        if not title or not normalized_target:
             return None
 
-        normalized_target = _normalize_title(title)
-        if not normalized_target:
-            return None
-
-        series_items = await self._post_search(internal_url, "/api/v1/series/list", title)
+        series_items = await self._post_search(
+            internal_url,
+            "/api/v1/series/list",
+            {"condition": {"title": {"operator": "contains", "value": title}}},
+        )
         for series in series_items:
             raw_meta = series.get("metadata")
             links = cast("dict[str, object]", raw_meta).get("links") if isinstance(raw_meta, dict) else None
