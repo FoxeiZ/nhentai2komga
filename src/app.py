@@ -15,6 +15,7 @@ from .manga import AutoDiscard
 from .routes import include_all_routes
 from .routes.admin_page import render_admin_page
 from .utils.auth import AuthUser, ensure_bootstrap_admin, get_current_user
+from .utils.komga_link import KomgaLinkResolver
 from .utils.logger import configure_uvicorn_logging
 from .utils.maintenance import MaintenanceScheduler
 
@@ -33,6 +34,7 @@ async def lifespan(app: FastAPI):
         await scheduler.stop()
         await DownloadPool().shutdown(wait=True)
         await AutoDiscard.shutdown_all()
+        await KomgaLinkResolver.close_all()
         await NhentaiClient.close_all()
         await db.close()
 

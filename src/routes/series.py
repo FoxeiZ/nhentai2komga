@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 
 from .._types.komga import (
     BookDto,
@@ -31,6 +31,7 @@ from ..manga import (
 )
 from ..utils.auth import AuthUser, get_current_user, get_current_user_id, require_permission
 from ..utils.cache import MetadataCacheManager
+from ..utils.komga_link import KomgaLinkResolver
 from ..utils.library_state import (
     apply_read_progress_to_series,
     get_read_progress,
@@ -736,11 +737,33 @@ class BatchStatusEntryDto(TypedDict):
     failed: int
     total: int | None
     progress: float
+    komgaUrl: str | None
 
 
 class BatchStatusResponseDto(TypedDict):
     permissions: list[str]
+    komgaEnabled: bool
     statuses: dict[str, BatchStatusEntryDto]
+
+
+class KomgaUrlResponseDto(TypedDict):
+    enabled: bool
+    url: str | None
+
+
+async def _resolve_komga_url_for_local(gallery_id: int) -> str | None:
+    if not Config.komga_enabled:
+        return None
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if cbz_file is None:
+        return None
+    info = await _read_cbz_info_safe(cbz_file)
+    title = info.get("series") or info.get("title") or None
+    return await KomgaLinkResolver.get_instance().resolve_series_url(
+        gallery_id,
+        title=title,
+        file_path=cbz_file.path,
+    )
 
 
 @router.post("/status", response_model=BatchStatusResponseDto)
@@ -754,6 +777,8 @@ async def post_series_status(
         raise HTTPException(status_code=400, detail=f"Too many items (max {_MAX_BATCH_STATUS_ITEMS})")
 
     pool = DownloadPool()
+    resolver = KomgaLinkResolver.get_instance()
+    komga_enabled = Config.komga_enabled
     statuses: dict[str, BatchStatusEntryDto] = {}
     for item in items:
         gallery_id = item["id"]
@@ -792,6 +817,12 @@ async def post_series_status(
                 total = p.total_images
                 progress = p.progress_percentage
 
+        komga_url = (
+            resolver.get_cached_series_url(gallery_id)
+            if komga_enabled and file_status_value in (FileStatus.CONVERTED.value, FileStatus.COMPLETED.value)
+            else None
+        )
+
         statuses[str(gallery_id)] = {
             "fileStatus": file_status_value,
             "downloadStatus": download_status,
@@ -799,10 +830,12 @@ async def post_series_status(
             "failed": failed,
             "total": total,
             "progress": progress,
+            "komgaUrl": komga_url,
         }
 
     return {
         "permissions": sorted(perm.value for perm in user.permissions),
+        "komgaEnabled": komga_enabled,
         "statuses": statuses,
     }
 
@@ -943,6 +976,26 @@ async def get_series_books(
     )
 
 
+@router.get("/{series_id}/komga-url", response_model=KomgaUrlResponseDto)
+async def get_series_komga_url(series_id: str) -> KomgaUrlResponseDto:
+    if not series_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid series ID")
+    if not Config.komga_enabled:
+        return {"enabled": False, "url": None}
+    url = await _resolve_komga_url_for_local(int(series_id))
+    return {"enabled": True, "url": url}
+
+
+@router.get("/{series_id}/open-komga", response_class=RedirectResponse)
+async def open_series_in_komga(series_id: str) -> RedirectResponse:
+    if not series_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid series ID")
+    url = await _resolve_komga_url_for_local(int(series_id))
+    if not url:
+        raise HTTPException(status_code=404, detail="Series not found in standalone Komga")
+    return RedirectResponse(url=url, status_code=302)
+
+
 @router.get("/{series_id}/download-status")
 async def get_download_status(series_id: str):
     if not series_id.isdigit():
@@ -960,6 +1013,7 @@ async def get_download_status(series_id: str):
                 "failed": p.failed_images,
                 "total": p.total_images,
                 "progress": p.progress_percentage,
+                "komgaUrl": None,
             }
 
     _client = NhentaiClientWithCache()
@@ -974,12 +1028,14 @@ async def get_download_status(series_id: str):
     total_pages = len(gallery.get("pages", []))
 
     if file_status in (FileStatus.CONVERTED, FileStatus.COMPLETED):
+        komga_url = await _resolve_komga_url_for_local(gallery_id)
         return {
             "status": "completed",
             "downloaded": total_pages,
             "failed": 0,
             "total": total_pages,
             "progress": 100.0,
+            "komgaUrl": komga_url,
         }
     elif file_status == FileStatus.MISSING:
         raw_title = (
@@ -1004,6 +1060,7 @@ async def get_download_status(series_id: str):
             "failed": 0,
             "total": total_pages,
             "progress": (downloaded / total_pages * 100.0) if total_pages > 0 else 0.0,
+            "komgaUrl": None,
         }
     else:
         return {
@@ -1012,6 +1069,7 @@ async def get_download_status(series_id: str):
             "failed": 0,
             "total": total_pages,
             "progress": 0.0,
+            "komgaUrl": None,
         }
 
 
@@ -1105,6 +1163,7 @@ async def delete_series(series_id: str):
         logger.error("failed to delete cache directory: %s", e)
 
     GalleryScanner.clear_gallery_dirs()
+    KomgaLinkResolver.get_instance().invalidate(gallery_id)
     return {"message": "deleted"}
 
 

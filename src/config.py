@@ -55,6 +55,10 @@ class ConfigSingleton(Singleton):
             "METADATA_REFRESH_MAX_AGE_SECONDS": 604800,
             "API_KEY": None,
             "AUTH_ENABLED": False,
+            "KOMGA_INTERNAL_URL": None,
+            "KOMGA_PUBLIC_URL": None,
+            "KOMGA_API_KEY": None,
+            "KOMGA_CACHE_TTL_SECONDS": 3600,
         }
 
         load_dotenv()
@@ -210,6 +214,51 @@ class ConfigSingleton(Singleton):
     def auth_enabled(self) -> bool:
         """whether SQLite-backed user authentication is enforced"""
         return bool(self._config.get("AUTH_ENABLED", False))
+
+    @staticmethod
+    def _normalize_http_url(raw: str | None) -> str | None:
+        if not raw:
+            return None
+        from urllib.parse import urlsplit  # noqa: PLC0415
+
+        cleaned = raw.strip().rstrip("/")
+        if not cleaned:
+            return None
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        return cleaned
+
+    @property
+    def komga_internal_url(self) -> str | None:
+        """base URL used by n2k to query standalone Komga server-side"""
+        return self._normalize_http_url(self._config.get("KOMGA_INTERNAL_URL"))
+
+    @property
+    def komga_public_url(self) -> str | None:
+        """base URL used in browser links pointing to standalone Komga"""
+        raw_public = self._config.get("KOMGA_PUBLIC_URL")
+        if raw_public:
+            return self._normalize_http_url(raw_public)
+        return self.komga_internal_url
+
+    @property
+    def komga_api_key(self) -> str | None:
+        """API key sent as X-API-Key to standalone Komga"""
+        raw = self._config.get("KOMGA_API_KEY")
+        if not raw:
+            return None
+        cleaned = str(raw).strip()
+        return cleaned or None
+
+    @property
+    def komga_cache_ttl_seconds(self) -> int:
+        return max(60, int(self._config.get("KOMGA_CACHE_TTL_SECONDS", 3600)))
+
+    @property
+    def komga_enabled(self) -> bool:
+        """whether standalone Komga deep-link lookup is configured"""
+        return bool(self.komga_internal_url and self.komga_public_url)
 
 
 Config = ConfigSingleton.get_instance()
