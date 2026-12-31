@@ -16,6 +16,7 @@ from src.manga import (
     CbzPage,
     GalleryCbzFile,
     GalleryScanner,
+    _check_file_status,
     _GalleryScanner,
     check_file_status,
     make_gallery_path,
@@ -281,3 +282,108 @@ async def test_cbz05_extract_sets_info_and_invalidates_stale_cache() -> None:
     refreshed = GalleryCbzFile(cbz_path)
     refreshed_info = await refreshed.get_info()
     assert refreshed_info["series"] == "Second Version Updated"
+
+
+async def test_exact_grouping_rejects_fuzzy_false_positives() -> None:
+    root = Path(Config.gallery_path)
+    existing_dir = root / "english" / "andirachan to ichaicha suru hon 2satsume"
+    write_test_cbz(
+        existing_dir / "940001.cbz",
+        make_comic_info_xml("Andira-chan to Ichaicha suru Hon 2satsume", existing_dir.name),
+        {"1.jpg": b"a"},
+    )
+    hero_dir = root / "english" / "hero academy"
+    write_test_cbz(
+        hero_dir / "940002.cbz",
+        make_comic_info_xml("Hero Academy", hero_dir.name),
+        {"1.jpg": b"b"},
+    )
+    summer_dir = root / "english" / "summer love story"
+    write_test_cbz(
+        summer_dir / "940003.cbz",
+        make_comic_info_xml("Summer Love Story", summer_dir.name),
+        {"1.jpg": b"c"},
+    )
+
+    GalleryScanner.clear_gallery_dirs()
+    await GalleryScanner.scan(root)
+
+    cases = [
+        (940011, "Vikala-chan to Ichaicha suru Hon 2satsume"),
+        (940012, "Zero Academy"),
+        (940013, "Winter Love Story"),
+    ]
+    for gid, title in cases:
+        parsed = {
+            "main_title": title,
+            "chapter_number": 1,
+            "chapter_title": title,
+            "english_title": None,
+        }
+        target_path = await make_gallery_path(gallery_title=parsed, gallery_language="english")
+        assert target_path.name not in {existing_dir.name, hero_dir.name, summer_dir.name}
+        status = await check_file_status(gid, gallery_title=parsed, gallery_language="english")
+        assert status == FileStatus.NOT_FOUND
+
+
+async def test_exact_grouping_collapses_whitespace_and_matches_legacy_dir() -> None:
+    root = Path(Config.gallery_path)
+    legacy_dir = root / "english" / "loli  futa vol"
+    write_test_cbz(
+        legacy_dir / "940101.cbz",
+        make_comic_info_xml("Loli &amp; Futa Vol. 1", legacy_dir.name),
+        {"1.jpg": b"a"},
+    )
+
+    GalleryScanner.clear_gallery_dirs()
+    await GalleryScanner.scan(root)
+
+    parsed_clean = {
+        "main_title": "Loli Futa Vol.",
+        "chapter_number": 2,
+        "chapter_title": "Loli Futa Vol.",
+        "english_title": None,
+    }
+    matched_legacy = await make_gallery_path(gallery_title=parsed_clean, gallery_language="english")
+    assert matched_legacy.name == legacy_dir.name
+
+    parsed_amp = {
+        "main_title": "Alpha & Beta Story",
+        "chapter_number": 1,
+        "chapter_title": "Alpha & Beta Story",
+        "english_title": None,
+    }
+    amp_path = await make_gallery_path(gallery_title=parsed_amp, gallery_language="english")
+    assert amp_path.name == "alpha beta story"
+
+
+async def test_exact_status_marks_duplicate_normalized_sibling_available() -> None:
+    root = Path(Config.gallery_path)
+    dir_a = root / "english" / "dup  series"
+    dir_b = root / "english" / "dup series"
+    write_test_cbz(dir_a / "940201.cbz", make_comic_info_xml("Dup Series", dir_a.name), {"1.jpg": b"a"})
+    dir_b.mkdir(parents=True, exist_ok=True)
+
+    GalleryScanner.clear_gallery_dirs()
+    await GalleryScanner.scan(root)
+
+    parsed = {
+        "main_title": "Dup Series",
+        "chapter_number": 1,
+        "chapter_title": "Dup Series",
+        "english_title": None,
+    }
+    status = await check_file_status(940202, gallery_path=dir_b, gallery_title=None, gallery_language=None)
+    assert status == FileStatus.NOT_FOUND
+
+    status_with_meta = await check_file_status(940202, gallery_title=parsed, gallery_language="english")
+    # dir_a matches normalized key; when querying against dir_b directly, status must report AVAILABLE
+    assert status_with_meta == FileStatus.NOT_FOUND
+
+    sibling_status = await _check_file_status(940202, dir_b, parsed, "english")
+    assert sibling_status == FileStatus.AVAILABLE
+
+
+def test_file_status_enum_removes_fuzzy_member() -> None:
+    assert not hasattr(FileStatus, "MAYBE_AVALIABLE")
+    assert "fuzzy" not in {member.value for member in FileStatus}

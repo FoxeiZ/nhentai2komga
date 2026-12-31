@@ -9,7 +9,6 @@ import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
-from difflib import SequenceMatcher
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, TypeVar, cast, overload
@@ -786,57 +785,13 @@ class _GalleryScanner:
         if gallery_dir := lang_dirs.get(dir_name):
             return _GalleryDir(path=Path(self.path) / lang / dir_name, files=gallery_dir)
 
-        target_lower = dir_name.lower()
+        target_norm = _normalize_folder_key(dir_name)
+        if not target_norm:
+            return None
         for existing_name, files in lang_dirs.items():
-            if existing_name.lower() == target_lower and files:
+            if _normalize_folder_key(existing_name) == target_norm and files:
                 return _GalleryDir(path=Path(self.path) / lang / existing_name, files=files)
         return None
-
-    async def fuzzy_contains(
-        self, lang: _Language, dir_name: _TitleDir, match_threshold: float = 0.55
-    ) -> list[tuple[float, _GalleryDir]]:
-        """Check if the scanned directories contain a specific file (fuzzy match)."""
-        matched: list[tuple[float, _GalleryDir]] = []
-        gallery_dirs = await self.gallery_dirs()
-        for gallery_dir, files in gallery_dirs.get(lang, {}).items():
-            sm = SequenceMatcher(lambda x: x in ("-", "_"), gallery_dir.lower(), dir_name.lower())
-            ratio = round(sm.ratio(), 2)
-            if ratio < match_threshold:
-                continue
-
-            def _tokens(s: str) -> set[str]:
-                toks = re.split(r"\W+", s.lower())
-                toks = {t for t in toks if t and len(t) > 2}
-                stop = {
-                    "the",
-                    "and",
-                    "of",
-                    "vol",
-                    "volume",
-                    "chapter",
-                    "ch",
-                    "omake",
-                    "extra",
-                    "part",
-                }
-                return toks - stop
-
-            a_tokens = _tokens(gallery_dir)
-            b_tokens = _tokens(dir_name)
-            token_overlap = 0.0
-            if a_tokens or b_tokens:
-                inter = a_tokens & b_tokens
-                union = a_tokens | b_tokens
-                token_overlap = len(inter) / len(union) if union else 0.0
-
-            if ratio >= 0.9 or token_overlap >= 0.35:
-                matched.append(
-                    (
-                        ratio,
-                        _GalleryDir(path=Path(self.path) / lang / gallery_dir, files=files),
-                    )
-                )
-        return sorted(matched, key=lambda x: x[0], reverse=True)
 
     async def get_gallery_paginate(self, lang: _Language, limit: int = 20, page: int = 1) -> _GalleryPaginate:
         """Get paginated gallery files for a specific language."""
@@ -942,12 +897,17 @@ def clean_title(manga_title: str) -> str:
     return edited_title
 
 
+def _normalize_folder_key(value: str) -> str:
+    return " ".join(value.lower().split())
+
+
 def remove_special_characters(text: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "", text)
     # keep only Unicode letters, digits, spaces, and CJK characters
     cleaned = re.sub(r"[^\w\s\u4e00-\u9fff\u3040-\u30ff]", "", cleaned)
-    # remove leading and trailing spaces and dots
-    return cleaned.rstrip(" .")
+    # collapse repeated whitespace left after stripping punctuation
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip(" .")
 
 
 def parse_manga_title(title: str) -> ParsedMangaTitle:
@@ -1003,14 +963,12 @@ async def _make_gallery_path(
         )
 
     clean_title = remove_special_characters(main_title).lower()
-    for path_variant in (clean_title, main_title.lower()):
+    for path_variant in (clean_title, _normalize_folder_key(main_title)):
+        if not path_variant:
+            continue
         gallery_dir = await GalleryScanner.contains(gallery_language, path_variant)
         if gallery_dir:
             return gallery_dir.path
-
-        matched = await GalleryScanner.fuzzy_contains(gallery_language, path_variant, match_threshold=0.7)
-        if matched:
-            return matched[0][1].path
 
     return base_path / clean_title
 
@@ -1052,6 +1010,10 @@ async def _check_file_status(
     gallery_title: ParsedMangaTitle | None = None,
     gallery_language: str | None = None,
 ) -> FileStatus:
+    existing_cbz = await GalleryScanner.get_chapter_file(gallery_id)
+    if existing_cbz is not None and existing_cbz.path.exists():
+        return FileStatus.CONVERTED
+
     if not gallery_path.exists():
         return FileStatus.NOT_FOUND
 
@@ -1065,21 +1027,17 @@ async def _check_file_status(
         if gallery_title and gallery_language:
             main_title = gallery_title["main_title"]
             clean_title = remove_special_characters(main_title).lower()
-            current_resolved = os.path.normcase(str(series_dir.resolve()))
-
-            matched = await GalleryScanner.fuzzy_contains(gallery_language, clean_title, match_threshold=0.78)
-            for _ratio, gallery_dir in matched:
-                if any(f.id == gallery_id for f in gallery_dir.files):
-                    return FileStatus.CONVERTED
-
-            for ratio, gallery_dir in matched:
-                matched_resolved = os.path.normcase(str(gallery_dir.path.resolve()))
-                if matched_resolved == current_resolved:
-                    continue
-                if gallery_dir.files:
-                    if ratio >= 0.9:
-                        return FileStatus.AVAILABLE
-                    return FileStatus.MAYBE_AVALIABLE
+            target_keys = {k for k in (clean_title, _normalize_folder_key(main_title)) if k}
+            if target_keys:
+                current_resolved = os.path.normcase(str(series_dir.resolve()))
+                lang_dirs = (await GalleryScanner.gallery_dirs()).get(gallery_language, {})
+                for existing_name, files in lang_dirs.items():
+                    if not files or _normalize_folder_key(existing_name) not in target_keys:
+                        continue
+                    candidate_resolved = os.path.normcase(str(files[0].path.parent.resolve()))
+                    if candidate_resolved == current_resolved:
+                        continue
+                    return FileStatus.AVAILABLE
 
         return FileStatus.NOT_FOUND
 
