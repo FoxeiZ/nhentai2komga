@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.1
+// @version      0.1.2
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -22,6 +22,7 @@
   const KEY_API_KEY = "n2k_api_key";
   const BATCH_SIZE = 100;
   const POLL_INTERVAL_MS = 2000;
+  const CARD_CACHE_TTL_MS = 60000;
 
   const BADGE_LABELS = {
     converted: { text: "Converted", color: "" },
@@ -63,6 +64,23 @@
       font-size: 13px;
       color: var(--text-primary);
       margin-right: 4px;
+    }
+    .n2k-listing-notice {
+      position: fixed;
+      bottom: 12px;
+      right: 12px;
+      z-index: 99990;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      max-width: min(360px, 92vw);
+      background: var(--bg-raised);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      box-shadow: 0 6px 18px var(--shadow);
+      font-size: 13px;
     }
     .n2k-btn {
       display: inline-flex;
@@ -161,9 +179,23 @@
     }
   `);
 
+  function normalizeServerUrl(raw) {
+    const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+    } catch (_) {
+      return "";
+    }
+  }
+
   function getServerUrl() {
     const raw = String(GM_getValue(KEY_SERVER_URL, DEFAULT_SERVER_URL) || DEFAULT_SERVER_URL).trim();
-    return raw.replace(/\/+$/, "");
+    return normalizeServerUrl(raw) || DEFAULT_SERVER_URL;
   }
 
   function getApiKey() {
@@ -253,7 +285,13 @@
     saveBtn.textContent = "Save";
     saveBtn.className = "n2k-btn n2k-btn-primary";
     saveBtn.addEventListener("click", () => {
-      GM_setValue(KEY_SERVER_URL, urlInput.value.trim().replace(/\/+$/, "") || DEFAULT_SERVER_URL);
+      const rawUrl = urlInput.value.trim();
+      const serverUrl = rawUrl ? normalizeServerUrl(rawUrl) : DEFAULT_SERVER_URL;
+      if (!serverUrl) {
+        msg.textContent = "Server URL must start with http:// or https://.";
+        return;
+      }
+      GM_setValue(KEY_SERVER_URL, serverUrl);
       GM_setValue(KEY_API_KEY, keyInput.value.trim());
       backdrop.remove();
       if (onSaved) onSaved();
@@ -264,10 +302,10 @@
     testBtn.textContent = "Test";
     testBtn.className = "n2k-btn n2k-btn-secondary";
     testBtn.addEventListener("click", async () => {
-      const serverUrl = urlInput.value.trim().replace(/\/+$/, "");
+      const serverUrl = normalizeServerUrl(urlInput.value);
       const apiKey = keyInput.value.trim();
       if (!serverUrl || !apiKey) {
-        msg.textContent = "Enter both server URL and API key.";
+        msg.textContent = "Enter a valid http(s) server URL and API key.";
         return;
       }
       msg.textContent = "Testing...";
@@ -376,6 +414,43 @@
   let scanTimer = null;
   let scanning = false;
 
+  function getCachedCardStatus(idStr) {
+    const record = cardStatusCache.get(idStr);
+    if (!record) return null;
+    if (Date.now() >= record.expiresAt) {
+      cardStatusCache.delete(idStr);
+      return null;
+    }
+    return record.entry;
+  }
+
+  function setCachedCardStatus(idStr, entry) {
+    cardStatusCache.set(idStr, { entry, expiresAt: Date.now() + CARD_CACHE_TTL_MS });
+  }
+
+  function clearListingNotice() {
+    const existing = document.querySelector(".n2k-listing-notice");
+    if (existing) existing.remove();
+  }
+
+  function showListingNotice(message) {
+    clearListingNotice();
+    const notice = document.createElement("div");
+    notice.className = "n2k-listing-notice";
+    const text = document.createElement("span");
+    text.textContent = `n2k: ${message}`;
+    const btn = makeDetailButton("Settings", "n2k-btn n2k-btn-secondary", () =>
+      openSettingsDialog(() => {
+        cardStatusCache.clear();
+        clearListingNotice();
+        scheduleListingScan();
+      }),
+    );
+    const closeBtn = makeDetailButton("Dismiss", "n2k-btn n2k-btn-secondary", clearListingNotice);
+    notice.append(text, btn, closeBtn);
+    (document.querySelector("#app") || document.body).appendChild(notice);
+  }
+
   async function scanListingCards() {
     if (!hasConfig() || scanning) return;
     const cards = Array.from(document.querySelectorAll("div.gallery"));
@@ -396,8 +471,9 @@
       if (!cardsById.has(id)) cardsById.set(id, []);
       cardsById.get(id).push(card);
 
-      if (cardStatusCache.has(String(id))) {
-        applyCardBadge(card, cardStatusCache.get(String(id)));
+      const cached = getCachedCardStatus(String(id));
+      if (cached !== null) {
+        applyCardBadge(card, cached);
         continue;
       }
       if (seenIds.has(id)) continue;
@@ -418,15 +494,17 @@
         const res = await gmRequest("POST", "/api/v1/series/status", { items: chunk });
         const statuses = res.data?.statuses || {};
         for (const [idStr, entry] of Object.entries(statuses)) {
-          cardStatusCache.set(idStr, entry);
+          setCachedCardStatus(idStr, entry);
           const matchingCards = cardsById.get(Number(idStr)) || [];
           for (const card of matchingCards) {
             applyCardBadge(card, entry);
           }
         }
       }
+      clearListingNotice();
     } catch (err) {
       console.error("[n2k] batch status failed:", err.message);
+      showListingNotice(err.message);
     } finally {
       scanning = false;
     }
@@ -471,7 +549,8 @@
       (node.classList.contains("n2k-badge") ||
         node.classList.contains("n2k-row") ||
         node.classList.contains("n2k-modal-backdrop") ||
-        Boolean(node.closest(".n2k-row, .n2k-modal-backdrop")));
+        node.classList.contains("n2k-listing-notice") ||
+        Boolean(node.closest(".n2k-row, .n2k-modal-backdrop, .n2k-listing-notice")));
 
     return mutations.every((m) => {
       if (isOwnNode(m.target)) return true;
@@ -556,7 +635,7 @@
 
     function renderRow(entry) {
       lastEntry = entry;
-      cardStatusCache.set(String(galleryId), entry);
+      setCachedCardStatus(String(galleryId), entry);
       refreshCardBadgesForId(galleryId, entry);
       if (!row) return;
       row.textContent = "";
@@ -583,9 +662,10 @@
       }
 
       if (fs === "converted" || fs === "completed") {
+        const safeBase = normalizeServerUrl(getServerUrl()) || DEFAULT_SERVER_URL;
         const openLink = document.createElement("a");
         openLink.className = "n2k-btn n2k-btn-primary";
-        openLink.href = `${getServerUrl()}/series/${galleryId}`;
+        openLink.href = `${safeBase}/series/${galleryId}`;
         openLink.target = "_blank";
         openLink.rel = "noreferrer";
         openLink.textContent = fs === "converted" ? "Open in n2k" : "Downloaded";

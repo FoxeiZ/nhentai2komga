@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import delete
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, or_, select
 
 from ..config import Config
@@ -194,31 +195,34 @@ async def create_user(
     clean_email = (email or f"{clean_id}@localhost").strip().lower()
     if not clean_email:
         raise ValueError("email must not be empty")
-    normalized_roles = tuple(dict.fromkeys(r.strip().upper() for r in roles if r.strip())) or ("USER",)
+    normalized_roles = normalize_roles(roles)
 
     salt_hex = secrets.token_hex(16)
     password_hash = await asyncio.to_thread(_hash_password, password, salt_hex)
     now_iso = _now_iso()
 
     db = DatabaseManager()
-    async with db.session_scope() as session:
-        dup_stmt = select(UserAccount).where(
-            or_(col(UserAccount.id) == clean_id, col(UserAccount.email) == clean_email)
-        )
-        if (await session.exec(dup_stmt)).first() is not None:
-            raise ValueError(f"user '{clean_id}' or email '{clean_email}' already exists")
-        row = UserAccount(
-            id=clean_id,
-            email=clean_email,
-            password_hash=password_hash,
-            salt=salt_hex,
-            roles=",".join(normalized_roles),
-            created_at=now_iso,
-            updated_at=now_iso,
-        )
-        session.add(row)
-        await session.flush()
-        return _row_to_managed_dto(row)
+    try:
+        async with db.session_scope() as session:
+            dup_stmt = select(UserAccount).where(
+                or_(col(UserAccount.id) == clean_id, col(UserAccount.email) == clean_email)
+            )
+            if (await session.exec(dup_stmt)).first() is not None:
+                raise ValueError(f"user '{clean_id}' or email '{clean_email}' already exists")
+            row = UserAccount(
+                id=clean_id,
+                email=clean_email,
+                password_hash=password_hash,
+                salt=salt_hex,
+                roles=",".join(normalized_roles),
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            session.add(row)
+            await session.flush()
+            return _row_to_managed_dto(row)
+    except IntegrityError as exc:
+        raise ValueError(f"user '{clean_id}' or email '{clean_email}' already exists") from exc
 
 
 async def list_users() -> list[ManagedUserDto]:

@@ -39,7 +39,7 @@ async def test_auth_headers() -> None:
             assert nhentai_client._get_auth_headers() == {"Authorization": "User test-token"}
             os.environ.pop("NHENTAI_USER_TOKEN")
             Config.set("API_KEY", "cfg-key")
-            assert nhentai_client._get_auth_headers() == {"Authorization": "Key cfg-key"}
+            assert nhentai_client._get_auth_headers() == {}
     finally:
         Config.set("API_KEY", old_api_key)
         await nhentai_client._client.aclose()

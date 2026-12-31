@@ -1883,7 +1883,13 @@ async def delete_series(series_id: str):
     return {"message": "deleted"}
 
 
-@router.post("/{series_id}/redownload", dependencies=[Depends(require_permission(Permission.DELETE))])
+@router.post(
+    "/{series_id}/redownload",
+    dependencies=[
+        Depends(require_permission(Permission.DELETE)),
+        Depends(require_permission(Permission.DOWNLOAD)),
+    ],
+)
 async def redownload_series(series_id: str):
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")

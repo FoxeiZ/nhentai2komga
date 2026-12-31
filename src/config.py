@@ -119,15 +119,32 @@ class ConfigSingleton(Singleton):
         """Get the address to bind the server to."""
         return self._config.get("ADDR", "0.0.0.0:5000")
 
+    @staticmethod
+    def _parse_addr(addr: str) -> tuple[str, int]:
+        cleaned = addr.strip()
+        if cleaned.startswith("["):
+            host_end = cleaned.find("]")
+            if host_end == -1:
+                raise ValueError(f"invalid bracketed address: {addr!r}")
+            host = cleaned[1:host_end]
+            rest = cleaned[host_end + 1 :]
+            if rest.startswith(":"):
+                return host, int(rest[1:])
+            return host, 5000
+        if cleaned.count(":") == 1:
+            host, port_str = cleaned.rsplit(":", maxsplit=1)
+            return host, int(port_str)
+        return cleaned, 5000
+
     @property
     def host(self) -> str:
         """Get the host to bind the server to."""
-        return self.addr.split(":")[0]
+        return self._parse_addr(self.addr)[0]
 
     @property
     def port(self) -> int:
         """Get the port to bind the server to."""
-        return int(self.addr.split(":")[1]) if ":" in self.addr else 5000
+        return self._parse_addr(self.addr)[1]
 
     @property
     def cache_max_items(self) -> int:

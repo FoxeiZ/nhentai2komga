@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
+import httpx2
 import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.client.nhentai import NhentaiClientWithCache
-from src.config import Config
+from src.client.nhentai import NhentaiClient, NhentaiClientWithCache, RetryAsyncTransport
+from src.config import Config, ConfigSingleton
 from src.downloader import DownloadPool
 from src.enums import Permission
 from src.routes.series import render_html_page
@@ -15,6 +20,8 @@ from src.utils.auth import AuthUser, create_api_key, create_user, delete_user
 from .conftest import make_test_gallery
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from fastapi.testclient import TestClient
 
 
@@ -193,3 +200,159 @@ def test_html_page_routes_cancel_to_downloads_endpoint() -> None:
     html = render_html_page(make_test_gallery(999992), "999992")  # type: ignore[arg-type]
     assert 'btnDelete.dataset.action = "cancel";' in html
     assert "/api/v1/downloads/${seriesId}/cancel" in html
+
+
+async def test_read_permission_required_on_content_routers(client: TestClient) -> None:
+    old_enabled = Config.auth_enabled
+    old_key = Config.api_key
+    Config.set("AUTH_ENABLED", True)
+    Config.set("API_KEY", None)
+
+    dl_only = "sec-dl-only"
+    try:
+        await create_user(dl_only, "dlonly-pass-123", roles=("DOWNLOAD",))
+        dl_key = await create_api_key(dl_only, "dl-only-key")
+        dl_hdr = {"X-API-Key": dl_key["key"]}
+
+        assert client.get("/api/v2/users/me", headers=dl_hdr).status_code == 200
+        assert client.get("/api/v1/libraries", headers=dl_hdr).status_code == 403
+        assert client.get("/api/v1/downloads", headers=dl_hdr).status_code == 403
+        assert client.get("/api/v1/tags", headers=dl_hdr).status_code == 403
+        assert client.get("/api/v1/books/1", headers=dl_hdr).status_code == 403
+        assert client.get("/api/v1/series/1/download-status", headers=dl_hdr).status_code == 403
+    finally:
+        await delete_user(dl_only)
+        Config.set("AUTH_ENABLED", old_enabled)
+        Config.set("API_KEY", old_key)
+
+
+async def test_redownload_requires_both_delete_and_download(client: TestClient) -> None:
+    old_enabled = Config.auth_enabled
+    old_key = Config.api_key
+    Config.set("AUTH_ENABLED", True)
+    Config.set("API_KEY", None)
+
+    del_only = "sec-del-only"
+    try:
+        await create_user(del_only, "delonly-pass-123", roles=("READ", "DELETE"))
+        del_key = await create_api_key(del_only, "del-only-key")
+        del_hdr = {"X-API-Key": del_key["key"]}
+
+        assert client.post("/api/v1/series/999991/redownload", headers=del_hdr).status_code == 403
+    finally:
+        await delete_user(del_only)
+        Config.set("AUTH_ENABLED", old_enabled)
+        Config.set("API_KEY", old_key)
+
+
+async def test_create_user_normalizes_roles_and_handles_integrity_error() -> None:
+    with pytest.raises(ValueError, match="invalid role"):
+        await create_user("bad-role-user", "pass-1234", roles=("BOGUS",))
+
+    async def _raise_integrity(self: AsyncSession, objects: object = None) -> None:
+        raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+
+    with patch.object(AsyncSession, "flush", _raise_integrity), pytest.raises(ValueError, match="already exists"):
+        await create_user("race-dup-user", "pass-1234", roles=("USER",))
+
+
+def test_nhentai_auth_headers_do_not_use_local_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NHENTAI_API_KEY", raising=False)
+    monkeypatch.delenv("NHENTAI_USER_TOKEN", raising=False)
+    old_key = Config.api_key
+    Config.set("API_KEY", "local-server-secret")
+    try:
+        client = NhentaiClient()
+        assert client._get_auth_headers() == {}
+    finally:
+        Config.set("API_KEY", old_key)
+
+
+async def test_retry_transport_sleeps_once_for_retry_after() -> None:
+    attempts = 0
+
+    async def _handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx2.Response(429, headers={"Retry-After": "1.5"}, request=request)
+        return httpx2.Response(200, text="ok", request=request)
+
+    transport = RetryAsyncTransport(
+        httpx2.MockTransport(_handler),
+        attempts=3,
+        wait_initial=5.0,
+        wait_max=10.0,
+        wait_jitter=0.0,
+    )
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with patch("src.client.nhentai.asyncio.sleep", side_effect=_fake_sleep):
+        resp = await transport.handle_async_request(httpx2.Request("GET", "https://example.test/data"))
+    assert resp.status_code == 200
+    assert attempts == 2
+    assert sleeps == [1.5]
+
+
+async def test_thumbnail_cache_atomic_write_and_cleanup() -> None:
+    client = NhentaiClientWithCache()
+    media_id = "thumb-atomic-test"
+    cover_path = "galleries/thumb-atomic-test/cover.jpg"
+    target = Path(Config.cache_path) / "galleries" / media_id / "cover.jpg"
+    tmp_target = target.with_name("cover.jpg.tmp")
+
+    async def _failing_stream(self: NhentaiClient, path: str) -> AsyncGenerator[bytes, None]:
+        yield b"partial"
+        raise RuntimeError("stream interrupted")
+
+    with (
+        patch.object(NhentaiClient, "get_thumbnail_image_stream", _failing_stream),
+        pytest.raises(RuntimeError, match="stream interrupted"),
+    ):
+        async for _ in client.get_thumbnail_image_cache(media_id, cover_path):
+            pass
+    assert not target.exists()
+    assert not tmp_target.exists()
+
+
+async def test_get_cdn_config_rechecks_time_inside_lock() -> None:
+    client = NhentaiClient()
+    old_cfg = client._cdn_config
+    old_updated = client._cdn_config_updated_at
+    client._cdn_config = None
+    client._cdn_config_updated_at = 0.0
+    fetched = {"image_servers": ["https://i1.test"], "thumb_servers": ["https://t1.test"]}
+
+    async def _fake_get(*args: object, **kwargs: object) -> httpx2.Response:
+        await asyncio.sleep(0.05)
+        return httpx2.Response(200, json=fetched, request=httpx2.Request("GET", "https://nhentai.net/api/v2/cdn"))
+
+    try:
+        with patch.object(client._client, "get", side_effect=_fake_get) as mock_get:
+            r1, r2 = await asyncio.gather(
+                client.get_cdn_config(fallback=False),
+                client.get_cdn_config(fallback=False),
+            )
+            assert r1 == fetched
+            assert r2 == fetched
+            assert mock_get.await_count == 1
+    finally:
+        client._cdn_config = old_cfg
+        client._cdn_config_updated_at = old_updated
+
+
+@pytest.mark.parametrize(
+    ("addr", "expected_host", "expected_port"),
+    [
+        ("0.0.0.0:25601", "0.0.0.0", 25601),  # noqa: S104
+        ("localhost", "localhost", 5000),
+        ("[::1]:8080", "::1", 8080),
+        ("[::1]", "::1", 5000),
+        ("::1", "::1", 5000),
+    ],
+)
+def test_config_parse_addr_supports_ipv6(addr: str, expected_host: str, expected_port: int) -> None:
+    assert ConfigSingleton._parse_addr(addr) == (expected_host, expected_port)

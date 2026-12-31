@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import random
 import time
 import weakref
 from collections.abc import AsyncGenerator
@@ -18,7 +19,6 @@ import dns.rdatatype
 import dns.rdtypes.IN.A
 import dns.rdtypes.IN.AAAA
 import httpx2
-import stamina
 from fastapi import HTTPException
 from pyrate_limiter import Limiter, limiter_factory
 
@@ -70,14 +70,8 @@ _RETRYABLE_EXCEPTIONS = (
 )
 
 
-class _RetryableStatusError(Exception):
-    def __init__(self, response: httpx2.Response) -> None:
-        super().__init__(f"retryable HTTP status {response.status_code}")
-        self.response = response
-
-
 class RetryAsyncTransport(httpx2.AsyncBaseTransport):
-    """wrap an async httpx2 transport with stamina/tenacity retries"""
+    """wrap an async httpx2 transport with exponential backoff and Retry-After handling"""
 
     def __init__(
         self,
@@ -108,36 +102,36 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
             return None
         return max(0.0, min(delay, self._wait_max))
 
+    def _compute_backoff(self, attempt_num: int) -> float:
+        base = min(self._wait_max, self._wait_initial * (2 ** (attempt_num - 1)))
+        jitter = random.uniform(0.0, self._wait_jitter) if self._wait_jitter > 0 else 0.0  # noqa: S311
+        return min(self._wait_max, base + jitter)
+
     @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         if request.method.upper() not in self._allowed_methods:
             return await self._transport.handle_async_request(request)
 
-        last_response: httpx2.Response | None = None
-        try:
-            async for attempt in stamina.retry_context(
-                on=(*_RETRYABLE_EXCEPTIONS, _RetryableStatusError),
-                attempts=self._attempts,
-                wait_initial=self._wait_initial,
-                wait_max=self._wait_max,
-                wait_jitter=self._wait_jitter,
-            ):
-                with attempt:
-                    response = await self._transport.handle_async_request(request)
-                    if response.status_code in self._status_forcelist:
-                        last_response = response
-                        if attempt.num < self._attempts:
-                            retry_after = self._parse_retry_after(response)
-                            await response.aclose()
-                            if retry_after is not None and retry_after > 0:
-                                await asyncio.sleep(retry_after)
-                            raise _RetryableStatusError(response)
-                    return response
-        except _RetryableStatusError as exc:
-            return exc.response
+        for attempt_num in range(1, self._attempts + 1):
+            try:
+                response = await self._transport.handle_async_request(request)
+            except _RETRYABLE_EXCEPTIONS:
+                if attempt_num >= self._attempts:
+                    raise
+                delay = self._compute_backoff(attempt_num)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
 
-        if last_response is not None:
-            return last_response
+            if response.status_code not in self._status_forcelist or attempt_num >= self._attempts:
+                return response
+
+            retry_after = self._parse_retry_after(response)
+            await response.aclose()
+            delay = retry_after if (retry_after is not None and retry_after > 0) else self._compute_backoff(attempt_num)
+            if delay > 0:
+                await asyncio.sleep(delay)
+
         raise httpx2.ConnectError(f"request failed after {self._attempts} attempts", request=request)
 
     @override
@@ -444,8 +438,6 @@ class NhentaiClient(Singleton):
             headers["Authorization"] = f"Key {api_key}"
         elif user_token:
             headers["Authorization"] = f"User {user_token}"
-        elif Config.api_key:
-            headers["Authorization"] = f"Key {Config.api_key}"
         return headers
 
     async def get_cdn_config(self, fallback: bool = True, bypass_cache: bool = False) -> CdnConfigResponse:
@@ -454,6 +446,7 @@ class NhentaiClient(Singleton):
             return self._cdn_config
 
         async with self._cdn_lock:
+            now = time.time()
             if not bypass_cache and self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
                 return self._cdn_config
 
@@ -955,8 +948,20 @@ class NhentaiClientWithCache(NhentaiClient):
         if not (await cache_path.parent.exists()):
             await cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-        async with await cache_path.open("wb") as f:
-            async for chunk in super().get_thumbnail_image_stream(cover_path):
-                await f.write(chunk)
-                yield chunk
+        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp")
+        written_bytes = 0
+        try:
+            async with await tmp_path.open("wb") as f:
+                async for chunk in super().get_thumbnail_image_stream(cover_path):
+                    await f.write(chunk)
+                    written_bytes += len(chunk)
+                    yield chunk
+            if written_bytes == 0:
+                raise ValueError("received empty thumbnail stream")
+            await tmp_path.replace(cache_path)
+        except BaseException:
+            if await tmp_path.exists():
+                with suppress(OSError):
+                    await tmp_path.unlink()
+            raise
         await self._kv.put(media_id, str(cache_path), 86400, "thumbnail")
