@@ -242,3 +242,36 @@ def test_series_html_renders_komga_button_guarded_by_completed_status() -> None:
     assert "function normalizeHttpUrl(raw)" in html
     assert 'data.status === "completed" ? normalizeHttpUrl(data.komgaUrl) : null' in html
     assert "Open in Komga" in html
+
+
+@pytest.mark.asyncio
+async def test_resolver_does_not_reuse_komga_session_cookie_on_post() -> None:
+    old = _snapshot_komga_config()
+    Config.set("KOMGA_INTERNAL_URL", "http://127.0.0.1:25600")
+    Config.set("KOMGA_PUBLIC_URL", "https://komga.example.com")
+    Config.set("KOMGA_API_KEY", "test-komga-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # simulate komga 1.20 returning empty 200 when a session cookie is sent on POST
+        if request.headers.get("cookie"):
+            return httpx.Response(200, content=b"")
+        if request.url.path == "/api/v1/books/list":
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "SESSION=abc123; Path=/; HttpOnly"},
+                json={"content": []},
+            )
+        return httpx.Response(
+            200,
+            json={"content": [{"id": "SER_COOKIE", "name": "Test Title", "metadata": {"title": "Test Title"}}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    resolver = KomgaLinkResolver(client=client)
+    try:
+        url = await resolver.resolve_series_url(699980, title="Test Title")
+        assert url == "https://komga.example.com/series/SER_COOKIE"
+    finally:
+        await client.aclose()
+        await KomgaLinkResolver.close_all()
+        _restore_komga_config(old)

@@ -118,13 +118,19 @@ class KomgaLinkResolver:
 
     async def _post_search(self, internal_url: str, path: str, query: str) -> list[dict[str, Any]]:
         url = f"{internal_url}{path}?page=0&size={_SEARCH_PAGE_SIZE}"
-        response = await self._get_client().post(
+        client = self._get_client()
+        # komga 1.20 returns an empty 200 response when reusing a SESSION cookie on API-key POSTs
+        client.cookies.clear()
+        response = await client.post(
             url,
             headers=self._headers(),
             json={"fullTextSearch": query},
         )
         if response.status_code != 200:
             logger.warning("komga lookup %s returned HTTP %s", path, response.status_code)
+            return []
+        if not response.content:
+            logger.warning("komga lookup %s returned an empty response body", path)
             return []
         payload: object = response.json()
         if not isinstance(payload, dict):
