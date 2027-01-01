@@ -963,8 +963,46 @@ class _GalleryScanner:
         await self._ensure_scanned()
         return self._find_matching_dirs_from_index(gallery_title, lang)
 
-    def _build_series_match_from_index(
+    def _scan_other_language_dirs(
         self, gallery_title: ParsedMangaTitle, normalized_lang: str
+    ) -> tuple[dict[str, int], int, list[str], int]:
+        if not _title_keys(gallery_title["main_title"]) and not _title_keys(gallery_title.get("english_title")):
+            return {}, 0, [], 0
+
+        chapter_number = gallery_title["chapter_number"]
+        other_matched_ids: dict[str, int] = {}
+        other_chapter_count = 0
+        other_all_langs: list[str] = []
+        other_all_count = 0
+
+        for lang in SUPPORTED_LANGUAGES:
+            if lang == normalized_lang:
+                continue
+            other_dirs = self._find_matching_dirs_from_index(gallery_title, lang)
+            if not other_dirs:
+                continue
+            lang_chapters = self._dir_chapters.get(lang, {})
+            lang_matched_id: int | None = None
+            lang_count = 0
+            for name, files in other_dirs:
+                dir_chapters = lang_chapters.get(name, {})
+                if lang_matched_id is None and chapter_number in dir_chapters:
+                    lang_matched_id = dir_chapters[chapter_number]
+                lang_count += len(files)
+            other_all_langs.append(lang)
+            other_all_count += lang_count
+            if lang_matched_id is not None:
+                other_chapter_count += lang_count
+                other_matched_ids[lang] = lang_matched_id
+
+        return other_matched_ids, other_chapter_count, other_all_langs, other_all_count
+
+    def _build_series_match_from_index(
+        self,
+        gallery_title: ParsedMangaTitle,
+        normalized_lang: str,
+        *,
+        other_scan: tuple[dict[str, int], int, list[str], int] | None = None,
     ) -> SeriesMatchResult | None:
         if not _title_keys(gallery_title["main_title"]) and not _title_keys(gallery_title.get("english_title")):
             return None
@@ -992,41 +1030,18 @@ class _GalleryScanner:
                         "matchedGalleryIds": {normalized_lang: same_matched_id},
                     }
 
-        other_chapter_langs: list[str] = []
-        other_chapter_count = 0
-        other_matched_ids: dict[str, int] = {}
-        other_all_langs: list[str] = []
-        other_all_count = 0
+        other_matched_ids, other_chapter_count, other_all_langs, other_all_count = (
+            other_scan if other_scan is not None else self._scan_other_language_dirs(gallery_title, normalized_lang)
+        )
 
-        for lang in SUPPORTED_LANGUAGES:
-            if lang == normalized_lang:
-                continue
-            other_dirs = self._find_matching_dirs_from_index(gallery_title, lang)
-            if not other_dirs:
-                continue
-            lang_chapters = self._dir_chapters.get(lang, {})
-            lang_matched_id: int | None = None
-            lang_count = 0
-            for name, files in other_dirs:
-                dir_chapters = lang_chapters.get(name, {})
-                if lang_matched_id is None and chapter_number in dir_chapters:
-                    lang_matched_id = dir_chapters[chapter_number]
-                lang_count += len(files)
-            other_all_langs.append(lang)
-            other_all_count += lang_count
-            if lang_matched_id is not None:
-                other_chapter_langs.append(lang)
-                other_chapter_count += lang_count
-                other_matched_ids[lang] = lang_matched_id
-
-        if other_chapter_langs:
+        if other_matched_ids:
             return {
                 "kind": "in_series",
                 "sameLanguage": False,
-                "localLanguages": other_chapter_langs,
+                "localLanguages": list(other_matched_ids.keys()),
                 "chapterNumber": chapter_number,
                 "localChapterCount": other_chapter_count,
-                "matchedGalleryIds": other_matched_ids,
+                "matchedGalleryIds": {},
             }
 
         if same_count:
@@ -1056,25 +1071,32 @@ class _GalleryScanner:
         gallery_id: int,
         gallery_title: ParsedMangaTitle,
         gallery_language: str,
-    ) -> tuple[FileStatus, SeriesMatchResult | None]:
-        """Resolve local file status and series match using only in-memory indices."""
+    ) -> tuple[FileStatus, SeriesMatchResult | None, dict[str, int]]:
+        """resolve local file status, series match, and sibling language ids from memory"""
         await self._ensure_scanned()
 
+        normalized_lang = gallery_language.strip().lower()
+        other_scan = self._scan_other_language_dirs(gallery_title, normalized_lang)
+        other_language_ids = {lang: gid for lang, gid in other_scan[0].items() if gid != gallery_id}
+
         if gallery_id in self._chapter_files:
-            return FileStatus.CONVERTED, None
+            return FileStatus.CONVERTED, None, other_language_ids
 
         if gallery_id in self._partial_ids:
-            return FileStatus.MISSING, None
+            return FileStatus.MISSING, None, other_language_ids
 
-        normalized_lang = gallery_language.strip().lower()
-        series_match = self._build_series_match_from_index(gallery_title, normalized_lang)
+        series_match = self._build_series_match_from_index(
+            gallery_title,
+            normalized_lang,
+            other_scan=other_scan,
+        )
         if normalized_lang not in SUPPORTED_LANGUAGES:
-            return FileStatus.NOT_FOUND, series_match
+            return FileStatus.NOT_FOUND, series_match, other_language_ids
 
         if series_match is not None and not series_match["sameLanguage"]:
-            return FileStatus.IN_DIFF_LANG, series_match
+            return FileStatus.IN_DIFF_LANG, series_match, other_language_ids
 
-        return FileStatus.NOT_FOUND, series_match
+        return FileStatus.NOT_FOUND, series_match, other_language_ids
 
     async def contains(self, lang: _Language, dir_name: _TitleDir) -> _GalleryDir | None:
         """Check if the scanned directories contain a specific file."""

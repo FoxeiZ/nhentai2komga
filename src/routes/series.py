@@ -739,6 +739,7 @@ class BatchStatusEntryDto(TypedDict):
     progress: float
     komgaUrl: str | None
     seriesMatch: SeriesMatchResult | None
+    otherLanguageIds: dict[str, int]
 
 
 class BatchStatusResponseDto(TypedDict):
@@ -790,7 +791,7 @@ async def post_series_status(
         language = str(item.get("language") or "english").strip().lower() or "english"
         parsed_title = clean_and_parse_title(raw_title)
 
-        file_status, series_match = await GalleryScanner.resolve_status_and_series_match(
+        file_status, series_match, other_language_ids = await GalleryScanner.resolve_status_and_series_match(
             gallery_id=gallery_id,
             gallery_title=parsed_title,
             gallery_language=language,
@@ -830,6 +831,7 @@ async def post_series_status(
             "progress": progress,
             "komgaUrl": komga_url,
             "seriesMatch": series_match,
+            "otherLanguageIds": other_language_ids,
         }
 
     return {

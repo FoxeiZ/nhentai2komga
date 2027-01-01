@@ -236,7 +236,8 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
         assert statuses["950307"]["fileStatus"] == "in_diff_lang"
         assert statuses["950307"]["seriesMatch"]["kind"] == "in_series"
         assert statuses["950307"]["seriesMatch"]["sameLanguage"] is False
-        assert statuses["950307"]["seriesMatch"]["matchedGalleryIds"] == {"english": 950301}
+        assert statuses["950307"]["seriesMatch"]["matchedGalleryIds"] == {}
+        assert statuses["950307"]["otherLanguageIds"] == {"english": 950301}
 
         # missing <Number> in local CBZ counts as 1 -> in_series, not new_chapter
         assert statuses["950311"]["seriesMatch"]["kind"] == "in_series"
@@ -441,10 +442,13 @@ async def test_series_status_zero_disk_io_after_scan(client: TestClient) -> None
         statuses = resp.json()["statuses"]
         assert statuses["960101"]["fileStatus"] == "converted"
         assert statuses["960101"]["seriesMatch"] is None
+        assert statuses["960101"]["otherLanguageIds"] == {}
         assert statuses["960102"]["fileStatus"] == "missing"
         assert statuses["960102"]["seriesMatch"] is None
+        assert statuses["960102"]["otherLanguageIds"] == {}
         assert statuses["960103"]["fileStatus"] == "missing"
         assert statuses["960103"]["seriesMatch"] is None
+        assert statuses["960103"]["otherLanguageIds"] == {}
         assert statuses["960104"]["fileStatus"] == "not_found"
         assert statuses["960104"]["seriesMatch"] == {
             "kind": "new_chapter",
@@ -563,6 +567,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
     root = Path(Config.gallery_path)
     en_dir = root / "english" / "mixed lang vikala test"
     ja_dir = root / "japanese" / "mixed lang vikala test"
+    ko_dir = root / "korean" / "mixed lang vikala test"
     try:
         write_test_cbz(
             en_dir / "960401.cbz",
@@ -594,24 +599,51 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             make_comic_info_xml("Mixed Lang Vikala Test", ja_dir.name, number=12),
             {"1.jpg": b"d"},
         )
+        ko_partial = ko_dir / "960807"
+        ko_partial.mkdir(parents=True, exist_ok=True)
+        (ko_partial / "1.jpg").write_bytes(b"p")
         GalleryScanner.clear_gallery_dirs()
 
         resp = client.post(
             "/api/v1/series/status",
             json={
                 "items": [
+                    {"id": 960401, "title": "Mixed Lang Vikala Test 1", "language": "english"},
+                    {"id": 960407, "title": "Mixed Lang Vikala Test 7", "language": "english"},
+                    {"id": 960417, "title": "Mixed Lang Vikala Test 7-satsume", "language": "japanese"},
+                    {"id": 960807, "title": "Mixed Lang Vikala Test 7", "language": "korean"},
                     {"id": 960508, "title": "Mixed Lang Vikala Test 8-satsume", "language": "japanese"},
                     {"id": 960512, "title": "Mixed Lang Vikala Test 12-satsume", "language": "japanese"},
                     {"id": 960513, "title": "Mixed Lang Vikala Test 13-satsume", "language": "japanese"},
                     {"id": 960607, "title": "Mixed Lang Vikala Test 7", "language": "chinese"},
                     {"id": 960612, "title": "Mixed Lang Vikala Test 12", "language": "chinese"},
                     {"id": 960613, "title": "Mixed Lang Vikala Test 13", "language": "chinese"},
+                    {"id": 960707, "title": "Mixed Lang Vikala Test 7", "language": "english"},
                     {"id": 960711, "title": "Mixed Lang Vikala Test 11", "language": "english"},
                 ]
             },
         )
         assert resp.status_code == 200
         statuses = resp.json()["statuses"]
+
+        # converted chapter with no sibling language returns empty otherLanguageIds
+        assert statuses["960401"]["fileStatus"] == "converted"
+        assert statuses["960401"]["seriesMatch"] is None
+        assert statuses["960401"]["otherLanguageIds"] == {}
+
+        # converted chapters expose sibling languages while keeping seriesMatch null
+        assert statuses["960407"]["fileStatus"] == "converted"
+        assert statuses["960407"]["seriesMatch"] is None
+        assert statuses["960407"]["otherLanguageIds"] == {"japanese": 960417}
+
+        assert statuses["960417"]["fileStatus"] == "converted"
+        assert statuses["960417"]["seriesMatch"] is None
+        assert statuses["960417"]["otherLanguageIds"] == {"english": 960407}
+
+        # partial download exposes sibling languages while keeping seriesMatch null
+        assert statuses["960807"]["fileStatus"] == "missing"
+        assert statuses["960807"]["seriesMatch"] is None
+        assert statuses["960807"]["otherLanguageIds"] == {"english": 960407, "japanese": 960417}
 
         # chapter 8 already exists in english, must not report new_chapter for japanese
         assert statuses["960508"]["fileStatus"] == "in_diff_lang"
@@ -621,8 +653,9 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["english"],
             "chapterNumber": 8,
             "localChapterCount": 3,
-            "matchedGalleryIds": {"english": 960408},
+            "matchedGalleryIds": {},
         }
+        assert statuses["960508"]["otherLanguageIds"] == {"english": 960408}
 
         # chapter 12 duplicate upload in japanese stays in_series same language
         assert statuses["960512"]["fileStatus"] == "not_found"
@@ -634,6 +667,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localChapterCount": 3,
             "matchedGalleryIds": {"japanese": 960412},
         }
+        assert statuses["960512"]["otherLanguageIds"] == {}
 
         # chapter 13 missing in every language stays new_chapter same language
         assert statuses["960513"]["fileStatus"] == "not_found"
@@ -645,6 +679,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localChapterCount": 3,
             "matchedGalleryIds": {},
         }
+        assert statuses["960513"]["otherLanguageIds"] == {}
 
         # chinese chapter 7 exists in both english and japanese with distinct gallery ids
         assert statuses["960607"]["fileStatus"] == "in_diff_lang"
@@ -654,8 +689,9 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["english", "japanese"],
             "chapterNumber": 7,
             "localChapterCount": 6,
-            "matchedGalleryIds": {"english": 960407, "japanese": 960417},
+            "matchedGalleryIds": {},
         }
+        assert statuses["960607"]["otherLanguageIds"] == {"english": 960407, "japanese": 960417}
 
         # chinese chapter 12 matches only japanese which holds chapter 12
         assert statuses["960612"]["fileStatus"] == "in_diff_lang"
@@ -665,8 +701,9 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["japanese"],
             "chapterNumber": 12,
             "localChapterCount": 3,
-            "matchedGalleryIds": {"japanese": 960412},
+            "matchedGalleryIds": {},
         }
+        assert statuses["960612"]["otherLanguageIds"] == {"japanese": 960412}
 
         # chinese chapter 13 missing in every language reports all local languages
         assert statuses["960613"]["fileStatus"] == "in_diff_lang"
@@ -678,6 +715,19 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localChapterCount": 6,
             "matchedGalleryIds": {},
         }
+        assert statuses["960613"]["otherLanguageIds"] == {}
+
+        # same language duplicate keeps local id in seriesMatch and sibling id in otherLanguageIds
+        assert statuses["960707"]["fileStatus"] == "not_found"
+        assert statuses["960707"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 7,
+            "localChapterCount": 3,
+            "matchedGalleryIds": {"english": 960407},
+        }
+        assert statuses["960707"]["otherLanguageIds"] == {"japanese": 960417}
 
         # english chapter 11 already exists in japanese
         assert statuses["960711"]["fileStatus"] == "in_diff_lang"
@@ -687,9 +737,11 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["japanese"],
             "chapterNumber": 11,
             "localChapterCount": 3,
-            "matchedGalleryIds": {"japanese": 960411},
+            "matchedGalleryIds": {},
         }
+        assert statuses["960711"]["otherLanguageIds"] == {"japanese": 960411}
     finally:
         shutil.rmtree(en_dir, ignore_errors=True)
         shutil.rmtree(ja_dir, ignore_errors=True)
+        shutil.rmtree(ko_dir, ignore_errors=True)
         GalleryScanner.clear_gallery_dirs()
