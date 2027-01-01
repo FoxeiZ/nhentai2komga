@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.8
+// @version      0.1.9
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -444,7 +444,7 @@
       if (match.sameLanguage) {
         return { text: "In series", color: "", dim: true, variant: "" };
       }
-      return { text: "In diff lang", color: "", dim: true, variant: "" };
+      return { text: isoList ? `Have ${isoList}` : "In diff lang", color: "", dim: true, variant: "" };
     }
     return null;
   }
