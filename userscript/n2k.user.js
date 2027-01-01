@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.5
+// @version      0.1.6
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -28,8 +28,8 @@
     converted: { text: "Converted", color: "" },
     completed: { text: "Downloaded", color: "" },
     missing: { text: "Partial", color: "" },
-    in_diff_lang: { text: "In diff lang", color: "var(--info)" },
-    available: { text: "Available", color: "var(--success)" },
+    in_diff_lang: { text: "In diff lang", color: "" },
+    available: { text: "Available", color: "" },
   };
 
   const LANGUAGE_ISO_MAP = {
@@ -56,8 +56,16 @@
       pointer-events: none;
       z-index: 5;
     }
-    .n2k-badge-highlight {
-      border-color: var(--success);
+    .n2k-badge-accent {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: white;
+      font-weight: 600;
+    }
+    .n2k-badge-outline {
+      background: var(--bg-raised);
+      border-color: var(--accent);
+      color: var(--text-bright);
       font-weight: 600;
     }
     .n2k-dimmed img {
@@ -388,20 +396,20 @@
     const isoList = langs.map((lang) => LANGUAGE_ISO_MAP[lang] || lang).filter(Boolean).join("/");
     if (match.kind === "new_chapter") {
       if (match.sameLanguage) {
-        return { text: "New chapter", color: "var(--success)", dim: false, highlight: true };
+        return { text: "New chapter", color: "var(--accent)", dim: false, variant: "accent" };
       }
       return {
         text: isoList ? `New ch (have ${isoList})` : "New ch (diff lang)",
-        color: "var(--info)",
+        color: "var(--text-bright)",
         dim: false,
-        highlight: true,
+        variant: "outline",
       };
     }
     if (match.kind === "in_series") {
       if (match.sameLanguage) {
-        return { text: "In series", color: "var(--warning)", dim: true, highlight: false };
+        return { text: "In series", color: "", dim: true, variant: "" };
       }
-      return { text: "In diff lang", color: "var(--info)", dim: true, highlight: false };
+      return { text: "In diff lang", color: "", dim: true, variant: "" };
     }
     return null;
   }
@@ -413,7 +421,7 @@
     let text = "";
     let color = "";
     let dim = true;
-    let highlight = false;
+    let variant = "";
     if (entry.downloadStatus === "pending") {
       text = "Pending...";
     } else if (entry.downloadStatus === "downloading") {
@@ -428,21 +436,20 @@
         return;
       }
       text = meta.text;
-      color = meta.color;
+      color = meta.variant ? "" : meta.color;
       dim = meta.dim !== false;
-      highlight = Boolean(meta.highlight);
+      variant = meta.variant || "";
     }
 
     // skip dom mutation when badge already matches to avoid observer loops
     const existing = cover.querySelector(".n2k-badge");
     const wantDim = dim ? "1" : "0";
-    const wantHl = highlight ? "1" : "0";
     if (
       existing &&
       existing.textContent === text &&
       existing.dataset.color === color &&
       existing.dataset.dim === wantDim &&
-      existing.dataset.hl === wantHl
+      existing.dataset.variant === variant
     ) {
       return;
     }
@@ -451,11 +458,11 @@
     cover.style.position = "relative";
     cover.classList.toggle("n2k-dimmed", dim);
     const badge = document.createElement("div");
-    badge.className = highlight ? "n2k-badge n2k-badge-highlight" : "n2k-badge";
+    badge.className = variant ? `n2k-badge n2k-badge-${variant}` : "n2k-badge";
     badge.textContent = text;
     badge.dataset.color = color;
     badge.dataset.dim = wantDim;
-    badge.dataset.hl = wantHl;
+    badge.dataset.variant = variant;
     if (color) badge.style.color = color;
     cover.appendChild(badge);
   }
