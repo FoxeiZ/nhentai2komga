@@ -312,3 +312,69 @@ async def test_series_status_matches_spelled_numeral_via_english_title(client: T
     finally:
         shutil.rmtree(yue_dir, ignore_errors=True)
         GalleryScanner.clear_gallery_dirs()
+
+
+async def test_series_status_matches_satsume_and_legacy_counter_dir(client: TestClient) -> None:
+    root = Path(Config.gallery_path)
+    vikala_dir = root / "english" / "vikalachan to ichaicha suru hon 2satsume"
+    try:
+        write_test_cbz(
+            vikala_dir / "389175.cbz",
+            make_comic_info_xml("Vikala-chan to Ichaicha suru Hon 2-satsume", vikala_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+
+        resp = client.post(
+            "/api/v1/series/status",
+            json={
+                "items": [
+                    {
+                        "id": 950501,
+                        "title": (
+                            "(C100) [Dot Eito (Sawayaka Samehada)] "
+                            "Vikala-chan to Ichaicha suru Hon 3-satsume (Granblue Fantasy)"
+                        ),
+                        "language": "japanese",
+                    },
+                    {
+                        "id": 950502,
+                        "title": (
+                            "(C101) [Dot Eito (Sawayaka Samehada)] "
+                            "Vikala-chan to Ichaicha Suru Hon 4 Satsume (Granblue Fantasy)"
+                        ),
+                        "language": "english",
+                    },
+                    {
+                        "id": 950503,
+                        "title": (
+                            "(C99) [Dot Eito (Sawayaka Samehada)] "
+                            "Andira-chan to Ichaicha suru Hon 2-satsume (Granblue Fantasy)"
+                        ),
+                        "language": "english",
+                    },
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        statuses = resp.json()["statuses"]
+
+        assert statuses["950501"]["fileStatus"] == "in_diff_lang"
+        assert statuses["950501"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": False,
+            "localLanguages": ["english"],
+            "chapterNumber": 3,
+            "localChapterCount": 1,
+        }
+        assert statuses["950502"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 4,
+            "localChapterCount": 1,
+        }
+        assert statuses["950503"]["seriesMatch"] is None
+    finally:
+        shutil.rmtree(vikala_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()

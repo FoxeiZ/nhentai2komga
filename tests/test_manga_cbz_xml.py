@@ -19,6 +19,7 @@ from src.manga import (
     _check_file_status,
     _GalleryScanner,
     check_file_status,
+    clean_and_parse_title,
     make_gallery_path,
 )
 from src.routes.series import _parser
@@ -287,43 +288,48 @@ async def test_cbz05_extract_sets_info_and_invalidates_stale_cache() -> None:
 async def test_exact_grouping_rejects_fuzzy_false_positives() -> None:
     root = Path(Config.gallery_path)
     existing_dir = root / "english" / "andirachan to ichaicha suru hon 2satsume"
-    write_test_cbz(
-        existing_dir / "940001.cbz",
-        make_comic_info_xml("Andira-chan to Ichaicha suru Hon 2satsume", existing_dir.name),
-        {"1.jpg": b"a"},
-    )
     hero_dir = root / "english" / "hero academy"
-    write_test_cbz(
-        hero_dir / "940002.cbz",
-        make_comic_info_xml("Hero Academy", hero_dir.name),
-        {"1.jpg": b"b"},
-    )
     summer_dir = root / "english" / "summer love story"
-    write_test_cbz(
-        summer_dir / "940003.cbz",
-        make_comic_info_xml("Summer Love Story", summer_dir.name),
-        {"1.jpg": b"c"},
-    )
+    try:
+        write_test_cbz(
+            existing_dir / "940001.cbz",
+            make_comic_info_xml("Andira-chan to Ichaicha suru Hon 2satsume", existing_dir.name),
+            {"1.jpg": b"a"},
+        )
+        write_test_cbz(
+            hero_dir / "940002.cbz",
+            make_comic_info_xml("Hero Academy", hero_dir.name),
+            {"1.jpg": b"b"},
+        )
+        write_test_cbz(
+            summer_dir / "940003.cbz",
+            make_comic_info_xml("Summer Love Story", summer_dir.name),
+            {"1.jpg": b"c"},
+        )
 
-    GalleryScanner.clear_gallery_dirs()
-    await GalleryScanner.scan(root)
+        GalleryScanner.clear_gallery_dirs()
+        await GalleryScanner.scan(root)
 
-    cases = [
-        (940011, "Vikala-chan to Ichaicha suru Hon 2satsume"),
-        (940012, "Zero Academy"),
-        (940013, "Winter Love Story"),
-    ]
-    for gid, title in cases:
-        parsed = {
-            "main_title": title,
-            "chapter_number": 1,
-            "chapter_title": title,
-            "english_title": None,
-        }
-        target_path = await make_gallery_path(gallery_title=parsed, gallery_language="english")
-        assert target_path.name not in {existing_dir.name, hero_dir.name, summer_dir.name}
-        status = await check_file_status(gid, gallery_title=parsed, gallery_language="english")
-        assert status == FileStatus.NOT_FOUND
+        cases = [
+            (940011, "Vikala-chan to Ichaicha suru Hon 2satsume"),
+            (940012, "Zero Academy"),
+            (940013, "Winter Love Story"),
+        ]
+        for gid, title in cases:
+            parsed = {
+                "main_title": title,
+                "chapter_number": 1,
+                "chapter_title": title,
+                "english_title": None,
+            }
+            target_path = await make_gallery_path(gallery_title=parsed, gallery_language="english")
+            assert target_path.name not in {existing_dir.name, hero_dir.name, summer_dir.name}
+            status = await check_file_status(gid, gallery_title=parsed, gallery_language="english")
+            assert status == FileStatus.NOT_FOUND
+    finally:
+        for created_dir in (existing_dir, hero_dir, summer_dir):
+            shutil.rmtree(created_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
 
 
 async def test_exact_grouping_collapses_whitespace_and_matches_legacy_dir() -> None:
@@ -448,4 +454,74 @@ async def test_make_gallery_path_matches_exact_english_title_series() -> None:
         assert other_path.name == "komagitsune no yue san"
     finally:
         shutil.rmtree(yue_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
+
+
+def test_clean_and_parse_title_strips_allowlisted_counters_only() -> None:
+    parsed_2 = clean_and_parse_title(
+        "(C99) [Dot Eito (Sawayaka Samehada)] Vikala-chan to Ichaicha suru Hon 2-satsume (Granblue Fantasy) [English]"
+    )
+    assert parsed_2["main_title"] == "Vikala-chan to Ichaicha suru Hon"
+    assert parsed_2["chapter_number"] == 2
+
+    parsed_4 = clean_and_parse_title(
+        "(C101) [Dot Eito (Sawayaka Samehada)] Vikala-chan to Ichaicha Suru Hon 4 Satsume (Granblue Fantasy)"
+    )
+    assert parsed_4["main_title"] == "Vikala-chan to Ichaicha Suru Hon"
+    assert parsed_4["chapter_number"] == 4
+
+    parsed_dai = clean_and_parse_title(
+        "Yowai 200 Chai Okitsune-chan to Oshidori Fuufu Seikatsu. Dai 4 Wa | "
+        "200 Year Old Fox Girl and Her Happily Married Life. Part 4"
+    )
+    assert parsed_dai["main_title"] == "Yowai 200 Chai Okitsune-chan to Oshidori Fuufu Seikatsu."
+    assert parsed_dai["chapter_number"] == 4
+
+    parsed_shame = clean_and_parse_title("Isekai Kita node Sukebe Skill de Zenryoku Ouka Shiyou to Omou 10Shame")
+    assert parsed_shame["main_title"] == "Isekai Kita node Sukebe Skill de Zenryoku Ouka Shiyou to Omou"
+    assert parsed_shame["chapter_number"] == 10
+
+    parsed_vol = clean_and_parse_title("Loli & Futa Vol. 11 [English]")
+    assert parsed_vol["main_title"] == "Loli & Futa"
+    assert parsed_vol["chapter_number"] == 11
+
+    parsed_ch = clean_and_parse_title("Geinou Katsudou wa Yuri Ecchi no Ato de Ch. 2")
+    assert parsed_ch["main_title"] == "Geinou Katsudou wa Yuri Ecchi no Ato de"
+    assert parsed_ch["chapter_number"] == 2
+
+    parsed_sono = clean_and_parse_title("Kawaii Otouto wa Onii-chan no Tame ni Imouto ni Narubeki! Sono 2")
+    assert parsed_sono["main_title"] == "Kawaii Otouto wa Onii-chan no Tame ni Imouto ni Narubeki!"
+    assert parsed_sono["chapter_number"] == 2
+
+    # non-counter suffixes must remain intact inside main_title
+    for title in (
+        "Kokona-chan 11-sai",
+        "Ero Enma to Shokushu 10000-biki",
+        "Myrtle to Shikyuu Ecchi 12p",
+        "Hacka Doll 3-gou",
+    ):
+        parsed_keep = clean_and_parse_title(title)
+        assert parsed_keep["main_title"] == title
+        assert parsed_keep["chapter_number"] == 1
+
+
+async def test_make_gallery_path_matches_legacy_counter_folder() -> None:
+    root = Path(Config.gallery_path)
+    legacy_dir = root / "english" / "vikalachan to ichaicha suru hon 2satsume"
+    try:
+        write_test_cbz(
+            legacy_dir / "389175.cbz",
+            make_comic_info_xml("Vikala-chan to Ichaicha suru Hon 2-satsume", legacy_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+        await GalleryScanner.scan(root)
+
+        parsed_3 = clean_and_parse_title(
+            "(C100) [Dot Eito (Sawayaka Samehada)] Vikala-chan to Ichaicha suru Hon 3-satsume (Granblue Fantasy)"
+        )
+        matched = await make_gallery_path(gallery_title=parsed_3, gallery_language="english")
+        assert matched.name == legacy_dir.name
+    finally:
+        shutil.rmtree(legacy_dir, ignore_errors=True)
         GalleryScanner.clear_gallery_dirs()

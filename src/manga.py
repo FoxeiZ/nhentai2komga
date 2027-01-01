@@ -920,17 +920,36 @@ def remove_special_characters(text: str) -> str:
     return cleaned.strip(" .")
 
 
+_TITLE_COUNTER_SUFFIX = (
+    r"(?:\s+(?:vol\.?|volume|ch\.?|chapter|part|sono)\s*[-#.]?\s*(\d+)"
+    r"|\s+dai\s*(\d+)\s*-?\s*wa\b"
+    r"|\s*[-+=]?(\d+)(?:[-+=]|[\s-]*(?:satsume|shame|jikanme|kame|hatsume|ninme)\b|冊目|[巻話])?)"
+)
+_TITLE_PARSE_PATTERN = re.compile(
+    rf"^(.*?){_TITLE_COUNTER_SUFFIX}?(?:\s*~([^~]+)~)?(?:\s*\|\s*(.+?)(?:\s*[-+=]?(\d+)[-+=]?)?)?$",
+    re.IGNORECASE,
+)
+_TRAILING_COUNTER_PATTERN = re.compile(
+    r"(?:\s+(?:vol\.?|volume|ch\.?|chapter|part|sono)\s*[-#.]?\s*\d+"
+    r"|\s+dai\s*\d+\s*-?\s*wa\b"
+    r"|\s*[-+=]?\d+(?:[\s-]*(?:satsume|shame|jikanme|kame|hatsume|ninme)\b|冊目|[巻話]))$",
+    re.IGNORECASE,
+)
+
+
+def _strip_title_counter(text: str) -> str:
+    return _TRAILING_COUNTER_PATTERN.sub("", text).strip()
+
+
 def parse_manga_title(title: str) -> ParsedMangaTitle:
     title = title.strip()
-    pattern = r"^(.*?)(?:\s*[-+=]?(\d+)[-+=]?)?(?:\s*~([^~]+)~)?(?:\s*\|\s*(.+?)(?:\s*[-+=]?(\d+)[-+=]?)?)?$"
-
-    match = re.match(pattern, title.strip())
+    match = _TITLE_PARSE_PATTERN.match(title)
     if match:
         main_title = match.group(1).strip()
-        chapter_number_main: str | None = match.group(2)
-        english_title: str | None = match.group(4).strip() if match.group(4) else None
-        chapter_title: str = match.group(3).strip() if match.group(3) else (english_title or main_title)
-        chapter_number_end: str | None = match.group(5)
+        chapter_number_main: str | None = match.group(2) or match.group(3) or match.group(4)
+        english_title: str | None = match.group(6).strip() if match.group(6) else None
+        chapter_title: str = match.group(5).strip() if match.group(5) else (english_title or main_title)
+        chapter_number_end: str | None = match.group(7)
         chapter_number = int(chapter_number_main or chapter_number_end or 1)
 
         return {
@@ -961,7 +980,12 @@ def split_and_clean(content: str) -> list[str]:
 def _title_keys(text: str | None) -> set[str]:
     if not text:
         return set()
-    return {k for k in (remove_special_characters(text).lower(), _normalize_folder_key(text)) if k}
+    keys: set[str] = set()
+    for variant in (text, _strip_title_counter(text)):
+        for normalized in (remove_special_characters(variant).lower(), _normalize_folder_key(variant)):
+            if normalized:
+                keys.add(normalized)
+    return keys
 
 
 async def _find_dirs_by_title(
@@ -975,9 +999,7 @@ async def _find_dirs_by_title(
 
     main_keys = _title_keys(gallery_title["main_title"])
     if main_keys:
-        direct = [
-            (name, files) for name, files in lang_dirs.items() if files and _normalize_folder_key(name) in main_keys
-        ]
+        direct = [(name, files) for name, files in lang_dirs.items() if files and (_title_keys(name) & main_keys)]
         if direct:
             return direct
 
@@ -1090,13 +1112,12 @@ async def _check_file_status(
     if not raw_dir.exists():
         if gallery_title and gallery_language:
             main_title = gallery_title["main_title"]
-            clean_title = remove_special_characters(main_title).lower()
-            target_keys = {k for k in (clean_title, _normalize_folder_key(main_title)) if k}
+            target_keys = _title_keys(main_title)
             if target_keys:
                 current_resolved = os.path.normcase(str(series_dir.resolve()))
                 lang_dirs = (await GalleryScanner.gallery_dirs()).get(gallery_language, {})
                 for existing_name, files in lang_dirs.items():
-                    if not files or _normalize_folder_key(existing_name) not in target_keys:
+                    if not files or not (_title_keys(existing_name) & target_keys):
                         continue
                     candidate_resolved = os.path.normcase(str(files[0].path.parent.resolve()))
                     if candidate_resolved == current_resolved:
