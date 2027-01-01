@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.11
+// @version      0.1.12
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -741,6 +741,24 @@
       );
     }
 
+    function renderOtherLanguageLinks(entry) {
+      if (!row) return false;
+      const otherIds = entry && entry.otherLanguageIds;
+      if (!otherIds || typeof otherIds !== "object") return false;
+      let rendered = false;
+      for (const [lang, id] of Object.entries(otherIds)) {
+        if (!lang || !Number.isInteger(id) || id <= 0 || id === galleryId) continue;
+        const iso = LANGUAGE_ISO_MAP[lang] || lang;
+        const matchLink = document.createElement("a");
+        matchLink.className = "n2k-btn n2k-btn-secondary";
+        matchLink.href = `/g/${id}/`;
+        matchLink.textContent = `Open ${iso}`;
+        row.appendChild(matchLink);
+        rendered = true;
+      }
+      return rendered;
+    }
+
     function renderRow(entry) {
       lastEntry = entry;
       setCachedCardStatus(String(galleryId), entry);
@@ -787,6 +805,8 @@
           resolveKomgaUrl();
         }
 
+        renderOtherLanguageLinks(entry);
+
         row.appendChild(makeDetailButton("Refresh metadata", "n2k-btn n2k-btn-secondary", () => runAction("refresh")));
         if (canDelete) {
           row.appendChild(makeDetailButton("Redownload", "n2k-btn n2k-btn-secondary", () => runAction("redownload")));
@@ -800,19 +820,27 @@
 
       const match = entry.seriesMatch;
       let renderedMatchLink = false;
-      if (match && match.kind === "in_series" && match.matchedGalleryIds && typeof match.matchedGalleryIds === "object") {
+      if (
+        match &&
+        match.kind === "in_series" &&
+        match.sameLanguage &&
+        match.matchedGalleryIds &&
+        typeof match.matchedGalleryIds === "object"
+      ) {
         const entries = Object.entries(match.matchedGalleryIds).filter(
-          ([lang, id]) => Boolean(lang) && Number.isInteger(id) && id > 0,
+          ([lang, id]) => Boolean(lang) && Number.isInteger(id) && id > 0 && id !== galleryId,
         );
-        for (const [lang, id] of entries) {
-          const iso = LANGUAGE_ISO_MAP[lang] || lang;
+        for (const [, id] of entries) {
           const matchLink = document.createElement("a");
           matchLink.className = "n2k-btn n2k-btn-secondary";
           matchLink.href = `/g/${id}/`;
-          matchLink.textContent = match.sameLanguage ? "Open local" : `Open ${iso}`;
+          matchLink.textContent = "Open local";
           row.appendChild(matchLink);
           renderedMatchLink = true;
         }
+      }
+      if (renderOtherLanguageLinks(entry)) {
+        renderedMatchLink = true;
       }
 
       if (!renderedMatchLink) {
@@ -870,6 +898,7 @@
           progress: 0,
           komgaUrl: null,
           seriesMatch: null,
+          otherLanguageIds: {},
         };
         renderRow(entry);
         if (isActive(entry.downloadStatus)) {
