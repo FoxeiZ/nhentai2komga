@@ -204,7 +204,7 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 4,
             "localChapterCount": 2,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
 
         # missing earlier chapter (2 between 1 and 3)
@@ -218,7 +218,7 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 2,
-            "matchedGalleryId": 950303,
+            "matchedGalleryIds": {"english": 950303},
         }
 
         # other language new chapter
@@ -229,14 +229,14 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 4,
             "localChapterCount": 2,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
 
         # other language duplicate chapter
         assert statuses["950307"]["fileStatus"] == "in_diff_lang"
         assert statuses["950307"]["seriesMatch"]["kind"] == "in_series"
         assert statuses["950307"]["seriesMatch"]["sameLanguage"] is False
-        assert statuses["950307"]["seriesMatch"]["matchedGalleryId"] == 950301
+        assert statuses["950307"]["seriesMatch"]["matchedGalleryIds"] == {"english": 950301}
 
         # missing <Number> in local CBZ counts as 1 -> in_series, not new_chapter
         assert statuses["950311"]["seriesMatch"]["kind"] == "in_series"
@@ -305,7 +305,7 @@ async def test_series_status_matches_spelled_numeral_via_english_title(client: T
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 2,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
         assert statuses["950404"]["fileStatus"] == "in_diff_lang"
         assert statuses["950404"]["seriesMatch"] == {
@@ -314,7 +314,7 @@ async def test_series_status_matches_spelled_numeral_via_english_title(client: T
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 2,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
         assert statuses["950405"]["seriesMatch"] is None
     finally:
@@ -374,7 +374,7 @@ async def test_series_status_matches_satsume_and_legacy_counter_dir(client: Test
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 1,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
         assert statuses["950502"]["seriesMatch"] == {
             "kind": "new_chapter",
@@ -382,7 +382,7 @@ async def test_series_status_matches_satsume_and_legacy_counter_dir(client: Test
             "localLanguages": ["english"],
             "chapterNumber": 4,
             "localChapterCount": 1,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
         assert statuses["950503"]["seriesMatch"] is None
     finally:
@@ -452,7 +452,7 @@ async def test_series_status_zero_disk_io_after_scan(client: TestClient) -> None
             "localLanguages": ["english"],
             "chapterNumber": 2,
             "localChapterCount": 1,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
         assert statuses["960105"]["fileStatus"] == "in_diff_lang"
         assert statuses["960105"]["seriesMatch"] == {
@@ -461,7 +461,7 @@ async def test_series_status_zero_disk_io_after_scan(client: TestClient) -> None
             "localLanguages": ["english"],
             "chapterNumber": 2,
             "localChapterCount": 1,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
         assert statuses["960106"]["fileStatus"] == "not_found"
         assert statuses["960106"]["seriesMatch"] is None
@@ -515,7 +515,7 @@ async def test_refresh_cbz_dir_reindexes_updated_series_and_number(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 2,
             "localChapterCount": 1,
-            "matchedGalleryId": 960201,
+            "matchedGalleryIds": {"english": 960201},
         }
         assert statuses["960204"]["seriesMatch"] == {
             "kind": "new_chapter",
@@ -523,7 +523,7 @@ async def test_refresh_cbz_dir_reindexes_updated_series_and_number(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 1,
-            "matchedGalleryId": None,
+            "matchedGalleryIds": {},
         }
     finally:
         shutil.rmtree(series_dir, ignore_errors=True)
@@ -570,9 +570,19 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             {"1.jpg": b"a"},
         )
         write_test_cbz(
+            en_dir / "960407.cbz",
+            make_comic_info_xml("Mixed Lang Vikala Test", en_dir.name, number=7),
+            {"1.jpg": b"e"},
+        )
+        write_test_cbz(
             en_dir / "960408.cbz",
             make_comic_info_xml("Mixed Lang Vikala Test", en_dir.name, number=8),
             {"1.jpg": b"b"},
+        )
+        write_test_cbz(
+            ja_dir / "960417.cbz",
+            make_comic_info_xml("Mixed Lang Vikala Test", ja_dir.name, number=7),
+            {"1.jpg": b"f"},
         )
         write_test_cbz(
             ja_dir / "960411.cbz",
@@ -593,6 +603,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
                     {"id": 960508, "title": "Mixed Lang Vikala Test 8-satsume", "language": "japanese"},
                     {"id": 960512, "title": "Mixed Lang Vikala Test 12-satsume", "language": "japanese"},
                     {"id": 960513, "title": "Mixed Lang Vikala Test 13-satsume", "language": "japanese"},
+                    {"id": 960607, "title": "Mixed Lang Vikala Test 7", "language": "chinese"},
                     {"id": 960612, "title": "Mixed Lang Vikala Test 12", "language": "chinese"},
                     {"id": 960613, "title": "Mixed Lang Vikala Test 13", "language": "chinese"},
                     {"id": 960711, "title": "Mixed Lang Vikala Test 11", "language": "english"},
@@ -609,8 +620,8 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "sameLanguage": False,
             "localLanguages": ["english"],
             "chapterNumber": 8,
-            "localChapterCount": 2,
-            "matchedGalleryId": 960408,
+            "localChapterCount": 3,
+            "matchedGalleryIds": {"english": 960408},
         }
 
         # chapter 12 duplicate upload in japanese stays in_series same language
@@ -620,8 +631,8 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "sameLanguage": True,
             "localLanguages": ["japanese"],
             "chapterNumber": 12,
-            "localChapterCount": 2,
-            "matchedGalleryId": 960412,
+            "localChapterCount": 3,
+            "matchedGalleryIds": {"japanese": 960412},
         }
 
         # chapter 13 missing in every language stays new_chapter same language
@@ -631,8 +642,19 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "sameLanguage": True,
             "localLanguages": ["japanese"],
             "chapterNumber": 13,
-            "localChapterCount": 2,
-            "matchedGalleryId": None,
+            "localChapterCount": 3,
+            "matchedGalleryIds": {},
+        }
+
+        # chinese chapter 7 exists in both english and japanese with distinct gallery ids
+        assert statuses["960607"]["fileStatus"] == "in_diff_lang"
+        assert statuses["960607"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": False,
+            "localLanguages": ["english", "japanese"],
+            "chapterNumber": 7,
+            "localChapterCount": 6,
+            "matchedGalleryIds": {"english": 960407, "japanese": 960417},
         }
 
         # chinese chapter 12 matches only japanese which holds chapter 12
@@ -642,8 +664,8 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "sameLanguage": False,
             "localLanguages": ["japanese"],
             "chapterNumber": 12,
-            "localChapterCount": 2,
-            "matchedGalleryId": 960412,
+            "localChapterCount": 3,
+            "matchedGalleryIds": {"japanese": 960412},
         }
 
         # chinese chapter 13 missing in every language reports all local languages
@@ -653,8 +675,8 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "sameLanguage": False,
             "localLanguages": ["english", "japanese"],
             "chapterNumber": 13,
-            "localChapterCount": 4,
-            "matchedGalleryId": None,
+            "localChapterCount": 6,
+            "matchedGalleryIds": {},
         }
 
         # english chapter 11 already exists in japanese
@@ -664,8 +686,8 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "sameLanguage": False,
             "localLanguages": ["japanese"],
             "chapterNumber": 11,
-            "localChapterCount": 2,
-            "matchedGalleryId": 960411,
+            "localChapterCount": 3,
+            "matchedGalleryIds": {"japanese": 960411},
         }
     finally:
         shutil.rmtree(en_dir, ignore_errors=True)

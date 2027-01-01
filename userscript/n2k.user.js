@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.9
+// @version      0.1.11
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -798,10 +798,29 @@
       const addLabel = fs === "missing" || ds === "partial" ? "Resume in n2k" : "Add to n2k";
       row.appendChild(makeDetailButton(addLabel, "n2k-btn n2k-btn-primary", () => runAction("download")));
 
-      const hint = resolveSeriesMatchBadge(entry) || BADGE_LABELS[fs];
-      if (hint) {
-        const hintVariant = hint.variant === "accent" || hint.variant === "outline" ? "accent" : "";
-        row.appendChild(makeStatusPill(hint.text, hintVariant));
+      const match = entry.seriesMatch;
+      let renderedMatchLink = false;
+      if (match && match.kind === "in_series" && match.matchedGalleryIds && typeof match.matchedGalleryIds === "object") {
+        const entries = Object.entries(match.matchedGalleryIds).filter(
+          ([lang, id]) => Boolean(lang) && Number.isInteger(id) && id > 0,
+        );
+        for (const [lang, id] of entries) {
+          const iso = LANGUAGE_ISO_MAP[lang] || lang;
+          const matchLink = document.createElement("a");
+          matchLink.className = "n2k-btn n2k-btn-secondary";
+          matchLink.href = `/g/${id}/`;
+          matchLink.textContent = match.sameLanguage ? "Open local" : `Open ${iso}`;
+          row.appendChild(matchLink);
+          renderedMatchLink = true;
+        }
+      }
+
+      if (!renderedMatchLink) {
+        const hint = resolveSeriesMatchBadge(entry) || BADGE_LABELS[fs];
+        if (hint) {
+          const hintVariant = hint.variant === "accent" || hint.variant === "outline" ? "accent" : "";
+          row.appendChild(makeStatusPill(hint.text, hintVariant));
+        }
       }
 
       if (fs === "missing" && canDelete) {

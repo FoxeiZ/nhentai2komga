@@ -34,7 +34,7 @@ class SeriesMatchResult(TypedDict):
     localLanguages: list[str]
     chapterNumber: int
     localChapterCount: int
-    matchedGalleryId: int | None
+    matchedGalleryIds: dict[str, int]
 
 
 __all__ = (
@@ -989,12 +989,12 @@ class _GalleryScanner:
                         "localLanguages": [normalized_lang],
                         "chapterNumber": chapter_number,
                         "localChapterCount": same_count,
-                        "matchedGalleryId": same_matched_id,
+                        "matchedGalleryIds": {normalized_lang: same_matched_id},
                     }
 
         other_chapter_langs: list[str] = []
         other_chapter_count = 0
-        other_matched_id: int | None = None
+        other_matched_ids: dict[str, int] = {}
         other_all_langs: list[str] = []
         other_all_count = 0
 
@@ -1017,8 +1017,7 @@ class _GalleryScanner:
             if lang_matched_id is not None:
                 other_chapter_langs.append(lang)
                 other_chapter_count += lang_count
-                if other_matched_id is None:
-                    other_matched_id = lang_matched_id
+                other_matched_ids[lang] = lang_matched_id
 
         if other_chapter_langs:
             return {
@@ -1027,7 +1026,7 @@ class _GalleryScanner:
                 "localLanguages": other_chapter_langs,
                 "chapterNumber": chapter_number,
                 "localChapterCount": other_chapter_count,
-                "matchedGalleryId": other_matched_id,
+                "matchedGalleryIds": other_matched_ids,
             }
 
         if same_count:
@@ -1037,7 +1036,7 @@ class _GalleryScanner:
                 "localLanguages": [normalized_lang],
                 "chapterNumber": chapter_number,
                 "localChapterCount": same_count,
-                "matchedGalleryId": None,
+                "matchedGalleryIds": {},
             }
 
         if other_all_count:
@@ -1047,7 +1046,7 @@ class _GalleryScanner:
                 "localLanguages": other_all_langs,
                 "chapterNumber": chapter_number,
                 "localChapterCount": other_all_count,
-                "matchedGalleryId": None,
+                "matchedGalleryIds": {},
             }
 
         return None
