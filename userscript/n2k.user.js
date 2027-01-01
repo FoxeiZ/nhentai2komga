@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.4
+// @version      0.1.5
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -32,6 +32,13 @@
     available: { text: "Available", color: "var(--success)" },
   };
 
+  const LANGUAGE_ISO_MAP = {
+    english: "en",
+    japanese: "ja",
+    chinese: "zh",
+    korean: "ko",
+  };
+
   GM_addStyle(`
     .n2k-badge {
       position: absolute;
@@ -48,6 +55,10 @@
       border-radius: 3px;
       pointer-events: none;
       z-index: 5;
+    }
+    .n2k-badge-highlight {
+      border-color: var(--success);
+      font-weight: 600;
     }
     .n2k-dimmed img {
       opacity: 0.7;
@@ -370,18 +381,46 @@
     return `${pct}%`;
   }
 
+  function resolveSeriesMatchBadge(entry) {
+    const match = entry && entry.seriesMatch;
+    if (!match || !match.kind) return null;
+    const langs = Array.isArray(match.localLanguages) ? match.localLanguages : [];
+    const isoList = langs.map((lang) => LANGUAGE_ISO_MAP[lang] || lang).filter(Boolean).join("/");
+    if (match.kind === "new_chapter") {
+      if (match.sameLanguage) {
+        return { text: "New chapter", color: "var(--success)", dim: false, highlight: true };
+      }
+      return {
+        text: isoList ? `New ch (have ${isoList})` : "New ch (diff lang)",
+        color: "var(--info)",
+        dim: false,
+        highlight: true,
+      };
+    }
+    if (match.kind === "in_series") {
+      if (match.sameLanguage) {
+        return { text: "In series", color: "var(--warning)", dim: true, highlight: false };
+      }
+      return { text: "In diff lang", color: "var(--info)", dim: true, highlight: false };
+    }
+    return null;
+  }
+
   function applyCardBadge(card, entry) {
     const cover = card.querySelector("a.cover");
     if (!cover) return;
 
     let text = "";
     let color = "";
+    let dim = true;
+    let highlight = false;
     if (entry.downloadStatus === "pending") {
       text = "Pending...";
     } else if (entry.downloadStatus === "downloading") {
       text = `Downloading ${formatProgress(entry)}`;
     } else {
-      const meta = BADGE_LABELS[entry.fileStatus];
+      const seriesMeta = resolveSeriesMatchBadge(entry);
+      const meta = seriesMeta || BADGE_LABELS[entry.fileStatus];
       if (!meta) {
         const old = cover.querySelector(".n2k-badge");
         if (old) old.remove();
@@ -390,21 +429,33 @@
       }
       text = meta.text;
       color = meta.color;
+      dim = meta.dim !== false;
+      highlight = Boolean(meta.highlight);
     }
 
     // skip dom mutation when badge already matches to avoid observer loops
     const existing = cover.querySelector(".n2k-badge");
-    if (existing && existing.textContent === text && existing.dataset.color === color) {
+    const wantDim = dim ? "1" : "0";
+    const wantHl = highlight ? "1" : "0";
+    if (
+      existing &&
+      existing.textContent === text &&
+      existing.dataset.color === color &&
+      existing.dataset.dim === wantDim &&
+      existing.dataset.hl === wantHl
+    ) {
       return;
     }
     if (existing) existing.remove();
 
     cover.style.position = "relative";
-    cover.classList.add("n2k-dimmed");
+    cover.classList.toggle("n2k-dimmed", dim);
     const badge = document.createElement("div");
-    badge.className = "n2k-badge";
+    badge.className = highlight ? "n2k-badge n2k-badge-highlight" : "n2k-badge";
     badge.textContent = text;
     badge.dataset.color = color;
+    badge.dataset.dim = wantDim;
+    badge.dataset.hl = wantHl;
     if (color) badge.style.color = color;
     cover.appendChild(badge);
   }
@@ -694,7 +745,7 @@
         return;
       }
 
-      const hint = BADGE_LABELS[fs];
+      const hint = resolveSeriesMatchBadge(entry) || BADGE_LABELS[fs];
       if (hint) {
         const span = document.createElement("span");
         span.className = "n2k-status-text";
@@ -758,6 +809,7 @@
           total: null,
           progress: 0,
           komgaUrl: null,
+          seriesMatch: null,
         };
         renderRow(entry);
         if (isActive(entry.downloadStatus)) {
