@@ -204,6 +204,7 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 4,
             "localChapterCount": 2,
+            "matchedGalleryId": None,
         }
 
         # missing earlier chapter (2 between 1 and 3)
@@ -217,6 +218,7 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 2,
+            "matchedGalleryId": 950303,
         }
 
         # other language new chapter
@@ -227,12 +229,14 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 4,
             "localChapterCount": 2,
+            "matchedGalleryId": None,
         }
 
         # other language duplicate chapter
         assert statuses["950307"]["fileStatus"] == "in_diff_lang"
         assert statuses["950307"]["seriesMatch"]["kind"] == "in_series"
         assert statuses["950307"]["seriesMatch"]["sameLanguage"] is False
+        assert statuses["950307"]["seriesMatch"]["matchedGalleryId"] == 950301
 
         # missing <Number> in local CBZ counts as 1 -> in_series, not new_chapter
         assert statuses["950311"]["seriesMatch"]["kind"] == "in_series"
@@ -301,6 +305,7 @@ async def test_series_status_matches_spelled_numeral_via_english_title(client: T
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 2,
+            "matchedGalleryId": None,
         }
         assert statuses["950404"]["fileStatus"] == "in_diff_lang"
         assert statuses["950404"]["seriesMatch"] == {
@@ -309,6 +314,7 @@ async def test_series_status_matches_spelled_numeral_via_english_title(client: T
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 2,
+            "matchedGalleryId": None,
         }
         assert statuses["950405"]["seriesMatch"] is None
     finally:
@@ -368,6 +374,7 @@ async def test_series_status_matches_satsume_and_legacy_counter_dir(client: Test
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 1,
+            "matchedGalleryId": None,
         }
         assert statuses["950502"]["seriesMatch"] == {
             "kind": "new_chapter",
@@ -375,6 +382,7 @@ async def test_series_status_matches_satsume_and_legacy_counter_dir(client: Test
             "localLanguages": ["english"],
             "chapterNumber": 4,
             "localChapterCount": 1,
+            "matchedGalleryId": None,
         }
         assert statuses["950503"]["seriesMatch"] is None
     finally:
@@ -444,6 +452,7 @@ async def test_series_status_zero_disk_io_after_scan(client: TestClient) -> None
             "localLanguages": ["english"],
             "chapterNumber": 2,
             "localChapterCount": 1,
+            "matchedGalleryId": None,
         }
         assert statuses["960105"]["fileStatus"] == "in_diff_lang"
         assert statuses["960105"]["seriesMatch"] == {
@@ -452,6 +461,7 @@ async def test_series_status_zero_disk_io_after_scan(client: TestClient) -> None
             "localLanguages": ["english"],
             "chapterNumber": 2,
             "localChapterCount": 1,
+            "matchedGalleryId": None,
         }
         assert statuses["960106"]["fileStatus"] == "not_found"
         assert statuses["960106"]["seriesMatch"] is None
@@ -505,6 +515,7 @@ async def test_refresh_cbz_dir_reindexes_updated_series_and_number(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 2,
             "localChapterCount": 1,
+            "matchedGalleryId": 960201,
         }
         assert statuses["960204"]["seriesMatch"] == {
             "kind": "new_chapter",
@@ -512,6 +523,7 @@ async def test_refresh_cbz_dir_reindexes_updated_series_and_number(client: TestC
             "localLanguages": ["english"],
             "chapterNumber": 3,
             "localChapterCount": 1,
+            "matchedGalleryId": None,
         }
     finally:
         shutil.rmtree(series_dir, ignore_errors=True)
@@ -598,6 +610,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["english"],
             "chapterNumber": 8,
             "localChapterCount": 2,
+            "matchedGalleryId": 960408,
         }
 
         # chapter 12 duplicate upload in japanese stays in_series same language
@@ -608,6 +621,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["japanese"],
             "chapterNumber": 12,
             "localChapterCount": 2,
+            "matchedGalleryId": 960412,
         }
 
         # chapter 13 missing in every language stays new_chapter same language
@@ -618,6 +632,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["japanese"],
             "chapterNumber": 13,
             "localChapterCount": 2,
+            "matchedGalleryId": None,
         }
 
         # chinese chapter 12 matches only japanese which holds chapter 12
@@ -628,6 +643,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["japanese"],
             "chapterNumber": 12,
             "localChapterCount": 2,
+            "matchedGalleryId": 960412,
         }
 
         # chinese chapter 13 missing in every language reports all local languages
@@ -638,6 +654,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["english", "japanese"],
             "chapterNumber": 13,
             "localChapterCount": 4,
+            "matchedGalleryId": None,
         }
 
         # english chapter 11 already exists in japanese
@@ -648,6 +665,7 @@ async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapt
             "localLanguages": ["japanese"],
             "chapterNumber": 11,
             "localChapterCount": 2,
+            "matchedGalleryId": 960411,
         }
     finally:
         shutil.rmtree(en_dir, ignore_errors=True)

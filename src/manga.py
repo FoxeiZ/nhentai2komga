@@ -34,6 +34,7 @@ class SeriesMatchResult(TypedDict):
     localLanguages: list[str]
     chapterNumber: int
     localChapterCount: int
+    matchedGalleryId: int | None
 
 
 __all__ = (
@@ -618,7 +619,7 @@ class _GalleryScanner:
 
         self._gallery_dirs: dict[_Language, dict[_TitleDir, list[GalleryCbzFile]]] = {}
         self._chapter_files: dict[int, GalleryCbzFile] = {}
-        self._dir_chapters: dict[_Language, dict[_TitleDir, set[int]]] = {}
+        self._dir_chapters: dict[_Language, dict[_TitleDir, dict[int, int]]] = {}
         self._dir_keys: dict[_Language, dict[_TitleDir, tuple[set[str], set[str]]]] = {}
         self._dir_partial_ids: dict[_Language, dict[_TitleDir, set[int]]] = {}
         self._folder_index: dict[_Language, dict[str, set[_TitleDir]]] = {}
@@ -694,14 +695,15 @@ class _GalleryScanner:
         if not chapter_files:
             return
 
-        chapters: set[int] = set()
+        chapters: dict[int, int] = {}
         series_keys: set[str] = set()
-        for info in infos:
+        for chapter_file, info in zip(chapter_files, infos, strict=False):
             if isinstance(info, BaseException):
-                chapters.add(1)
+                chapters.setdefault(1, chapter_file.id)
                 continue
             number = info.get("number")
-            chapters.add(number if isinstance(number, int) else 1)
+            chapter_num = number if isinstance(number, int) else 1
+            chapters.setdefault(chapter_num, chapter_file.id)
             series_keys.update(_title_keys(info.get("series")))
 
         folder_keys = _title_keys(dir_name)
@@ -973,22 +975,26 @@ class _GalleryScanner:
         if normalized_lang in SUPPORTED_LANGUAGES:
             same_dirs = self._find_matching_dirs_from_index(gallery_title, normalized_lang)
             if same_dirs:
-                same_chapters: set[int] = set()
+                same_matched_id: int | None = None
                 lang_chapters = self._dir_chapters.get(normalized_lang, {})
                 for name, files in same_dirs:
-                    same_chapters.update(lang_chapters.get(name, {1}))
+                    dir_chapters = lang_chapters.get(name, {})
+                    if same_matched_id is None and chapter_number in dir_chapters:
+                        same_matched_id = dir_chapters[chapter_number]
                     same_count += len(files)
-                if chapter_number in same_chapters:
+                if same_matched_id is not None:
                     return {
                         "kind": "in_series",
                         "sameLanguage": True,
                         "localLanguages": [normalized_lang],
                         "chapterNumber": chapter_number,
                         "localChapterCount": same_count,
+                        "matchedGalleryId": same_matched_id,
                     }
 
         other_chapter_langs: list[str] = []
         other_chapter_count = 0
+        other_matched_id: int | None = None
         other_all_langs: list[str] = []
         other_all_count = 0
 
@@ -999,16 +1005,20 @@ class _GalleryScanner:
             if not other_dirs:
                 continue
             lang_chapters = self._dir_chapters.get(lang, {})
-            lang_chapter_set: set[int] = set()
+            lang_matched_id: int | None = None
             lang_count = 0
             for name, files in other_dirs:
-                lang_chapter_set.update(lang_chapters.get(name, {1}))
+                dir_chapters = lang_chapters.get(name, {})
+                if lang_matched_id is None and chapter_number in dir_chapters:
+                    lang_matched_id = dir_chapters[chapter_number]
                 lang_count += len(files)
             other_all_langs.append(lang)
             other_all_count += lang_count
-            if chapter_number in lang_chapter_set:
+            if lang_matched_id is not None:
                 other_chapter_langs.append(lang)
                 other_chapter_count += lang_count
+                if other_matched_id is None:
+                    other_matched_id = lang_matched_id
 
         if other_chapter_langs:
             return {
@@ -1017,6 +1027,7 @@ class _GalleryScanner:
                 "localLanguages": other_chapter_langs,
                 "chapterNumber": chapter_number,
                 "localChapterCount": other_chapter_count,
+                "matchedGalleryId": other_matched_id,
             }
 
         if same_count:
@@ -1026,6 +1037,7 @@ class _GalleryScanner:
                 "localLanguages": [normalized_lang],
                 "chapterNumber": chapter_number,
                 "localChapterCount": same_count,
+                "matchedGalleryId": None,
             }
 
         if other_all_count:
@@ -1035,6 +1047,7 @@ class _GalleryScanner:
                 "localLanguages": other_all_langs,
                 "chapterNumber": chapter_number,
                 "localChapterCount": other_all_count,
+                "matchedGalleryId": None,
             }
 
         return None
