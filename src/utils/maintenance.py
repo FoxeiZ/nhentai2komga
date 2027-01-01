@@ -141,6 +141,7 @@ async def refresh_stale_offline_metadata(
                 cbz_file = chapter_files[gid]
                 await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, fresh, cbz_file._info_file)
                 cbz_file.invalidate_info_cache()
+                await GalleryScanner.refresh_cbz_dir(cbz_file.path)
                 refreshed_ids.append(str(gid))
         except Exception as exc:
             logger.warning("batch metadata refresh failed for series %d: %s", gid, exc)

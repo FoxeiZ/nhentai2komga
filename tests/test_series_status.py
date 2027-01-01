@@ -1,6 +1,8 @@
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import asyncio
+import os
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,7 +12,7 @@ from src.client.nhentai import NhentaiClientWithCache
 from src.config import Config
 from src.downloader import DownloadPool, DownloadProgressWithLock
 from src.enums import DownloadStatus
-from src.manga import GalleryScanner
+from src.manga import GalleryCbzFile, GalleryScanner, _GalleryScanner, rewrite_cbz_comic_info
 from src.routes.series import render_html_page
 from src.utils.auth import create_api_key, create_user, delete_user
 
@@ -377,4 +379,169 @@ async def test_series_status_matches_satsume_and_legacy_counter_dir(client: Test
         assert statuses["950503"]["seriesMatch"] is None
     finally:
         shutil.rmtree(vikala_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
+
+
+async def test_series_status_zero_disk_io_after_scan(client: TestClient) -> None:
+    root = Path(Config.gallery_path)
+    series_dir = root / "english" / "index test series"
+    partial_only_dir = root / "english" / "only partial series"
+    try:
+        write_test_cbz(
+            series_dir / "960101.cbz",
+            make_comic_info_xml("Indexed English Title", series_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        raw_in_series = series_dir / "960102"
+        raw_in_series.mkdir(parents=True, exist_ok=True)
+        (raw_in_series / "1.jpg").write_bytes(b"p")
+
+        raw_only = partial_only_dir / "960103"
+        raw_only.mkdir(parents=True, exist_ok=True)
+        (raw_only / "1.jpg").write_bytes(b"p")
+
+        GalleryScanner.clear_gallery_dirs()
+        await GalleryScanner.scan(root)
+
+        def _forbid_io(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("unexpected disk io during status batch")
+
+        with (
+            patch.object(GalleryCbzFile, "get_info", side_effect=_forbid_io),
+            patch.object(Path, "exists", side_effect=_forbid_io),
+            patch.object(os, "scandir", side_effect=_forbid_io),
+        ):
+            resp = client.post(
+                "/api/v1/series/status",
+                json={
+                    "items": [
+                        {"id": 960101, "title": "Index Test Series 1", "language": "english"},
+                        {"id": 960102, "title": "Index Test Series 2", "language": "english"},
+                        {"id": 960103, "title": "Only Partial Series", "language": "english"},
+                        {"id": 960104, "title": "Index Test Series 2", "language": "english"},
+                        {
+                            "id": 960105,
+                            "title": "Different JP Title | Indexed English Title 2",
+                            "language": "japanese",
+                        },
+                        {"id": 960106, "title": "Completely Absent Work", "language": "english"},
+                    ]
+                },
+            )
+
+        assert resp.status_code == 200
+        statuses = resp.json()["statuses"]
+        assert statuses["960101"]["fileStatus"] == "converted"
+        assert statuses["960101"]["seriesMatch"] is None
+        assert statuses["960102"]["fileStatus"] == "missing"
+        assert statuses["960102"]["seriesMatch"] is None
+        assert statuses["960103"]["fileStatus"] == "missing"
+        assert statuses["960103"]["seriesMatch"] is None
+        assert statuses["960104"]["fileStatus"] == "not_found"
+        assert statuses["960104"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 2,
+            "localChapterCount": 1,
+        }
+        assert statuses["960105"]["fileStatus"] == "in_diff_lang"
+        assert statuses["960105"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": False,
+            "localLanguages": ["english"],
+            "chapterNumber": 2,
+            "localChapterCount": 1,
+        }
+        assert statuses["960106"]["fileStatus"] == "not_found"
+        assert statuses["960106"]["seriesMatch"] is None
+    finally:
+        shutil.rmtree(series_dir, ignore_errors=True)
+        shutil.rmtree(partial_only_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
+
+
+async def test_refresh_cbz_dir_reindexes_updated_series_and_number(client: TestClient) -> None:
+    root = Path(Config.gallery_path)
+    series_dir = root / "english" / "old series name"
+    try:
+        cbz_path = series_dir / "960201.cbz"
+        write_test_cbz(
+            cbz_path,
+            make_comic_info_xml("Old Series Title", series_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+        await GalleryScanner.scan(root)
+
+        cbz_file = await GalleryScanner.get_chapter_file(960201)
+        assert cbz_file is not None
+
+        updated_gallery = make_test_gallery(
+            960201,
+            title="Old Series Name 2 | New Reindexed Title 2",
+            language="english",
+        )
+        rewrite_cbz_comic_info(cbz_path, updated_gallery, cbz_file._info_file)  # type: ignore[arg-type]
+        cbz_file.invalidate_info_cache()
+        await GalleryScanner.refresh_cbz_dir(cbz_path)
+
+        resp = client.post(
+            "/api/v1/series/status",
+            json={
+                "items": [
+                    {"id": 960202, "title": "Unrelated JP | Old Series Title 2", "language": "english"},
+                    {"id": 960203, "title": "Unrelated JP | New Reindexed Title 2", "language": "english"},
+                    {"id": 960204, "title": "Unrelated JP | New Reindexed Title 3", "language": "english"},
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        statuses = resp.json()["statuses"]
+        assert statuses["960202"]["seriesMatch"] is None
+        assert statuses["960203"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 2,
+            "localChapterCount": 1,
+        }
+        assert statuses["960204"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 3,
+            "localChapterCount": 1,
+        }
+    finally:
+        shutil.rmtree(series_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
+
+
+async def test_gallery_scanner_concurrent_ensure_scanned_runs_once() -> None:
+    root = Path(Config.gallery_path)
+    series_dir = root / "english" / "lock test series"
+    scan_calls = 0
+    original_scan = _GalleryScanner._scan_unlocked
+
+    async def _counting_scan(self: _GalleryScanner, path: Path) -> None:
+        nonlocal scan_calls
+        scan_calls += 1
+        await asyncio.sleep(0.05)
+        await original_scan(self, path)
+
+    try:
+        write_test_cbz(
+            series_dir / "960301.cbz",
+            make_comic_info_xml("Lock Test Series", series_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+
+        with patch.object(_GalleryScanner, "_scan_unlocked", autospec=True, side_effect=_counting_scan):
+            await asyncio.gather(*(GalleryScanner._ensure_scanned() for _ in range(5)))
+
+        assert scan_calls == 1
+    finally:
+        shutil.rmtree(series_dir, ignore_errors=True)
         GalleryScanner.clear_gallery_dirs()

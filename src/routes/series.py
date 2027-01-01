@@ -24,10 +24,8 @@ from ..manga import (
     SUPPORTED_IMAGE_TYPES,
     GalleryScanner,
     SeriesMatchResult,
-    check_file_status,
     check_file_status_gallery,
     clean_and_parse_title,
-    find_series_match,
     make_gallery_path,
     rewrite_cbz_comic_info,
 )
@@ -792,18 +790,12 @@ async def post_series_status(
         language = str(item.get("language") or "english").strip().lower() or "english"
         parsed_title = clean_and_parse_title(raw_title)
 
-        try:
-            if await GalleryScanner.get_chapter_file(gallery_id) is not None:
-                file_status_value = FileStatus.CONVERTED.value
-            else:
-                file_status = await check_file_status(
-                    gallery_id=gallery_id,
-                    gallery_title=parsed_title,
-                    gallery_language=language,
-                )
-                file_status_value = file_status.value
-        except ValueError:
-            file_status_value = FileStatus.NOT_FOUND.value
+        file_status, series_match = await GalleryScanner.resolve_status_and_series_match(
+            gallery_id=gallery_id,
+            gallery_title=parsed_title,
+            gallery_language=language,
+        )
+        file_status_value = file_status.value
 
         download_status: str | None = None
         downloaded: int | None = None
@@ -826,9 +818,8 @@ async def post_series_status(
             else None
         )
 
-        series_match: SeriesMatchResult | None = None
-        if file_status_value in (FileStatus.NOT_FOUND.value, FileStatus.IN_DIFF_LANG.value):
-            series_match = await find_series_match(parsed_title, language)
+        if file_status_value not in (FileStatus.NOT_FOUND.value, FileStatus.IN_DIFF_LANG.value):
+            series_match = None
 
         statuses[str(gallery_id)] = {
             "fileStatus": file_status_value,
@@ -1213,6 +1204,7 @@ async def refresh_series_metadata(series_id: str):
                 await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, gallery, cbz_file._info_file)
                 cbz_file.invalidate_info_cache()
                 await cbz_file.get_info()
+                await GalleryScanner.refresh_cbz_dir(cbz_file.path)
                 cbz_updated = True
             except Exception as e:
                 logger.error("failed to rewrite ComicInfo.xml for gallery %d: %s", gallery_id, e)

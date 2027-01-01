@@ -599,7 +599,14 @@ class _GalleryDir:
 class _GalleryScanner:
     __slots__ = (
         "_chapter_files",
+        "_dir_chapters",
+        "_dir_keys",
+        "_dir_partial_ids",
+        "_folder_index",
         "_gallery_dirs",
+        "_partial_ids",
+        "_scan_lock",
+        "_series_index",
         "last_scanned",
         "path",
     )
@@ -611,6 +618,13 @@ class _GalleryScanner:
 
         self._gallery_dirs: dict[_Language, dict[_TitleDir, list[GalleryCbzFile]]] = {}
         self._chapter_files: dict[int, GalleryCbzFile] = {}
+        self._dir_chapters: dict[_Language, dict[_TitleDir, set[int]]] = {}
+        self._dir_keys: dict[_Language, dict[_TitleDir, tuple[set[str], set[str]]]] = {}
+        self._dir_partial_ids: dict[_Language, dict[_TitleDir, set[int]]] = {}
+        self._folder_index: dict[_Language, dict[str, set[_TitleDir]]] = {}
+        self._series_index: dict[_Language, dict[str, set[_TitleDir]]] = {}
+        self._partial_ids: dict[int, set[tuple[_Language, _TitleDir]]] = {}
+        self._scan_lock: asyncio.Lock = asyncio.Lock()
 
     @property
     def should_scan(self) -> bool:
@@ -619,29 +633,117 @@ class _GalleryScanner:
             return True
         return (datetime.now() - self.last_scanned).total_seconds() > 3600
 
+    async def _ensure_scanned(self) -> None:
+        if not self.should_scan:
+            return
+        async with self._scan_lock:
+            if self.should_scan:
+                await self._scan_unlocked(self.path)
+
+    def _deindex_dir(self, lang: _Language, dir_name: _TitleDir) -> None:
+        old_keys = self._dir_keys.get(lang, {}).pop(dir_name, None)
+        if old_keys is not None:
+            folder_keys, series_keys = old_keys
+            folder_map = self._folder_index.get(lang)
+            if folder_map is not None:
+                for key in folder_keys:
+                    dirs = folder_map.get(key)
+                    if dirs is not None:
+                        dirs.discard(dir_name)
+                        if not dirs:
+                            del folder_map[key]
+            series_map = self._series_index.get(lang)
+            if series_map is not None:
+                for key in series_keys:
+                    dirs = series_map.get(key)
+                    if dirs is not None:
+                        dirs.discard(dir_name)
+                        if not dirs:
+                            del series_map[key]
+
+        chapters_map = self._dir_chapters.get(lang)
+        if chapters_map is not None:
+            chapters_map.pop(dir_name, None)
+
+        old_partials = self._dir_partial_ids.get(lang, {}).pop(dir_name, None)
+        if old_partials is not None:
+            dir_token = (lang, dir_name)
+            for gid in old_partials:
+                owners = self._partial_ids.get(gid)
+                if owners is not None:
+                    owners.discard(dir_token)
+                    if not owners:
+                        del self._partial_ids[gid]
+
+    def _index_dir(
+        self,
+        lang: _Language,
+        dir_name: _TitleDir,
+        chapter_files: list[GalleryCbzFile],
+        infos: list[ComicInfoDict | BaseException],
+        partial_ids: set[int],
+    ) -> None:
+        self._deindex_dir(lang, dir_name)
+
+        if partial_ids:
+            self._dir_partial_ids.setdefault(lang, {})[dir_name] = partial_ids
+            dir_token = (lang, dir_name)
+            for gid in partial_ids:
+                self._partial_ids.setdefault(gid, set()).add(dir_token)
+
+        if not chapter_files:
+            return
+
+        chapters: set[int] = set()
+        series_keys: set[str] = set()
+        for info in infos:
+            if isinstance(info, BaseException):
+                chapters.add(1)
+                continue
+            number = info.get("number")
+            chapters.add(number if isinstance(number, int) else 1)
+            series_keys.update(_title_keys(info.get("series")))
+
+        folder_keys = _title_keys(dir_name)
+        self._dir_chapters.setdefault(lang, {})[dir_name] = chapters
+        self._dir_keys.setdefault(lang, {})[dir_name] = (folder_keys, series_keys)
+
+        folder_map = self._folder_index.setdefault(lang, {})
+        for key in folder_keys:
+            folder_map.setdefault(key, set()).add(dir_name)
+
+        series_map = self._series_index.setdefault(lang, {})
+        for key in series_keys:
+            series_map.setdefault(key, set()).add(dir_name)
+
     async def gallery_dirs(
         self,
     ) -> dict[_Language, dict[_TitleDir, list[GalleryCbzFile]]]:
         """Get the scanned directories."""
-        if self.should_scan:
-            await self.scan(self.path)
+        await self._ensure_scanned()
         return self._gallery_dirs
 
     async def chapter_files(self) -> dict[int, GalleryCbzFile]:
         """Get the scanned chapter files, relative to gallery dir."""
-        if self.should_scan:
-            await self.scan(self.path)
+        await self._ensure_scanned()
         return self._chapter_files
 
-    async def _scan_gallery_dir(self, path: str | Path) -> list[GalleryCbzFile]:
+    async def _scan_gallery_dir_entries(self, path: str | Path) -> tuple[list[GalleryCbzFile], set[int]]:
         path = Path(path)
         if not path.is_dir():
-            return []
+            return [], set()
 
-        def _scan():
-            return [entry.path for entry in os.scandir(path) if entry.is_file() and entry.name.lower().endswith(".cbz")]
+        def _scan() -> tuple[list[str], set[int]]:
+            cbz_paths: list[str] = []
+            partial_ids: set[int] = set()
+            for entry in os.scandir(path):
+                if entry.is_file() and entry.name.lower().endswith(".cbz"):
+                    cbz_paths.append(entry.path)
+                elif entry.is_dir() and entry.name.isdigit():
+                    partial_ids.add(int(entry.name))
+            return cbz_paths, partial_ids
 
-        paths = await asyncio.to_thread(_scan)
+        paths, partial_ids = await asyncio.to_thread(_scan)
         cbz_files: list[GalleryCbzFile] = []
         for entry_path in paths:
             try:
@@ -651,7 +753,7 @@ class _GalleryScanner:
                 continue
             self._chapter_files[cbz.id] = cbz
             cbz_files.append(cbz)
-        return cbz_files
+        return cbz_files, partial_ids
 
     def add_gallery_dir(self, lang: _Language, dir_name: _TitleDir) -> Callable[[], Coroutine[None, None, None]]:
         """Only an entry for the directory for future use."""
@@ -663,6 +765,15 @@ class _GalleryScanner:
 
         return lambda: self.scan_gallery_dir(lang, dir_name, sort=False)
 
+    async def refresh_cbz_dir(self, cbz_path: Path) -> None:
+        """Re-scan and re-index the directory containing a rewritten CBZ."""
+        dir_name = cbz_path.parent.name
+        lang = cbz_path.parent.parent.name.lower()
+        if lang not in SUPPORTED_LANGUAGES or not self._gallery_dirs:
+            return
+        async with self._scan_lock:
+            await self.scan_gallery_dir(lang, dir_name, sort=False)
+
     async def scan_gallery_dir(self, lang: _Language, dir_name: _TitleDir, *, sort: bool = True) -> None:
         """Add a scanned directory to the internal storage."""
         if lang not in self._gallery_dirs:
@@ -670,35 +781,48 @@ class _GalleryScanner:
 
         dir_path = Path(self.path) / lang / dir_name
         if not dir_path.is_dir():
-            return
-
-        chapter_files = await self._scan_gallery_dir(dir_path)
-        if not chapter_files:
             self.remove_gallery_dir(lang, dir_name)
             return
 
-        async def _sort_info(
-            chapter_files: list[GalleryCbzFile],
-        ) -> list[GalleryCbzFile]:
-            results = await asyncio.gather(*(g.get_info() for g in chapter_files), return_exceptions=True)
-            gallery_info_pairs: list[tuple[GalleryCbzFile, ComicInfoDict]] = []
-            for chapter, result in zip(chapter_files, results, strict=False):
-                if isinstance(result, BaseException):
-                    logger.warning("failed to read info for CBZ '%s': %s", chapter.path, result)
-                    gallery_info_pairs.append((chapter, {}))
-                else:
-                    gallery_info_pairs.append((chapter, result))
-            gallery_info_pairs.sort(key=lambda pair: pair[1].get("number") or pair[0].id or 0)
-            return [pair[0] for pair in gallery_info_pairs]
+        # remove stale chapter file mappings before rescanning
+        if prev_files := self._gallery_dirs.get(lang, {}).get(dir_name):
+            for file in prev_files:
+                self._chapter_files.pop(file.id, None)
 
-        chapter_files = await _sort_info(chapter_files)
-        self._gallery_dirs[lang][dir_name] = chapter_files
+        chapter_files, partial_ids = await self._scan_gallery_dir_entries(dir_path)
+        if not chapter_files:
+            self._gallery_dirs[lang].pop(dir_name, None)
+            self._index_dir(lang, dir_name, [], [], partial_ids)
+            return
+
+        results = await asyncio.gather(*(g.get_info() for g in chapter_files), return_exceptions=True)
+        gallery_info_pairs: list[tuple[GalleryCbzFile, ComicInfoDict | BaseException]] = []
+        for chapter, result in zip(chapter_files, results, strict=False):
+            if isinstance(result, BaseException):
+                logger.warning("failed to read info for CBZ '%s': %s", chapter.path, result)
+            gallery_info_pairs.append((chapter, result))
+
+        def _sort_key(pair: tuple[GalleryCbzFile, ComicInfoDict | BaseException]) -> int:
+            info = pair[1]
+            if not isinstance(info, BaseException):
+                number = info.get("number")
+                if isinstance(number, int) and number:
+                    return number
+            return pair[0].id or 0
+
+        gallery_info_pairs.sort(key=_sort_key)
+        sorted_files = [pair[0] for pair in gallery_info_pairs]
+        sorted_infos = [pair[1] for pair in gallery_info_pairs]
+        self._gallery_dirs[lang][dir_name] = sorted_files
+        self._index_dir(lang, dir_name, sorted_files, sorted_infos, partial_ids)
 
         if sort:
             self._gallery_dirs[lang] = dict(sorted(self._gallery_dirs[lang].items(), key=lambda item: item[0]))
 
     def remove_gallery_dir(self, lang: _Language, dir_name: _TitleDir) -> bool:
         """Remove a gallery directory from the internal storage."""
+        self._deindex_dir(lang, dir_name)
+
         if lang not in self._gallery_dirs:
             return False
 
@@ -716,10 +840,20 @@ class _GalleryScanner:
         """Clear all gallery directories from the internal storage."""
         self._gallery_dirs.clear()
         self._chapter_files.clear()
+        self._dir_chapters.clear()
+        self._dir_keys.clear()
+        self._dir_partial_ids.clear()
+        self._folder_index.clear()
+        self._series_index.clear()
+        self._partial_ids.clear()
         self.last_scanned = None
 
     async def scan(self, path: Path) -> None:
         """Scan the directory and store its path."""
+        async with self._scan_lock:
+            await self._scan_unlocked(path)
+
+    async def _scan_unlocked(self, path: Path) -> None:
         if not path.is_dir():
             return
 
@@ -741,6 +875,9 @@ class _GalleryScanner:
                     for existing_dir in list(self._gallery_dirs[existing_lang].keys()):
                         self.remove_gallery_dir(existing_lang, existing_dir)
                     self._gallery_dirs.pop(existing_lang, None)
+                    self._dir_partial_ids.pop(existing_lang, None)
+                    self._folder_index.pop(existing_lang, None)
+                    self._series_index.pop(existing_lang, None)
 
             for le_name, le_path in lang_entries:
                 try:
@@ -756,7 +893,10 @@ class _GalleryScanner:
                     sub_entries = await asyncio.to_thread(_scan_subdirs, le_path)
                     seen_dirs = {se_name for se_name, _ in sub_entries}
 
-                    for existing_dir in list(self._gallery_dirs.get(le_name, {}).keys()):
+                    known_dirs = set(self._gallery_dirs.get(le_name, {}).keys()) | set(
+                        self._dir_partial_ids.get(le_name, {}).keys()
+                    )
+                    for existing_dir in list(known_dirs):
                         if existing_dir not in seen_dirs:
                             self.remove_gallery_dir(le_name, existing_dir)
 
@@ -785,6 +925,113 @@ class _GalleryScanner:
 
         self.last_scanned = datetime.now()
 
+    def _find_matching_dirs_from_index(
+        self, gallery_title: ParsedMangaTitle, lang: str
+    ) -> list[tuple[_TitleDir, list[GalleryCbzFile]]]:
+        lang_dirs = self._gallery_dirs.get(lang)
+        if not lang_dirs:
+            return []
+
+        main_keys = _title_keys(gallery_title["main_title"])
+        if main_keys:
+            folder_map = self._folder_index.get(lang, {})
+            matched_names: set[_TitleDir] = set()
+            for key in main_keys:
+                if names := folder_map.get(key):
+                    matched_names.update(names)
+            if matched_names:
+                return [(name, lang_dirs[name]) for name in sorted(matched_names) if lang_dirs.get(name)]
+
+        eng_keys = _title_keys(gallery_title.get("english_title"))
+        if eng_keys:
+            series_map = self._series_index.get(lang, {})
+            matched_names = set()
+            for key in eng_keys:
+                if names := series_map.get(key):
+                    matched_names.update(names)
+            if matched_names:
+                return [(name, lang_dirs[name]) for name in sorted(matched_names) if lang_dirs.get(name)]
+
+        return []
+
+    async def find_matching_dirs(
+        self, gallery_title: ParsedMangaTitle, lang: str
+    ) -> list[tuple[_TitleDir, list[GalleryCbzFile]]]:
+        """Find directories matching main_title or english_title via the in-memory index."""
+        await self._ensure_scanned()
+        return self._find_matching_dirs_from_index(gallery_title, lang)
+
+    def _build_series_match_from_index(
+        self, gallery_title: ParsedMangaTitle, normalized_lang: str
+    ) -> SeriesMatchResult | None:
+        if not _title_keys(gallery_title["main_title"]) and not _title_keys(gallery_title.get("english_title")):
+            return None
+
+        same_language = False
+        matched_languages: list[str] = []
+        local_chapters: set[int] = set()
+        local_count = 0
+
+        if normalized_lang in SUPPORTED_LANGUAGES:
+            same_dirs = self._find_matching_dirs_from_index(gallery_title, normalized_lang)
+            if same_dirs:
+                same_language = True
+                matched_languages = [normalized_lang]
+                lang_chapters = self._dir_chapters.get(normalized_lang, {})
+                for name, files in same_dirs:
+                    local_chapters.update(lang_chapters.get(name, {1}))
+                    local_count += len(files)
+
+        if not local_count:
+            for lang in SUPPORTED_LANGUAGES:
+                if lang == normalized_lang:
+                    continue
+                other_dirs = self._find_matching_dirs_from_index(gallery_title, lang)
+                if other_dirs:
+                    matched_languages.append(lang)
+                    lang_chapters = self._dir_chapters.get(lang, {})
+                    for name, files in other_dirs:
+                        local_chapters.update(lang_chapters.get(name, {1}))
+                        local_count += len(files)
+
+        if not local_count:
+            return None
+
+        chapter_number = gallery_title["chapter_number"]
+        kind: Literal["new_chapter", "in_series"] = "in_series" if chapter_number in local_chapters else "new_chapter"
+        return {
+            "kind": kind,
+            "sameLanguage": same_language,
+            "localLanguages": matched_languages,
+            "chapterNumber": chapter_number,
+            "localChapterCount": local_count,
+        }
+
+    async def resolve_status_and_series_match(
+        self,
+        gallery_id: int,
+        gallery_title: ParsedMangaTitle,
+        gallery_language: str,
+    ) -> tuple[FileStatus, SeriesMatchResult | None]:
+        """Resolve local file status and series match using only in-memory indices."""
+        await self._ensure_scanned()
+
+        if gallery_id in self._chapter_files:
+            return FileStatus.CONVERTED, None
+
+        if gallery_id in self._partial_ids:
+            return FileStatus.MISSING, None
+
+        normalized_lang = gallery_language.strip().lower()
+        series_match = self._build_series_match_from_index(gallery_title, normalized_lang)
+        if normalized_lang not in SUPPORTED_LANGUAGES:
+            return FileStatus.NOT_FOUND, series_match
+
+        if series_match is not None and not series_match["sameLanguage"]:
+            return FileStatus.IN_DIFF_LANG, series_match
+
+        return FileStatus.NOT_FOUND, series_match
+
     async def contains(self, lang: _Language, dir_name: _TitleDir) -> _GalleryDir | None:
         """Check if the scanned directories contain a specific file."""
         gallery_dirs = await self.gallery_dirs()
@@ -798,9 +1045,12 @@ class _GalleryScanner:
         target_norm = _normalize_folder_key(dir_name)
         if not target_norm:
             return None
-        for existing_name, files in lang_dirs.items():
-            if _normalize_folder_key(existing_name) == target_norm and files:
-                return _GalleryDir(path=Path(self.path) / lang / existing_name, files=files)
+        candidates = self._folder_index.get(lang, {}).get(target_norm)
+        if candidates:
+            for existing_name in sorted(candidates):
+                files = lang_dirs.get(existing_name)
+                if files and _normalize_folder_key(existing_name) == target_norm:
+                    return _GalleryDir(path=Path(self.path) / lang / existing_name, files=files)
         return None
 
     async def get_gallery_paginate(self, lang: _Language, limit: int = 20, page: int = 1) -> _GalleryPaginate:
@@ -993,6 +1243,9 @@ async def _find_dirs_by_title(
     lang: str,
     all_dirs: dict[_Language, dict[_TitleDir, list[GalleryCbzFile]]],
 ) -> list[tuple[_TitleDir, list[GalleryCbzFile]]]:
+    if all_dirs is GalleryScanner._gallery_dirs:
+        return await GalleryScanner.find_matching_dirs(gallery_title, lang)
+
     lang_dirs = all_dirs.get(lang, {})
     if not lang_dirs:
         return []
@@ -1284,61 +1537,16 @@ async def find_series_match(
     gallery_language: str,
 ) -> SeriesMatchResult | None:
     """find an exact-normalized local series folder matching main_title or english_title across languages"""
-    if not _title_keys(gallery_title["main_title"]) and not _title_keys(gallery_title.get("english_title")):
-        return None
-
-    all_dirs = await GalleryScanner.gallery_dirs()
-    normalized_lang = gallery_language.strip().lower()
-    same_language = False
-    matched_languages: list[str] = []
-    matched_files: list[GalleryCbzFile] = []
-
-    if normalized_lang in SUPPORTED_LANGUAGES:
-        same_dirs = await _find_dirs_by_title(gallery_title, normalized_lang, all_dirs)
-        if same_dirs:
-            same_language = True
-            matched_languages = [normalized_lang]
-            matched_files = [f for _, files in same_dirs for f in files]
-
-    if not matched_files:
-        for lang in SUPPORTED_LANGUAGES:
-            if lang == normalized_lang:
-                continue
-            other_dirs = await _find_dirs_by_title(gallery_title, lang, all_dirs)
-            if other_dirs:
-                matched_languages.append(lang)
-                matched_files.extend(f for _, files in other_dirs for f in files)
-
-    if not matched_files:
-        return None
-
-    info_results = await asyncio.gather(*(f.get_info() for f in matched_files), return_exceptions=True)
-    local_chapters: set[int] = set()
-    for res in info_results:
-        if isinstance(res, BaseException):
-            local_chapters.add(1)
-            continue
-        number = res.get("number")
-        local_chapters.add(number if isinstance(number, int) else 1)
-
-    chapter_number = gallery_title["chapter_number"]
-    kind: Literal["new_chapter", "in_series"] = "in_series" if chapter_number in local_chapters else "new_chapter"
-    return {
-        "kind": kind,
-        "sameLanguage": same_language,
-        "localLanguages": matched_languages,
-        "chapterNumber": chapter_number,
-        "localChapterCount": len(matched_files),
-    }
+    await GalleryScanner._ensure_scanned()
+    return GalleryScanner._build_series_match_from_index(gallery_title, gallery_language.strip().lower())
 
 
 async def _check_other_languages(gallery_title: ParsedMangaTitle, current_language: str) -> bool:
     """Helper function to check if gallery exists in other languages."""
-    all_dirs = await GalleryScanner.gallery_dirs()
     other_languages = [lang for lang in SUPPORTED_LANGUAGES if lang != current_language]
 
     for lang in other_languages:
-        if await _find_dirs_by_title(gallery_title, lang, all_dirs):
+        if await GalleryScanner.find_matching_dirs(gallery_title, lang):
             return True
 
     return False
