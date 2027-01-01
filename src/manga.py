@@ -967,45 +967,77 @@ class _GalleryScanner:
         if not _title_keys(gallery_title["main_title"]) and not _title_keys(gallery_title.get("english_title")):
             return None
 
-        same_language = False
-        matched_languages: list[str] = []
-        local_chapters: set[int] = set()
-        local_count = 0
+        chapter_number = gallery_title["chapter_number"]
+        same_count = 0
 
         if normalized_lang in SUPPORTED_LANGUAGES:
             same_dirs = self._find_matching_dirs_from_index(gallery_title, normalized_lang)
             if same_dirs:
-                same_language = True
-                matched_languages = [normalized_lang]
+                same_chapters: set[int] = set()
                 lang_chapters = self._dir_chapters.get(normalized_lang, {})
                 for name, files in same_dirs:
-                    local_chapters.update(lang_chapters.get(name, {1}))
-                    local_count += len(files)
+                    same_chapters.update(lang_chapters.get(name, {1}))
+                    same_count += len(files)
+                if chapter_number in same_chapters:
+                    return {
+                        "kind": "in_series",
+                        "sameLanguage": True,
+                        "localLanguages": [normalized_lang],
+                        "chapterNumber": chapter_number,
+                        "localChapterCount": same_count,
+                    }
 
-        if not local_count:
-            for lang in SUPPORTED_LANGUAGES:
-                if lang == normalized_lang:
-                    continue
-                other_dirs = self._find_matching_dirs_from_index(gallery_title, lang)
-                if other_dirs:
-                    matched_languages.append(lang)
-                    lang_chapters = self._dir_chapters.get(lang, {})
-                    for name, files in other_dirs:
-                        local_chapters.update(lang_chapters.get(name, {1}))
-                        local_count += len(files)
+        other_chapter_langs: list[str] = []
+        other_chapter_count = 0
+        other_all_langs: list[str] = []
+        other_all_count = 0
 
-        if not local_count:
-            return None
+        for lang in SUPPORTED_LANGUAGES:
+            if lang == normalized_lang:
+                continue
+            other_dirs = self._find_matching_dirs_from_index(gallery_title, lang)
+            if not other_dirs:
+                continue
+            lang_chapters = self._dir_chapters.get(lang, {})
+            lang_chapter_set: set[int] = set()
+            lang_count = 0
+            for name, files in other_dirs:
+                lang_chapter_set.update(lang_chapters.get(name, {1}))
+                lang_count += len(files)
+            other_all_langs.append(lang)
+            other_all_count += lang_count
+            if chapter_number in lang_chapter_set:
+                other_chapter_langs.append(lang)
+                other_chapter_count += lang_count
 
-        chapter_number = gallery_title["chapter_number"]
-        kind: Literal["new_chapter", "in_series"] = "in_series" if chapter_number in local_chapters else "new_chapter"
-        return {
-            "kind": kind,
-            "sameLanguage": same_language,
-            "localLanguages": matched_languages,
-            "chapterNumber": chapter_number,
-            "localChapterCount": local_count,
-        }
+        if other_chapter_langs:
+            return {
+                "kind": "in_series",
+                "sameLanguage": False,
+                "localLanguages": other_chapter_langs,
+                "chapterNumber": chapter_number,
+                "localChapterCount": other_chapter_count,
+            }
+
+        if same_count:
+            return {
+                "kind": "new_chapter",
+                "sameLanguage": True,
+                "localLanguages": [normalized_lang],
+                "chapterNumber": chapter_number,
+                "localChapterCount": same_count,
+            }
+
+        if other_all_count:
+            return {
+                "kind": "new_chapter",
+                "sameLanguage": False,
+                "localLanguages": other_all_langs,
+                "chapterNumber": chapter_number,
+                "localChapterCount": other_all_count,
+            }
+
+        return None
 
     async def resolve_status_and_series_match(
         self,

@@ -545,3 +545,111 @@ async def test_gallery_scanner_concurrent_ensure_scanned_runs_once() -> None:
     finally:
         shutil.rmtree(series_dir, ignore_errors=True)
         GalleryScanner.clear_gallery_dirs()
+
+
+async def test_series_status_mixed_language_chapters_do_not_false_flag_new_chapter(client: TestClient) -> None:
+    root = Path(Config.gallery_path)
+    en_dir = root / "english" / "mixed lang vikala test"
+    ja_dir = root / "japanese" / "mixed lang vikala test"
+    try:
+        write_test_cbz(
+            en_dir / "960401.cbz",
+            make_comic_info_xml("Mixed Lang Vikala Test", en_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        write_test_cbz(
+            en_dir / "960408.cbz",
+            make_comic_info_xml("Mixed Lang Vikala Test", en_dir.name, number=8),
+            {"1.jpg": b"b"},
+        )
+        write_test_cbz(
+            ja_dir / "960411.cbz",
+            make_comic_info_xml("Mixed Lang Vikala Test", ja_dir.name, number=11),
+            {"1.jpg": b"c"},
+        )
+        write_test_cbz(
+            ja_dir / "960412.cbz",
+            make_comic_info_xml("Mixed Lang Vikala Test", ja_dir.name, number=12),
+            {"1.jpg": b"d"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+
+        resp = client.post(
+            "/api/v1/series/status",
+            json={
+                "items": [
+                    {"id": 960508, "title": "Mixed Lang Vikala Test 8-satsume", "language": "japanese"},
+                    {"id": 960512, "title": "Mixed Lang Vikala Test 12-satsume", "language": "japanese"},
+                    {"id": 960513, "title": "Mixed Lang Vikala Test 13-satsume", "language": "japanese"},
+                    {"id": 960612, "title": "Mixed Lang Vikala Test 12", "language": "chinese"},
+                    {"id": 960613, "title": "Mixed Lang Vikala Test 13", "language": "chinese"},
+                    {"id": 960711, "title": "Mixed Lang Vikala Test 11", "language": "english"},
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        statuses = resp.json()["statuses"]
+
+        # chapter 8 already exists in english, must not report new_chapter for japanese
+        assert statuses["960508"]["fileStatus"] == "in_diff_lang"
+        assert statuses["960508"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": False,
+            "localLanguages": ["english"],
+            "chapterNumber": 8,
+            "localChapterCount": 2,
+        }
+
+        # chapter 12 duplicate upload in japanese stays in_series same language
+        assert statuses["960512"]["fileStatus"] == "not_found"
+        assert statuses["960512"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": True,
+            "localLanguages": ["japanese"],
+            "chapterNumber": 12,
+            "localChapterCount": 2,
+        }
+
+        # chapter 13 missing in every language stays new_chapter same language
+        assert statuses["960513"]["fileStatus"] == "not_found"
+        assert statuses["960513"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": True,
+            "localLanguages": ["japanese"],
+            "chapterNumber": 13,
+            "localChapterCount": 2,
+        }
+
+        # chinese chapter 12 matches only japanese which holds chapter 12
+        assert statuses["960612"]["fileStatus"] == "in_diff_lang"
+        assert statuses["960612"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": False,
+            "localLanguages": ["japanese"],
+            "chapterNumber": 12,
+            "localChapterCount": 2,
+        }
+
+        # chinese chapter 13 missing in every language reports all local languages
+        assert statuses["960613"]["fileStatus"] == "in_diff_lang"
+        assert statuses["960613"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": False,
+            "localLanguages": ["english", "japanese"],
+            "chapterNumber": 13,
+            "localChapterCount": 4,
+        }
+
+        # english chapter 11 already exists in japanese
+        assert statuses["960711"]["fileStatus"] == "in_diff_lang"
+        assert statuses["960711"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": False,
+            "localLanguages": ["japanese"],
+            "chapterNumber": 11,
+            "localChapterCount": 2,
+        }
+    finally:
+        shutil.rmtree(en_dir, ignore_errors=True)
+        shutil.rmtree(ja_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
