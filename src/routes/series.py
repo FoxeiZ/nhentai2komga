@@ -23,9 +23,11 @@ from ..enums import DownloadStatus, FileStatus, Permission
 from ..manga import (
     SUPPORTED_IMAGE_TYPES,
     GalleryScanner,
+    SeriesMatchResult,
     check_file_status,
     check_file_status_gallery,
     clean_and_parse_title,
+    find_series_match,
     make_gallery_path,
     rewrite_cbz_comic_info,
 )
@@ -738,6 +740,7 @@ class BatchStatusEntryDto(TypedDict):
     total: int | None
     progress: float
     komgaUrl: str | None
+    seriesMatch: SeriesMatchResult | None
 
 
 class BatchStatusResponseDto(TypedDict):
@@ -823,6 +826,10 @@ async def post_series_status(
             else None
         )
 
+        series_match: SeriesMatchResult | None = None
+        if file_status_value in (FileStatus.NOT_FOUND.value, FileStatus.IN_DIFF_LANG.value):
+            series_match = await find_series_match(parsed_title, language)
+
         statuses[str(gallery_id)] = {
             "fileStatus": file_status_value,
             "downloadStatus": download_status,
@@ -831,6 +838,7 @@ async def post_series_status(
             "total": total,
             "progress": progress,
             "komgaUrl": komga_url,
+            "seriesMatch": series_match,
         }
 
     return {

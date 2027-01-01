@@ -14,7 +14,7 @@ from src.manga import GalleryScanner
 from src.routes.series import render_html_page
 from src.utils.auth import create_api_key, create_user, delete_user
 
-from .conftest import make_test_gallery, write_off_test_cbz
+from .conftest import make_comic_info_xml, make_test_gallery, write_off_test_cbz, write_test_cbz
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -145,3 +145,99 @@ def test_render_html_page_mobile_layout_prevents_cover_stretch_and_overflow() ->
     assert "@media (max-width: 520px)" in html
     assert "flex-direction: column;" in html
     assert "max-width: 240px;" in html
+
+
+async def test_series_status_reports_series_match_across_languages(client: TestClient) -> None:
+    root = Path(Config.gallery_path)
+    en_dir = root / "english" / "dosukebe elf test"
+    unnum_dir = root / "english" / "single work test"
+    try:
+        # local chapters 1 and 3 in english
+        write_test_cbz(
+            en_dir / "950301.cbz",
+            make_comic_info_xml("Dosukebe Elf Test", en_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        write_test_cbz(
+            en_dir / "950303.cbz",
+            make_comic_info_xml("Dosukebe Elf Test", en_dir.name, number=3),
+            {"1.jpg": b"b"},
+        )
+        # local unnumbered work (truly missing <Number> tag counts as 1)
+        write_test_cbz(
+            unnum_dir / "950310.cbz",
+            (
+                "<ComicInfo><Title>Single Work Test</Title>"
+                f"<Series>Single Work Test</Series><Folder>{unnum_dir.name}</Folder></ComicInfo>"
+            ),
+            {"1.jpg": b"c"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+
+        resp = client.post(
+            "/api/v1/series/status",
+            json={
+                "items": [
+                    {"id": 950301, "title": "Dosukebe Elf Test 1", "language": "english"},
+                    {"id": 950304, "title": "Dosukebe Elf Test 4", "language": "english"},
+                    {"id": 950302, "title": "Dosukebe Elf Test 2", "language": "english"},
+                    {"id": 950305, "title": "Dosukebe Elf Test 3", "language": "english"},
+                    {"id": 950306, "title": "Dosukebe Elf Test 4", "language": "japanese"},
+                    {"id": 950307, "title": "Dosukebe Elf Test 1", "language": "japanese"},
+                    {"id": 950311, "title": "Single Work Test", "language": "english"},
+                    {"id": 950320, "title": "Dosukebe Elf Alt Story 4", "language": "english"},
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        statuses = resp.json()["statuses"]
+
+        assert statuses["950301"]["fileStatus"] == "converted"
+        assert statuses["950301"]["seriesMatch"] is None
+
+        assert statuses["950304"]["fileStatus"] == "not_found"
+        assert statuses["950304"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 4,
+            "localChapterCount": 2,
+        }
+
+        # missing earlier chapter (2 between 1 and 3)
+        assert statuses["950302"]["seriesMatch"]["kind"] == "new_chapter"
+        assert statuses["950302"]["seriesMatch"]["chapterNumber"] == 2
+
+        # same chapter number in same language (re-upload / alt id)
+        assert statuses["950305"]["seriesMatch"] == {
+            "kind": "in_series",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 3,
+            "localChapterCount": 2,
+        }
+
+        # other language new chapter
+        assert statuses["950306"]["fileStatus"] == "in_diff_lang"
+        assert statuses["950306"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": False,
+            "localLanguages": ["english"],
+            "chapterNumber": 4,
+            "localChapterCount": 2,
+        }
+
+        # other language duplicate chapter
+        assert statuses["950307"]["fileStatus"] == "in_diff_lang"
+        assert statuses["950307"]["seriesMatch"]["kind"] == "in_series"
+        assert statuses["950307"]["seriesMatch"]["sameLanguage"] is False
+
+        # missing <Number> in local CBZ counts as 1 -> in_series, not new_chapter
+        assert statuses["950311"]["seriesMatch"]["kind"] == "in_series"
+
+        # unrelated title must not fuzzy match
+        assert statuses["950320"]["seriesMatch"] is None
+    finally:
+        shutil.rmtree(en_dir, ignore_errors=True)
+        shutil.rmtree(unnum_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()

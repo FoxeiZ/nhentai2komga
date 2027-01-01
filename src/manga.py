@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Literal, Self, TypedDict, TypeVar, cast, overload
 
 from .config import Config
 from .enums import FileStatus
@@ -20,12 +20,20 @@ from .utils.xml import ComicInfoDict, ComicInfoXML, XMLIOWriter
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
-    from typing import ClassVar, Literal
+    from typing import ClassVar
 
     from ._types.nhentai import GalleryDetailResponse, ParsedMangaTitle
 
     _Language = Literal["english", "japanese", "chinese", "korean"] | str
     _TitleDir = str
+
+
+class SeriesMatchResult(TypedDict):
+    kind: Literal["new_chapter", "in_series"]
+    sameLanguage: bool
+    localLanguages: list[str]
+    chapterNumber: int
+    localChapterCount: int
 
 
 __all__ = (
@@ -35,11 +43,13 @@ __all__ = (
     "CbzPageManifestEntry",
     "GalleryCbzFile",
     "GalleryScanner",
+    "SeriesMatchResult",
     "UnsupportedLanguageError",
     "check_file_status",
     "check_file_status_gallery",
     "clean_and_parse_title",
     "clean_title",
+    "find_series_match",
     "format_bytes",
     "image_sort_key",
     "make_gallery_path",
@@ -1192,6 +1202,69 @@ def rewrite_cbz_comic_info(
         info_file.unlink(missing_ok=True)
 
     return total_images
+
+
+async def find_series_match(
+    gallery_title: ParsedMangaTitle,
+    gallery_language: str,
+) -> SeriesMatchResult | None:
+    """find an exact-normalized local series folder matching the gallery title across languages"""
+    main_title = gallery_title["main_title"]
+    target_keys = {k for k in (remove_special_characters(main_title).lower(), _normalize_folder_key(main_title)) if k}
+    if not target_keys:
+        return None
+
+    all_dirs = await GalleryScanner.gallery_dirs()
+
+    def _collect(lang: str) -> list[GalleryCbzFile]:
+        matched: list[GalleryCbzFile] = []
+        for existing_name, files in all_dirs.get(lang, {}).items():
+            if files and _normalize_folder_key(existing_name) in target_keys:
+                matched.extend(files)
+        return matched
+
+    normalized_lang = gallery_language.strip().lower()
+    same_language = False
+    matched_languages: list[str] = []
+    matched_files: list[GalleryCbzFile] = []
+
+    if normalized_lang in SUPPORTED_LANGUAGES:
+        same_files = _collect(normalized_lang)
+        if same_files:
+            same_language = True
+            matched_languages = [normalized_lang]
+            matched_files = same_files
+
+    if not matched_files:
+        for lang in SUPPORTED_LANGUAGES:
+            if lang == normalized_lang:
+                continue
+            other_files = _collect(lang)
+            if other_files:
+                matched_languages.append(lang)
+                matched_files.extend(other_files)
+
+    if not matched_files:
+        return None
+
+    info_results = await asyncio.gather(*(f.get_info() for f in matched_files), return_exceptions=True)
+    local_chapters: set[int] = set()
+    for res in info_results:
+        if isinstance(res, BaseException):
+            local_chapters.add(1)
+            continue
+        number = res.get("number")
+        local_chapters.add(number if isinstance(number, int) else 1)
+
+    chapter_number = gallery_title["chapter_number"]
+    kind: Literal["new_chapter", "in_series"] = "in_series" if chapter_number in local_chapters else "new_chapter"
+    return {
+        "kind": kind,
+        "sameLanguage": same_language,
+        "localLanguages": matched_languages,
+        "chapterNumber": chapter_number,
+        "localChapterCount": len(matched_files),
+    }
 
 
 async def _check_other_languages(gallery_title: ParsedMangaTitle, current_language: str) -> bool:
