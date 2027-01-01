@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.7
+// @version      0.1.8
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -78,26 +78,45 @@
       gap: 6px;
       margin-top: 8px;
     }
-    .n2k-status-text {
-      font-size: 13px;
-      color: var(--text-primary);
-      margin-right: 4px;
-    }
     .n2k-status-pill {
+      position: relative;
       display: inline-flex;
       align-items: center;
-      padding: 4px 8px;
-      font-size: 12px;
-      line-height: 1.3;
+      box-sizing: border-box;
+      max-width: 100%;
+      padding: 10px 12px;
+      font: inherit;
+      font-size: 13px;
+      line-height: 18px;
       font-weight: 600;
       background: var(--bg-elevated);
-      color: var(--text-primary);
-      border: 1px solid var(--border-strong);
+      background: color-mix(in srgb, var(--bg-elevated) 65%, transparent);
+      color: var(--text-secondary);
+      border: 1px solid transparent;
       border-radius: 3px;
+      overflow: hidden;
+      white-space: nowrap;
     }
     .n2k-status-pill-accent {
+      background: var(--bg-elevated);
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
       border-color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 45%, transparent);
       color: var(--text-bright);
+    }
+    .n2k-status-pill-error {
+      background: var(--bg-elevated);
+      background: color-mix(in srgb, var(--error) 14%, transparent);
+      color: var(--error);
+      white-space: normal;
+    }
+    .n2k-status-pill-bar {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 3px;
+      background: var(--accent);
+      pointer-events: none;
     }
     .n2k-listing-notice {
       position: fixed;
@@ -607,10 +626,17 @@
     return { title, language };
   }
 
-  function makeStatusPill(text, accent) {
+  function makeStatusPill(text, variant, progress) {
     const pill = document.createElement("span");
-    pill.className = accent ? "n2k-status-pill n2k-status-pill-accent" : "n2k-status-pill";
+    pill.className = variant ? `n2k-status-pill n2k-status-pill-${variant}` : "n2k-status-pill";
     pill.textContent = text;
+    if (typeof progress === "number" && Number.isFinite(progress)) {
+      const clamped = Math.max(0, Math.min(100, progress));
+      const bar = document.createElement("span");
+      bar.className = "n2k-status-pill-bar";
+      bar.style.width = `${clamped}%`;
+      pill.appendChild(bar);
+    }
     return pill;
   }
 
@@ -727,13 +753,13 @@
 
       if (ds === "pending") {
         row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
-        row.appendChild(makeStatusPill("Pending...", false));
+        row.appendChild(makeStatusPill("Pending...", ""));
         return;
       }
 
       if (ds === "downloading") {
         row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
-        row.appendChild(makeStatusPill(`Downloading ${formatProgress(entry)}`, false));
+        row.appendChild(makeStatusPill(`Downloading ${formatProgress(entry)}`, "", entry.progress || 0));
         return;
       }
 
@@ -774,7 +800,8 @@
 
       const hint = resolveSeriesMatchBadge(entry) || BADGE_LABELS[fs];
       if (hint) {
-        row.appendChild(makeStatusPill(hint.text, hint.variant === "accent"));
+        const hintVariant = hint.variant === "accent" || hint.variant === "outline" ? "accent" : "";
+        row.appendChild(makeStatusPill(hint.text, hintVariant));
       }
 
       if (fs === "missing" && canDelete) {
@@ -783,7 +810,7 @@
       }
 
       if (ds === "failed" || ds === "cancelled") {
-        row.appendChild(makeStatusPill(ds === "failed" ? "Failed" : "Cancelled", false));
+        row.appendChild(makeStatusPill(ds === "failed" ? "Failed" : "Cancelled", ds === "failed" ? "error" : ""));
       }
     }
 
@@ -803,10 +830,7 @@
     async function fetchInitialStatus() {
       if (destroyed || !row) return;
       row.textContent = "";
-      const loading = document.createElement("span");
-      loading.className = "n2k-status-text";
-      loading.textContent = "n2k: Checking...";
-      row.appendChild(loading);
+      row.appendChild(makeStatusPill("Checking...", ""));
 
       const { title, language } = getDetailMetadata();
       try {
@@ -837,10 +861,7 @@
       } catch (err) {
         if (destroyed || !row) return;
         row.textContent = "";
-        const errSpan = document.createElement("span");
-        errSpan.className = "n2k-status-text";
-        errSpan.textContent = `n2k error: ${err.message}`;
-        row.appendChild(errSpan);
+        row.appendChild(makeStatusPill(err.message || "Request failed", "error"));
         row.appendChild(
           makeDetailButton("Settings", "n2k-btn n2k-btn-secondary", () => openSettingsDialog(fetchInitialStatus)),
         );
