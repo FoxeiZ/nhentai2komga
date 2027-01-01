@@ -130,22 +130,23 @@ async def refresh_stale_offline_metadata(
     failed = 0
 
     for idx, (_, gid) in enumerate(batch):
-        if await pool.is_active(gid):
-            skipped_active += 1
-            continue
-        try:
-            fresh = await nh_client.get_gallery(gid, bypass_cache=True)
-            if fresh is None:
+        async with pool.reserve(gid) as reserved:
+            if not reserved:
+                skipped_active += 1
+                continue
+            try:
+                fresh = await nh_client.get_gallery(gid, bypass_cache=True)
+                if fresh is None:
+                    failed += 1
+                else:
+                    cbz_file = chapter_files[gid]
+                    await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, fresh, cbz_file._info_file)
+                    cbz_file.invalidate_info_cache()
+                    await GalleryScanner.refresh_cbz_dir(cbz_file.path)
+                    refreshed_ids.append(str(gid))
+            except Exception as exc:
+                logger.warning("batch metadata refresh failed for series %d: %s", gid, exc)
                 failed += 1
-            else:
-                cbz_file = chapter_files[gid]
-                await asyncio.to_thread(rewrite_cbz_comic_info, cbz_file.path, fresh, cbz_file._info_file)
-                cbz_file.invalidate_info_cache()
-                await GalleryScanner.refresh_cbz_dir(cbz_file.path)
-                refreshed_ids.append(str(gid))
-        except Exception as exc:
-            logger.warning("batch metadata refresh failed for series %d: %s", gid, exc)
-            failed += 1
 
         if delay_seconds > 0 and idx < len(batch) - 1:
             await asyncio.sleep(delay_seconds)

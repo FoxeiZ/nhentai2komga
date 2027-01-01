@@ -331,17 +331,15 @@ async def test_lang01_korean_and_boundary(client: TestClient) -> None:
 def test_api02_redownload_round_trip(client: TestClient) -> None:
     gallery = make_test_gallery(910020)
     with (
-        patch(
-            "src.routes.series.delete_series", new_callable=AsyncMock, return_value={"message": "deleted"}
-        ) as mock_del,
+        patch("src.routes.series._delete_series_artifacts", new_callable=AsyncMock) as mock_del,
         patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
         patch.object(DownloadPool, "add", new_callable=AsyncMock, return_value="started") as mock_add,
     ):
         resp = client.post("/api/v1/series/910020/redownload", follow_redirects=False)
         assert resp.status_code == 200
         assert resp.json() == {"status": "started", "message": "download started"}
-        mock_del.assert_awaited_once_with("910020")
-        mock_add.assert_awaited_once()
+        mock_del.assert_awaited_once_with(910020)
+        mock_add.assert_awaited_once_with(gallery, reservation_held=True)
 
 
 def test_api08_status_vocabulary_and_start_download(client: TestClient) -> None:

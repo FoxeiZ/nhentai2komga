@@ -557,6 +557,10 @@ class GalleryCbzFile:
         self._pages = await asyncio.to_thread(_read_pages)
         return self._pages
 
+    def __bool__(self) -> bool:
+        # unloaded pages make __len__ return 0
+        return True
+
     def __len__(self) -> int:
         """
         Note: This cannot be async, so it returns 0 if pages not loaded
@@ -774,10 +778,14 @@ class _GalleryScanner:
         if lang not in SUPPORTED_LANGUAGES or not self._gallery_dirs:
             return
         async with self._scan_lock:
-            await self.scan_gallery_dir(lang, dir_name, sort=False)
+            await self._scan_gallery_dir_unlocked(lang, dir_name, sort=False)
 
     async def scan_gallery_dir(self, lang: _Language, dir_name: _TitleDir, *, sort: bool = True) -> None:
         """Add a scanned directory to the internal storage."""
+        async with self._scan_lock:
+            await self._scan_gallery_dir_unlocked(lang, dir_name, sort=sort)
+
+    async def _scan_gallery_dir_unlocked(self, lang: _Language, dir_name: _TitleDir, *, sort: bool = True) -> None:
         if lang not in self._gallery_dirs:
             self._gallery_dirs[lang] = {}
 
@@ -909,7 +917,7 @@ class _GalleryScanner:
                             <= self.last_scanned  # and modification time is NOT greater than last scanned time
                         ):
                             continue
-                        await self.scan_gallery_dir(le_name, se_name, sort=False)
+                        await self._scan_gallery_dir_unlocked(le_name, se_name, sort=False)
 
                 except (OSError, PermissionError):
                     continue  # skip dir if no access
@@ -1530,9 +1538,19 @@ async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> File
                 for img_idx, image in enumerate(pages, start=1)
             ]
 
-            if all(f.exists() for f in expected_files):
+            def _non_empty_file_flags(paths: list[Path]) -> list[bool]:
+                flags: list[bool] = []
+                for f in paths:
+                    try:
+                        flags.append(f.is_file() and f.stat().st_size > 0)
+                    except OSError:
+                        flags.append(False)
+                return flags
+
+            existing = await asyncio.to_thread(_non_empty_file_flags, expected_files)
+            if all(existing):
                 return FileStatus.COMPLETED
-            elif any(f.exists() for f in expected_files):
+            elif any(existing):
                 return FileStatus.MISSING
 
     elif (

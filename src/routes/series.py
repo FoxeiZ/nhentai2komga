@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, TypedDict
+from typing import TYPE_CHECKING, Annotated, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
@@ -86,6 +87,9 @@ from .series_html import (
     render_html_page,
     render_local_html_page,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 __all__ = [
     "EMPTY_SORT",
@@ -904,7 +908,7 @@ async def get_series_thumbnail(series_id: str):
 
     # check if CBZ exists and serve its thumbnail
     cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if cbz_file:
+    if cbz_file is not None:
         try:
             thumb_path = await cbz_file.get_thumbnail()
             if await asyncio.to_thread(thumb_path.exists):
@@ -1089,19 +1093,7 @@ def _remove_dir_if_exists(target_dir: Path) -> None:
         shutil.rmtree(target_dir)
 
 
-@router.post("/{series_id}/download", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
-async def start_download(series_id: str):
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
-
-    _client = NhentaiClientWithCache()
-    gallery = await _client.get_gallery(gallery_id)
-    if not gallery:
-        raise HTTPException(status_code=404, detail="Series not found")
-
-    pool = DownloadPool()
-    result = await pool.add(gallery)
+def _build_start_download_response(result: str) -> dict[str, str]:
     if result == "no_pages":
         raise HTTPException(status_code=422, detail="Gallery has no pages metadata")
     if result == "no_images":
@@ -1120,17 +1112,25 @@ async def start_download(series_id: str):
     return {"status": result, "message": messages.get(result, result)}
 
 
-@router.post("/{series_id}/delete", dependencies=[Depends(require_permission(Permission.DELETE))])
-async def delete_series(series_id: str):
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+@asynccontextmanager
+async def _hold_cancelled_reservation(
+    pool: DownloadPool,
+    gallery_id: int,
+    attempts: int = 3,
+) -> AsyncGenerator[bool, None]:
+    # retry cancel then reserve in case a concurrent add slips into the gap
+    for _ in range(attempts):
+        await pool.cancel(gallery_id, wait=True)
+        async with pool.reserve(gallery_id) as reserved:
+            if reserved:
+                yield True
+                return
+    yield False
 
-    pool = DownloadPool()
-    await pool.cancel(gallery_id, wait=True)
 
+async def _delete_series_artifacts(gallery_id: int) -> None:
     cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
-    if cbz_file:
+    if cbz_file is not None:
         try:
             await asyncio.to_thread(_remove_cbz_artifacts, gallery_id, cbz_file.path, cbz_file._info_file)
         except Exception as e:
@@ -1165,6 +1165,35 @@ async def delete_series(series_id: str):
 
     GalleryScanner.clear_gallery_dirs()
     KomgaLinkResolver.get_instance().invalidate(gallery_id)
+
+
+@router.post("/{series_id}/download", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
+async def start_download(series_id: str):
+    if not series_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid series ID")
+    gallery_id = int(series_id)
+
+    _client = NhentaiClientWithCache()
+    gallery = await _client.get_gallery(gallery_id)
+    if not gallery:
+        raise HTTPException(status_code=404, detail="Series not found")
+
+    pool = DownloadPool()
+    result = await pool.add(gallery)
+    return _build_start_download_response(result)
+
+
+@router.post("/{series_id}/delete", dependencies=[Depends(require_permission(Permission.DELETE))])
+async def delete_series(series_id: str):
+    if not series_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid series ID")
+    gallery_id = int(series_id)
+
+    pool = DownloadPool()
+    async with _hold_cancelled_reservation(pool, gallery_id) as reserved:
+        if not reserved:
+            raise HTTPException(status_code=409, detail="Download is still active for this series")
+        await _delete_series_artifacts(gallery_id)
     return {"message": "deleted"}
 
 
@@ -1178,8 +1207,19 @@ async def delete_series(series_id: str):
 async def redownload_series(series_id: str):
     if not series_id.isdigit():
         raise HTTPException(status_code=400, detail="Invalid series ID")
-    await delete_series(series_id)
-    return await start_download(series_id)
+    gallery_id = int(series_id)
+
+    pool = DownloadPool()
+    async with _hold_cancelled_reservation(pool, gallery_id) as reserved:
+        if not reserved:
+            raise HTTPException(status_code=409, detail="Download is still active for this series")
+        await _delete_series_artifacts(gallery_id)
+        _client = NhentaiClientWithCache()
+        gallery = await _client.get_gallery(gallery_id)
+        if not gallery:
+            raise HTTPException(status_code=404, detail="Series not found")
+        result = await pool.add(gallery, reservation_held=True)
+        return _build_start_download_response(result)
 
 
 @router.post("/{series_id}/refresh", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])

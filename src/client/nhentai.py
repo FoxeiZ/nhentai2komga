@@ -686,16 +686,20 @@ class NhentaiClient(Singleton):
 
         for server in image_servers:
             url = self._ensure_http_url(f"{server}/{page_path}")
+            yielded_any = False
             try:
                 async with self._client.stream("GET", url, timeout=30) as r:
                     if r.status_code == 200:
                         async for chunk in r.aiter_bytes(chunk_size=8192):
+                            yielded_any = True
                             yield chunk
                         return
                     else:
                         logger.warning("failed to stream page from server %s: status %d", server, r.status_code)
             except Exception as e:
                 logger.error("error streaming page image from %s: %s", url, e)
+                if yielded_any:
+                    raise
                 continue
         raise HTTPException(status_code=404, detail="Page image not found on any nHentai CDN server")
 
@@ -707,14 +711,18 @@ class NhentaiClient(Singleton):
 
         for server in thumb_servers:
             url = self._ensure_http_url(f"{server}/{cover_path}")
+            yielded_any = False
             try:
                 async with self._client.stream("GET", url, timeout=30) as r:
                     if r.status_code == 200:
                         async for chunk in r.aiter_bytes(chunk_size=8192):
+                            yielded_any = True
                             yield chunk
                         return
             except Exception as e:
                 logger.error("error streaming cover image from %s: %s", url, e)
+                if yielded_any:
+                    raise
                 continue
         raise HTTPException(status_code=404, detail="Cover image not found on any nHentai CDN server")
 
