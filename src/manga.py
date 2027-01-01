@@ -958,6 +958,55 @@ def split_and_clean(content: str) -> list[str]:
     return [t.strip() for t in content.split("|") if t.strip()]
 
 
+def _title_keys(text: str | None) -> set[str]:
+    if not text:
+        return set()
+    return {k for k in (remove_special_characters(text).lower(), _normalize_folder_key(text)) if k}
+
+
+async def _find_dirs_by_title(
+    gallery_title: ParsedMangaTitle,
+    lang: str,
+    all_dirs: dict[_Language, dict[_TitleDir, list[GalleryCbzFile]]],
+) -> list[tuple[_TitleDir, list[GalleryCbzFile]]]:
+    lang_dirs = all_dirs.get(lang, {})
+    if not lang_dirs:
+        return []
+
+    main_keys = _title_keys(gallery_title["main_title"])
+    if main_keys:
+        direct = [
+            (name, files) for name, files in lang_dirs.items() if files and _normalize_folder_key(name) in main_keys
+        ]
+        if direct:
+            return direct
+
+    eng_keys = _title_keys(gallery_title.get("english_title"))
+    if not eng_keys:
+        return []
+
+    candidates = [(name, files) for name, files in lang_dirs.items() if files]
+    if not candidates:
+        return []
+
+    all_files = [f for _, files in candidates for f in files]
+    infos = await asyncio.gather(*(f.get_info() for f in all_files), return_exceptions=True)
+
+    matched: list[tuple[_TitleDir, list[GalleryCbzFile]]] = []
+    offset = 0
+    for name, files in candidates:
+        slice_infos = infos[offset : offset + len(files)]
+        offset += len(files)
+        for info in slice_infos:
+            if isinstance(info, BaseException):
+                continue
+            series_keys = _title_keys(info.get("series"))
+            if series_keys & eng_keys:
+                matched.append((name, files))
+                break
+    return matched
+
+
 async def _make_gallery_path(
     gallery_title: ParsedMangaTitle,
     gallery_language: str,
@@ -979,6 +1028,11 @@ async def _make_gallery_path(
         gallery_dir = await GalleryScanner.contains(gallery_language, path_variant)
         if gallery_dir:
             return gallery_dir.path
+
+    all_dirs = await GalleryScanner.gallery_dirs()
+    eng_matches = await _find_dirs_by_title(gallery_title, gallery_language, all_dirs)
+    if eng_matches:
+        return base_path / eng_matches[0][0]
 
     return base_path / clean_title
 
@@ -1208,41 +1262,31 @@ async def find_series_match(
     gallery_title: ParsedMangaTitle,
     gallery_language: str,
 ) -> SeriesMatchResult | None:
-    """find an exact-normalized local series folder matching the gallery title across languages"""
-    main_title = gallery_title["main_title"]
-    target_keys = {k for k in (remove_special_characters(main_title).lower(), _normalize_folder_key(main_title)) if k}
-    if not target_keys:
+    """find an exact-normalized local series folder matching main_title or english_title across languages"""
+    if not _title_keys(gallery_title["main_title"]) and not _title_keys(gallery_title.get("english_title")):
         return None
 
     all_dirs = await GalleryScanner.gallery_dirs()
-
-    def _collect(lang: str) -> list[GalleryCbzFile]:
-        matched: list[GalleryCbzFile] = []
-        for existing_name, files in all_dirs.get(lang, {}).items():
-            if files and _normalize_folder_key(existing_name) in target_keys:
-                matched.extend(files)
-        return matched
-
     normalized_lang = gallery_language.strip().lower()
     same_language = False
     matched_languages: list[str] = []
     matched_files: list[GalleryCbzFile] = []
 
     if normalized_lang in SUPPORTED_LANGUAGES:
-        same_files = _collect(normalized_lang)
-        if same_files:
+        same_dirs = await _find_dirs_by_title(gallery_title, normalized_lang, all_dirs)
+        if same_dirs:
             same_language = True
             matched_languages = [normalized_lang]
-            matched_files = same_files
+            matched_files = [f for _, files in same_dirs for f in files]
 
     if not matched_files:
         for lang in SUPPORTED_LANGUAGES:
             if lang == normalized_lang:
                 continue
-            other_files = _collect(lang)
-            if other_files:
+            other_dirs = await _find_dirs_by_title(gallery_title, lang, all_dirs)
+            if other_dirs:
                 matched_languages.append(lang)
-                matched_files.extend(other_files)
+                matched_files.extend(f for _, files in other_dirs for f in files)
 
     if not matched_files:
         return None
@@ -1269,14 +1313,11 @@ async def find_series_match(
 
 async def _check_other_languages(gallery_title: ParsedMangaTitle, current_language: str) -> bool:
     """Helper function to check if gallery exists in other languages."""
-    main_title = gallery_title["main_title"]
-    clean_title = remove_special_characters(main_title).lower()
-    main_title_lower = main_title.lower()
-
+    all_dirs = await GalleryScanner.gallery_dirs()
     other_languages = [lang for lang in SUPPORTED_LANGUAGES if lang != current_language]
 
     for lang in other_languages:
-        if await GalleryScanner.contains(lang, clean_title) or await GalleryScanner.contains(lang, main_title_lower):
+        if await _find_dirs_by_title(gallery_title, lang, all_dirs):
             return True
 
     return False

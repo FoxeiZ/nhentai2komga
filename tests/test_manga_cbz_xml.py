@@ -410,3 +410,42 @@ def test_xml_seriesgroup_excludes_original_parody() -> None:
     mixed_writer.from_gallery_info(mixed, folder="mixed-test")  # type: ignore[arg-type]
     mixed_parsed = ComicInfoXML.from_string(mixed_writer.to_string()).to_dict()
     assert mixed_parsed["series_group"] == ["touhou project"]
+
+
+async def test_make_gallery_path_matches_exact_english_title_series() -> None:
+    root = Path(Config.gallery_path)
+    yue_dir = root / "english" / "komagitsune no yue"
+    try:
+        write_test_cbz(
+            yue_dir / "464859.cbz",
+            make_comic_info_xml("Yue the Guardian Fox", yue_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        write_test_cbz(
+            yue_dir / "532027.cbz",
+            make_comic_info_xml("Yue the Guardian Fox", yue_dir.name, number=2),
+            {"1.jpg": b"b"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+        await GalleryScanner.scan(root)
+
+        parsed_ch3 = {
+            "main_title": "Komagitsune no Yue San",
+            "chapter_number": 3,
+            "chapter_title": "Yue the Guardian Fox",
+            "english_title": "Yue the Guardian Fox",
+        }
+        matched_path = await make_gallery_path(gallery_title=parsed_ch3, gallery_language="english")
+        assert matched_path.name == yue_dir.name
+
+        parsed_other = {
+            "main_title": "Komagitsune no Yue San",
+            "chapter_number": 3,
+            "chapter_title": "Completely Different Series",
+            "english_title": "Completely Different Series",
+        }
+        other_path = await make_gallery_path(gallery_title=parsed_other, gallery_language="english")
+        assert other_path.name == "komagitsune no yue san"
+    finally:
+        shutil.rmtree(yue_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()

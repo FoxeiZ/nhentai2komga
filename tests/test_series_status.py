@@ -241,3 +241,74 @@ async def test_series_status_reports_series_match_across_languages(client: TestC
         shutil.rmtree(en_dir, ignore_errors=True)
         shutil.rmtree(unnum_dir, ignore_errors=True)
         GalleryScanner.clear_gallery_dirs()
+
+
+async def test_series_status_matches_spelled_numeral_via_english_title(client: TestClient) -> None:
+    root = Path(Config.gallery_path)
+    yue_dir = root / "english" / "komagitsune no yue"
+    try:
+        write_test_cbz(
+            yue_dir / "950401.cbz",
+            make_comic_info_xml("Yue the Guardian Fox", yue_dir.name, number=1),
+            {"1.jpg": b"a"},
+        )
+        write_test_cbz(
+            yue_dir / "950402.cbz",
+            make_comic_info_xml("Yue the Guardian Fox", yue_dir.name, number=2),
+            {"1.jpg": b"b"},
+        )
+        GalleryScanner.clear_gallery_dirs()
+
+        resp = client.post(
+            "/api/v1/series/status",
+            json={
+                "items": [
+                    {
+                        "id": 950403,
+                        "title": (
+                            "[Katamimi Headphone (Ariyoshi Gen)] Komagitsune no Yue San | "
+                            "Yue the Guardian Fox 3 [English] [Digital] [COHQ]"
+                        ),
+                        "language": "english",
+                    },
+                    {
+                        "id": 950404,
+                        "title": (
+                            "[Katamimi Headphone (Ariyoshi Gen)] Komagitsune no Yue San | "
+                            "Yue the Guardian Fox 3 [Japanese]"
+                        ),
+                        "language": "japanese",
+                    },
+                    {
+                        "id": 950405,
+                        "title": (
+                            "[Katamimi Headphone (Ariyoshi Gen)] Komagitsune no Yue San | "
+                            "Different English Subtitle 3 [English]"
+                        ),
+                        "language": "english",
+                    },
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        statuses = resp.json()["statuses"]
+
+        assert statuses["950403"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": True,
+            "localLanguages": ["english"],
+            "chapterNumber": 3,
+            "localChapterCount": 2,
+        }
+        assert statuses["950404"]["fileStatus"] == "in_diff_lang"
+        assert statuses["950404"]["seriesMatch"] == {
+            "kind": "new_chapter",
+            "sameLanguage": False,
+            "localLanguages": ["english"],
+            "chapterNumber": 3,
+            "localChapterCount": 2,
+        }
+        assert statuses["950405"]["seriesMatch"] is None
+    finally:
+        shutil.rmtree(yue_dir, ignore_errors=True)
+        GalleryScanner.clear_gallery_dirs()
