@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai2komga integration
 // @namespace    https://github.com/FoxeiZ/nhentai2komga
-// @version      0.1.6
+// @version      0.1.7
 // @description  Show local nhentai2komga library status and actions on nhentai.net
 // @match        https://nhentai.net/*
 // @connect      n2k.foxeiz.dpdns.org
@@ -82,6 +82,22 @@
       font-size: 13px;
       color: var(--text-primary);
       margin-right: 4px;
+    }
+    .n2k-status-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 8px;
+      font-size: 12px;
+      line-height: 1.3;
+      font-weight: 600;
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+    }
+    .n2k-status-pill-accent {
+      border-color: var(--accent);
+      color: var(--text-bright);
     }
     .n2k-listing-notice {
       position: fixed;
@@ -591,6 +607,13 @@
     return { title, language };
   }
 
+  function makeStatusPill(text, accent) {
+    const pill = document.createElement("span");
+    pill.className = accent ? "n2k-status-pill n2k-status-pill-accent" : "n2k-status-pill";
+    pill.textContent = text;
+    return pill;
+  }
+
   function makeDetailButton(label, cls, onClick) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -703,20 +726,14 @@
       const ds = entry.downloadStatus;
 
       if (ds === "pending") {
-        const span = document.createElement("span");
-        span.className = "n2k-status-text";
-        span.textContent = "n2k: Pending...";
-        row.appendChild(span);
         row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
+        row.appendChild(makeStatusPill("Pending...", false));
         return;
       }
 
       if (ds === "downloading") {
-        const span = document.createElement("span");
-        span.className = "n2k-status-text";
-        span.textContent = `n2k: Downloading ${formatProgress(entry)}`;
-        row.appendChild(span);
         row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
+        row.appendChild(makeStatusPill(`Downloading ${formatProgress(entry)}`, false));
         return;
       }
 
@@ -752,17 +769,13 @@
         return;
       }
 
-      const hint = resolveSeriesMatchBadge(entry) || BADGE_LABELS[fs];
-      if (hint) {
-        const span = document.createElement("span");
-        span.className = "n2k-status-text";
-        span.textContent = `n2k: ${hint.text}`;
-        if (hint.color) span.style.color = hint.color;
-        row.appendChild(span);
-      }
-
       const addLabel = fs === "missing" || ds === "partial" ? "Resume in n2k" : "Add to n2k";
       row.appendChild(makeDetailButton(addLabel, "n2k-btn n2k-btn-primary", () => runAction("download")));
+
+      const hint = resolveSeriesMatchBadge(entry) || BADGE_LABELS[fs];
+      if (hint) {
+        row.appendChild(makeStatusPill(hint.text, hint.variant === "accent"));
+      }
 
       if (fs === "missing" && canDelete) {
         row.appendChild(makeDetailButton("Redownload", "n2k-btn n2k-btn-secondary", () => runAction("redownload")));
@@ -770,10 +783,7 @@
       }
 
       if (ds === "failed" || ds === "cancelled") {
-        const errSpan = document.createElement("span");
-        errSpan.className = "n2k-status-text";
-        errSpan.textContent = `(${ds})`;
-        row.appendChild(errSpan);
+        row.appendChild(makeStatusPill(ds === "failed" ? "Failed" : "Cancelled", false));
       }
     }
 
