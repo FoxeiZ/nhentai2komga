@@ -129,10 +129,14 @@ def _finalize_progress_status(progress: DownloadProgress) -> None:
 class DownloadPool(Singleton):
     """A pool for managing download tasks."""
 
-    def __init__(self, max_workers: int = 5, max_image_workers: int = 10) -> None:
+    def __init__(self, max_workers: int | None = None, max_image_workers: int | None = None) -> None:
         super().__init__()
-        self._semaphore = Semaphore(max_workers)
-        self._image_semaphore = Semaphore(max_image_workers)
+        resolved_max_workers = Config.download_max_workers if max_workers is None else max_workers
+        resolved_max_image_workers = (
+            Config.download_max_image_workers if max_image_workers is None else max_image_workers
+        )
+        self._semaphore = Semaphore(resolved_max_workers)
+        self._image_semaphore = Semaphore(resolved_max_image_workers)
         self._progress: dict[int, DownloadProgressWithLock] = {}
         self._history: OrderedDict[int, DownloadQueueItemDto] = OrderedDict()
         self._lock = AsyncLock()
@@ -328,7 +332,7 @@ class DownloadPool(Singleton):
                     return
                 with suppress(Exception):
                     await anyio.Path(tmp_path).unlink(missing_ok=True)
-                raise Exception("received empty image stream")
+                raise ValueError("received empty image stream")
             except asyncio.CancelledError:
                 with suppress(Exception):
                     await anyio.Path(tmp_path).unlink(missing_ok=True)

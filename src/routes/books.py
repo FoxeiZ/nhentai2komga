@@ -9,6 +9,7 @@ from ..manga import GalleryScanner, format_bytes
 from ..utils.auth import get_current_user_id
 from ..utils.library_state import delete_read_progress, set_read_progress
 from ..utils.logger import get_logger
+from ._common import open_cdn_streaming_response
 from ._common import resolve_total_pages as _resolve_total_pages
 from .series_dto import MediaStatus, build_single_book_dto
 
@@ -149,7 +150,7 @@ async def get_book_page(
     mime = IMAGE_MIME_MAPPING.get(f"{ext}", "image/jpeg")
 
     stream = _client.get_page_image_cache(page_number, str(gallery_id), page_path)
-    return StreamingResponse(stream, media_type=mime)
+    return await open_cdn_streaming_response(stream, media_type=mime)
 
 
 @router.patch("/{book_id}/read-progress", status_code=204)

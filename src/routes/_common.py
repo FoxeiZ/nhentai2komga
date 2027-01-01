@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+from contextlib import suppress
+from typing import TYPE_CHECKING
+
+from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
+
 from .._types.komga import Pageable, PageWrapperDto, Sort
-from ..client.nhentai import NhentaiClientWithCache
+from ..client.nhentai import CdnImageStreamError, NhentaiClientWithCache
 from ..manga import GalleryScanner
 from ..utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 logger = get_logger(__name__)
 
@@ -75,3 +84,36 @@ async def resolve_total_pages(gallery_id: int) -> int | None:
         if num_pages and num_pages > 0:
             return num_pages
     return None
+
+
+async def _close_stream_quietly(stream: AsyncGenerator[bytes, None]) -> None:
+    with suppress(Exception):
+        await stream.aclose()
+
+
+async def open_cdn_streaming_response(
+    stream: AsyncGenerator[bytes, None],
+    media_type: str,
+) -> StreamingResponse:
+    # eagerly fetch first chunk so upstream errors map to http status before headers commit
+    try:
+        first_chunk = await anext(stream)
+    except StopAsyncIteration:
+        await _close_stream_quietly(stream)
+        return StreamingResponse(iter(()), media_type=media_type)
+    except CdnImageStreamError as exc:
+        await _close_stream_quietly(stream)
+        raise HTTPException(status_code=exc.suggested_http_status, detail=exc.detail) from exc
+    except Exception:
+        await _close_stream_quietly(stream)
+        raise
+
+    async def _chain() -> AsyncGenerator[bytes, None]:
+        try:
+            yield first_chunk
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await _close_stream_quietly(stream)
+
+    return StreamingResponse(_chain(), media_type=media_type)

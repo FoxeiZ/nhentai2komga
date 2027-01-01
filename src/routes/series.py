@@ -44,6 +44,7 @@ from ..utils.series_search import ParsedSeriesSearch, parse_series_search
 from ..utils.xml import LANGUAGE_ISO_MAP
 from ._common import (
     EMPTY_SORT,
+    open_cdn_streaming_response,
 )
 from ._common import (
     make_pageable as _make_pageable,
@@ -945,7 +946,7 @@ async def get_series_thumbnail(series_id: str):
     if ext == "jpg":
         mime = "image/jpeg"
 
-    return StreamingResponse(stream, media_type=mime)
+    return await open_cdn_streaming_response(stream, media_type=mime)
 
 
 @router.get("/{series_id}/books")

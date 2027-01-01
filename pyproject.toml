@@ -13,7 +13,6 @@ dependencies = [
     "pyrate-limiter>=4.1.0",
     "python-dotenv>=1.2.2",
     "sqlmodel>=0.0.38",
-    "stamina>=26.2.0",
 ]
 
 [dependency-groups]

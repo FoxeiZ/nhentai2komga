@@ -9,6 +9,8 @@ import time
 import weakref
 from collections.abc import AsyncGenerator
 from contextlib import suppress
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
 
@@ -19,8 +21,7 @@ import dns.rdatatype
 import dns.rdtypes.IN.A
 import dns.rdtypes.IN.AAAA
 import httpx2
-from fastapi import HTTPException
-from pyrate_limiter import Limiter, limiter_factory
+from pyrate_limiter import Limiter, Rate
 
 from ..__about__ import __version__
 from .._types.nhentai import GalleryListItem, TagSort
@@ -31,7 +32,7 @@ from ..utils.logger import get_logger
 from ..utils.singleton import Singleton
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from .._types.nhentai import (
         CdnConfigResponse,
@@ -50,6 +51,48 @@ class UpstreamUnavailableError(RuntimeError):
     """raised when an upstream nhentai listing request fails"""
 
 
+class CdnImageStreamError(Exception):
+    """raised when streaming an image from candidate cdn servers fails"""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        last_status: int | None = None,
+        last_error: str | None = None,
+        is_transient: bool = False,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.last_status = last_status
+        self.last_error = last_error
+        self.is_transient = is_transient
+
+    @property
+    def suggested_http_status(self) -> int:
+        if self.last_status == 429:
+            return 429
+        if self.is_transient:
+            return 502
+        return 404
+
+
+def _is_api_host(host: str) -> bool:
+    normalized = host.lower().rstrip(".")
+    return normalized in {"nhentai.net", "www.nhentai.net"}
+
+
+def _is_transient_status(status_code: int) -> bool:
+    return status_code in {408, 429} or status_code >= 500
+
+
+def _build_limiter(rps: float, burst: int) -> Limiter:
+    safe_rps = max(0.01, rps)
+    safe_burst = max(1, burst)
+    interval_ms = max(1, round(1000.0 * safe_burst / safe_rps))
+    return Limiter(Rate(limit=safe_burst, interval=interval_ms))
+
+
 def is_ip(host: str) -> bool:
     """Check if the string is already a valid IP address to avoid loops."""
     try:
@@ -59,8 +102,8 @@ def is_ip(host: str) -> bool:
         return False
 
 
-_RETRYABLE_STATUS_CODES = frozenset({408, 429, 431, 500, 502, 503, 504, 522, 524})
-_RETRYABLE_METHODS = frozenset({"GET", "POST"})
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 522, 524})
+_RETRYABLE_METHODS = frozenset({"GET", "HEAD"})
 _RETRYABLE_EXCEPTIONS = (
     httpx2.ConnectError,
     httpx2.ConnectTimeout,
@@ -83,6 +126,7 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
         wait_jitter: float = 0.5,
         status_forcelist: frozenset[int] = _RETRYABLE_STATUS_CODES,
         allowed_methods: frozenset[str] = _RETRYABLE_METHODS,
+        cooldown_callback: Callable[[str, float], None] | None = None,
     ) -> None:
         self._transport = transport
         self._attempts = max(1, attempts)
@@ -91,15 +135,25 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
         self._wait_jitter = wait_jitter
         self._status_forcelist = status_forcelist
         self._allowed_methods = allowed_methods
+        self._cooldown_callback = cooldown_callback
 
     def _parse_retry_after(self, response: httpx2.Response) -> float | None:
         raw = response.headers.get("Retry-After")
-        if not raw:
+        if raw is None:
+            return None
+        value = raw.strip()
+        if not value:
             return None
         try:
-            delay = float(raw.strip())
+            delay = float(value)
         except ValueError:
-            return None
+            try:
+                dt = parsedate_to_datetime(value)
+            except (TypeError, ValueError, IndexError):
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            delay = (dt - datetime.now(UTC)).total_seconds()
         return max(0.0, min(delay, self._wait_max))
 
     def _compute_backoff(self, attempt_num: int) -> float:
@@ -109,7 +163,9 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
 
     @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        if request.method.upper() not in self._allowed_methods:
+        is_retryable_method = request.method.upper() in self._allowed_methods
+        is_opted_in = request.extensions.get("retryable") is True
+        if not is_retryable_method and not is_opted_in:
             return await self._transport.handle_async_request(request)
 
         for attempt_num in range(1, self._attempts + 1):
@@ -123,12 +179,19 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
                     await asyncio.sleep(delay)
                 continue
 
-            if response.status_code not in self._status_forcelist or attempt_num >= self._attempts:
+            if response.status_code not in self._status_forcelist:
                 return response
 
             retry_after = self._parse_retry_after(response)
+            delay = retry_after if retry_after is not None else self._compute_backoff(attempt_num)
+            should_cooldown = response.status_code == 429 or (response.status_code == 503 and retry_after is not None)
+            if should_cooldown and self._cooldown_callback is not None and delay > 0:
+                self._cooldown_callback(request.url.host.lower(), delay)
+
+            if attempt_num >= self._attempts:
+                return response
+
             await response.aclose()
-            delay = retry_after if (retry_after is not None and retry_after > 0) else self._compute_backoff(attempt_num)
             if delay > 0:
                 await asyncio.sleep(delay)
 
@@ -140,15 +203,59 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
 
 
 class RateLimitTransport(httpx2.AsyncBaseTransport):
-    """compose pyrate-limiter rate limiting around any async httpx2 transport"""
+    """compose rate limiting and host cooldown around any async httpx2 transport"""
 
-    def __init__(self, limiter: Limiter, transport: httpx2.AsyncBaseTransport) -> None:
+    def __init__(
+        self,
+        limiter: Limiter,
+        transport: httpx2.AsyncBaseTransport,
+        *,
+        cdn_limiter: Limiter | None = None,
+        acquire_timeout: float | None = None,
+    ) -> None:
         self._limiter = limiter
+        self._cdn_limiter = cdn_limiter
+        self._acquire_timeout: float = -1 if acquire_timeout is None else acquire_timeout
         self._transport = transport
+        self._cooldown_until: dict[str, float] = {}
+        self._cooldown_lock = asyncio.Lock()
+
+    def trigger_cooldown(self, host: str, delay_seconds: float) -> None:
+        normalized = host.lower().rstrip(".")
+        if not normalized or delay_seconds <= 0:
+            return
+        target = time.monotonic() + delay_seconds
+        current = self._cooldown_until.get(normalized, 0.0)
+        if target > current:
+            self._cooldown_until[normalized] = target
+
+    async def wait_for_cooldown(self, host: str) -> None:
+        normalized = host.lower().rstrip(".")
+        if not normalized:
+            return
+        while True:
+            async with self._cooldown_lock:
+                until = self._cooldown_until.get(normalized, 0.0)
+                now = time.monotonic()
+                if until <= now:
+                    self._cooldown_until.pop(normalized, None)
+                    return
+                sleep_for = until - now
+            await asyncio.sleep(sleep_for)
+
+    def _select_limiter(self, host: str) -> tuple[str, Limiter]:
+        if self._cdn_limiter is not None and not _is_api_host(host):
+            return "cdn", self._cdn_limiter
+        return "api", self._limiter
 
     @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        await self._limiter.try_acquire_async(__name__)
+        host = request.url.host
+        await self.wait_for_cooldown(host)
+        bucket, limiter = self._select_limiter(host)
+        acquired = await limiter.try_acquire_async(bucket, timeout=self._acquire_timeout)
+        if not acquired:
+            raise httpx2.ConnectTimeout(f"rate limit acquire timed out for {bucket}", request=request)
         return await self._transport.handle_async_request(request)
 
     @override
@@ -383,13 +490,27 @@ class NhentaiClient(Singleton):
     def __init__(self) -> None:
         super().__init__()
         self._created_instances.add(self)
-        limits = httpx2.Limits(max_keepalive_connections=5, max_connections=10)
+        max_connections = max(16, Config.download_max_image_workers + 6)
+        limits = httpx2.Limits(max_keepalive_connections=8, max_connections=max_connections)
         doh_transport = DoHAsyncTransport(httpx2.AsyncHTTPTransport(limits=limits))
-        rate_limited_transport = RateLimitTransport(limiter_factory.create_inmemory_limiter(), doh_transport)
+        api_limiter = _build_limiter(Config.nhentai_api_rps, Config.nhentai_api_burst)
+        cdn_limiter = _build_limiter(Config.nhentai_cdn_rps, Config.nhentai_cdn_burst)
+        rate_limited_transport = RateLimitTransport(
+            api_limiter,
+            doh_transport,
+            cdn_limiter=cdn_limiter,
+            acquire_timeout=Config.rate_limit_timeout_seconds,
+        )
+        retry_transport = RetryAsyncTransport(
+            rate_limited_transport,
+            attempts=Config.http_retry_attempts,
+            wait_max=Config.http_retry_max_wait_seconds,
+            cooldown_callback=rate_limited_transport.trigger_cooldown,
+        )
         self._client = httpx2.AsyncClient(
             limits=limits,
             headers={"User-Agent": f"nhentai2komga/{__version__} (https://github.com/FoxeiZ/nhentai2komga)"},
-            transport=RetryAsyncTransport(rate_limited_transport),
+            transport=retry_transport,
             follow_redirects=True,
         )
         self._cdn_config: CdnConfigResponse | None = None
@@ -440,32 +561,34 @@ class NhentaiClient(Singleton):
             headers["Authorization"] = f"User {user_token}"
         return headers
 
-    async def get_cdn_config(self, fallback: bool = True, bypass_cache: bool = False) -> CdnConfigResponse:
+    async def _fetch_cdn_config(
+        self,
+        *,
+        fallback: bool = True,
+        bypass_cache: bool = False,
+    ) -> tuple[CdnConfigResponse, bool]:
+        # callers must hold self._cdn_lock before invoking this helper
         now = time.time()
         if not bypass_cache and self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
-            return self._cdn_config
+            return self._cdn_config, True
 
-        async with self._cdn_lock:
-            now = time.time()
-            if not bypass_cache and self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
-                return self._cdn_config
+        url = f"{self.BASE_URL}/api/v2/cdn"
+        headers = self._get_auth_headers()
+        try:
+            logger.info("fetching cdn configuration from %s", url)
+            response = await self._client.get(url, headers=headers, timeout=10)
+            response.raise_for_status()
+            cdn_data: CdnConfigResponse = response.json()
+            self._cdn_config = cdn_data
+            self._cdn_config_updated_at = time.time()
+            return cdn_data, True
+        except Exception as e:
+            if not fallback:
+                raise
+            logger.error("failed to fetch cdn config: %s", e)
 
-            url = f"{self.BASE_URL}/api/v2/cdn"
-            headers = self._get_auth_headers()
-            try:
-                logger.info("fetching cdn configuration from %s", url)
-                response = await self._client.get(url, headers=headers, timeout=10)
-                response.raise_for_status()
-                cdn_data: CdnConfigResponse = response.json()
-                self._cdn_config = cdn_data
-                self._cdn_config_updated_at = time.time()
-                return cdn_data
-            except Exception as e:
-                if not fallback:
-                    raise
-                logger.error("failed to fetch cdn config: %s", e)
-
-            return {
+        return (
+            {
                 "image_servers": [
                     "i1.nhentai.net",
                     "i2.nhentai.net",
@@ -480,7 +603,18 @@ class NhentaiClient(Singleton):
                     "t4.nhentai.net",
                     "t5.nhentai.net",
                 ],
-            }
+            },
+            False,
+        )
+
+    async def get_cdn_config(self, fallback: bool = True, bypass_cache: bool = False) -> CdnConfigResponse:
+        now = time.time()
+        if not bypass_cache and self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
+            return self._cdn_config
+
+        async with self._cdn_lock:
+            config, _ = await self._fetch_cdn_config(fallback=fallback, bypass_cache=bypass_cache)
+            return config
 
     async def _fetch_gallery(self, gallery_id: int) -> GalleryDetailResponse | None:
         async with self._gallery_semaphore:
@@ -630,7 +764,13 @@ class NhentaiClient(Singleton):
         logger.info("searching tags with query '%s' of type '%s'", query, tag_type)
         headers = self._get_auth_headers()
         try:
-            response = await self._client.post(url, json=payload, headers=headers, timeout=30)
+            response = await self._client.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=30,
+                extensions={"retryable": True},
+            )
             if response.status_code != 200:
                 logger.warning("failed to search tags: status %d", response.status_code)
                 return []
@@ -684,24 +824,44 @@ class NhentaiClient(Singleton):
         if not image_servers:
             image_servers = ["i1.nhentai.net"]
 
+        deadline = time.monotonic() + Config.cdn_image_total_timeout_seconds
+        last_status: int | None = None
+        last_error: str | None = None
+        saw_transient = False
+
         for server in image_servers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = "total cdn image timeout exceeded"
+                saw_transient = True
+                break
             url = self._ensure_http_url(f"{server}/{page_path}")
             yielded_any = False
             try:
-                async with self._client.stream("GET", url, timeout=30) as r:
+                async with self._client.stream("GET", url, timeout=min(30.0, remaining)) as r:
                     if r.status_code == 200:
                         async for chunk in r.aiter_bytes(chunk_size=8192):
                             yielded_any = True
                             yield chunk
                         return
-                    else:
-                        logger.warning("failed to stream page from server %s: status %d", server, r.status_code)
+                    last_status = r.status_code
+                    if _is_transient_status(r.status_code):
+                        saw_transient = True
+                    logger.warning("failed to stream page from server %s: status %d", server, r.status_code)
             except Exception as e:
+                last_error = str(e)
+                if isinstance(e, (httpx2.RequestError, TimeoutError, OSError)):
+                    saw_transient = True
                 logger.error("error streaming page image from %s: %s", url, e)
                 if yielded_any:
                     raise
                 continue
-        raise HTTPException(status_code=404, detail="Page image not found on any nHentai CDN server")
+        raise CdnImageStreamError(
+            "Page image not found on any nHentai CDN server",
+            last_status=last_status,
+            last_error=last_error,
+            is_transient=saw_transient,
+        )
 
     async def get_thumbnail_image_stream(self, cover_path: str) -> AsyncGenerator[bytes, None]:
         cdn_config = await self.get_cdn_config()
@@ -709,22 +869,44 @@ class NhentaiClient(Singleton):
         if not thumb_servers:
             thumb_servers = ["t1.nhentai.net"]
 
+        deadline = time.monotonic() + Config.cdn_image_total_timeout_seconds
+        last_status: int | None = None
+        last_error: str | None = None
+        saw_transient = False
+
         for server in thumb_servers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = "total cdn image timeout exceeded"
+                saw_transient = True
+                break
             url = self._ensure_http_url(f"{server}/{cover_path}")
             yielded_any = False
             try:
-                async with self._client.stream("GET", url, timeout=30) as r:
+                async with self._client.stream("GET", url, timeout=min(30.0, remaining)) as r:
                     if r.status_code == 200:
                         async for chunk in r.aiter_bytes(chunk_size=8192):
                             yielded_any = True
                             yield chunk
                         return
+                    last_status = r.status_code
+                    if _is_transient_status(r.status_code):
+                        saw_transient = True
+                    logger.warning("failed to stream cover from server %s: status %d", server, r.status_code)
             except Exception as e:
+                last_error = str(e)
+                if isinstance(e, (httpx2.RequestError, TimeoutError, OSError)):
+                    saw_transient = True
                 logger.error("error streaming cover image from %s: %s", url, e)
                 if yielded_any:
                     raise
                 continue
-        raise HTTPException(status_code=404, detail="Cover image not found on any nHentai CDN server")
+        raise CdnImageStreamError(
+            "Cover image not found on any nHentai CDN server",
+            last_status=last_status,
+            last_error=last_error,
+            is_transient=saw_transient,
+        )
 
 
 class NhentaiClientWithCache(NhentaiClient):
@@ -765,11 +947,18 @@ class NhentaiClientWithCache(NhentaiClient):
         if not bypass_cache:
             cached_config = await self._kv.get(cache_key)
             if cached_config and isinstance(cached_config, dict):
-                return cached_config  # type: ignore
+                return cached_config  # type: ignore[return-value]
 
-        config = await super().get_cdn_config(fallback=fallback, bypass_cache=bypass_cache)
-        await self._kv.put(cache_key, config, ttl=3600)
-        return config
+        async with self._cdn_lock:
+            if not bypass_cache:
+                cached_config = await self._kv.get(cache_key)
+                if cached_config and isinstance(cached_config, dict):
+                    return cached_config  # type: ignore[return-value]
+
+            config, from_upstream = await self._fetch_cdn_config(fallback=fallback, bypass_cache=bypass_cache)
+            if from_upstream:
+                await self._kv.put(cache_key, config, ttl=3600)
+            return config
 
     def _cache_cover_path(self, gallery_id: int, gallery: GalleryDetailResponse) -> None:
         cover = gallery.get("cover", {})

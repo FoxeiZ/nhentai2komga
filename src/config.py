@@ -53,6 +53,16 @@ class ConfigSingleton(Singleton):
             "METADATA_REFRESH_INTERVAL_SECONDS": 86400,
             "METADATA_REFRESH_BATCH_LIMIT": 10,
             "METADATA_REFRESH_MAX_AGE_SECONDS": 604800,
+            "NHENTAI_API_RPS": 3.0,
+            "NHENTAI_API_BURST": 3,
+            "NHENTAI_CDN_RPS": 6.0,
+            "NHENTAI_CDN_BURST": 6,
+            "RATE_LIMIT_TIMEOUT_SECONDS": 30.0,
+            "HTTP_RETRY_ATTEMPTS": 4,
+            "HTTP_RETRY_MAX_WAIT_SECONDS": 30.0,
+            "CDN_IMAGE_TOTAL_TIMEOUT_SECONDS": 90.0,
+            "DOWNLOAD_MAX_WORKERS": 5,
+            "DOWNLOAD_MAX_IMAGE_WORKERS": 10,
             "API_KEY": None,
             "AUTH_ENABLED": False,
             "KOMGA_INTERNAL_URL": None,
@@ -73,6 +83,11 @@ class ConfigSingleton(Singleton):
                     elif isinstance(default, int):
                         try:
                             self._config[key] = int(env_value)
+                        except ValueError:
+                            self._config[key] = default
+                    elif isinstance(default, float):
+                        try:
+                            self._config[key] = float(env_value)
                         except ValueError:
                             self._config[key] = default
                     else:
@@ -204,6 +219,46 @@ class ConfigSingleton(Singleton):
     @property
     def metadata_refresh_max_age_seconds(self) -> int:
         return max(0, int(self._config.get("METADATA_REFRESH_MAX_AGE_SECONDS", 604800)))
+
+    @property
+    def nhentai_api_rps(self) -> float:
+        return max(0.5, float(self._config.get("NHENTAI_API_RPS", 3.0)))
+
+    @property
+    def nhentai_api_burst(self) -> int:
+        return max(1, int(self._config.get("NHENTAI_API_BURST", 3)))
+
+    @property
+    def nhentai_cdn_rps(self) -> float:
+        return max(0.5, float(self._config.get("NHENTAI_CDN_RPS", 6.0)))
+
+    @property
+    def nhentai_cdn_burst(self) -> int:
+        return max(1, int(self._config.get("NHENTAI_CDN_BURST", 6)))
+
+    @property
+    def rate_limit_timeout_seconds(self) -> float:
+        return max(1.0, float(self._config.get("RATE_LIMIT_TIMEOUT_SECONDS", 30.0)))
+
+    @property
+    def http_retry_attempts(self) -> int:
+        return max(1, min(10, int(self._config.get("HTTP_RETRY_ATTEMPTS", 4))))
+
+    @property
+    def http_retry_max_wait_seconds(self) -> float:
+        return max(1.0, float(self._config.get("HTTP_RETRY_MAX_WAIT_SECONDS", 30.0)))
+
+    @property
+    def cdn_image_total_timeout_seconds(self) -> float:
+        return max(5.0, float(self._config.get("CDN_IMAGE_TOTAL_TIMEOUT_SECONDS", 90.0)))
+
+    @property
+    def download_max_workers(self) -> int:
+        return max(1, min(20, int(self._config.get("DOWNLOAD_MAX_WORKERS", 5))))
+
+    @property
+    def download_max_image_workers(self) -> int:
+        return max(1, min(50, int(self._config.get("DOWNLOAD_MAX_IMAGE_WORKERS", 10))))
 
     @property
     def api_key(self) -> str | None:
