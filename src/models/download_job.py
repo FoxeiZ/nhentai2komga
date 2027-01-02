@@ -22,3 +22,4 @@ class DownloadJob(SQLModel, table=True):
     retry_count: int = Field(default=0)
     failover_count: int = Field(default=0)
     rate_limit_hits: int = Field(default=0)
+    stale_refresh_attempts: int = Field(default=0)

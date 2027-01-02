@@ -71,6 +71,12 @@ def _migrate_user_id_columns(sync_conn: SAConnection) -> None:
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_readlist_user_id ON readlist (user_id)"))
 
 
+def _migrate_download_job_columns(sync_conn: SAConnection) -> None:
+    cols = _table_columns(sync_conn, "download_job")
+    if cols and "stale_refresh_attempts" not in cols:
+        sync_conn.execute(text("ALTER TABLE download_job ADD COLUMN stale_refresh_attempts INTEGER NOT NULL DEFAULT 0"))
+
+
 class DatabaseManager(Singleton):
     """Singleton class to manage the database connection and sessions."""
 
@@ -138,6 +144,7 @@ class DatabaseManager(Singleton):
         async with self._engine.begin() as conn:
             await conn.run_sync(SQLModel.metadata.create_all)
             await conn.run_sync(_migrate_user_id_columns)
+            await conn.run_sync(_migrate_download_job_columns)
 
     async def close(self) -> None:
         if self._engine is not None:

@@ -20,6 +20,7 @@ class DownloadQueueItemDto(TypedDict):
     retryCount: NotRequired[int]
     failoverCount: NotRequired[int]
     rateLimitHits: NotRequired[int]
+    staleRefreshAttempts: NotRequired[int]
 
 
 class DownloadRetryFailedResponse(TypedDict):

@@ -559,3 +559,159 @@ async def test_debounced_progress_checkpoint_preserves_payload() -> None:
             assert row.payload_json is not None
     finally:
         await _reset_pool()
+
+
+async def test_migrate_download_job_adds_stale_refresh_attempts_column() -> None:
+    from sqlalchemy import text  # noqa: PLC0415
+
+    from src.db import _migrate_download_job_columns, _table_columns  # noqa: PLC0415
+
+    db = DatabaseManager()
+    await db.ensure_initialized()
+    assert db._engine is not None
+    async with db._engine.begin() as conn:
+        await conn.run_sync(lambda sc: sc.execute(text("DROP TABLE IF EXISTS download_job")))
+        await conn.run_sync(
+            lambda sc: sc.execute(
+                text(
+                    """
+                    CREATE TABLE download_job (
+                        gallery_id INTEGER PRIMARY KEY,
+                        title VARCHAR NOT NULL DEFAULT '',
+                        status VARCHAR NOT NULL,
+                        active BOOLEAN NOT NULL DEFAULT 0,
+                        total_images INTEGER NOT NULL DEFAULT 0,
+                        downloaded_images INTEGER NOT NULL DEFAULT 0,
+                        failed_images INTEGER NOT NULL DEFAULT 0,
+                        error VARCHAR,
+                        payload_json VARCHAR,
+                        started_at FLOAT,
+                        finished_at FLOAT,
+                        updated_at FLOAT NOT NULL DEFAULT 0,
+                        bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+                        retry_count INTEGER NOT NULL DEFAULT 0,
+                        failover_count INTEGER NOT NULL DEFAULT 0,
+                        rate_limit_hits INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+            )
+        )
+        await conn.run_sync(_migrate_download_job_columns)
+        cols = await conn.run_sync(lambda sc: _table_columns(sc, "download_job"))
+        assert "stale_refresh_attempts" in cols
+
+
+async def test_stale_cdn_auto_refreshes_and_succeeds() -> None:
+    from src.client.nhentai import CdnImageStreamError  # noqa: PLC0415
+
+    pool = await _reset_pool()
+    gid = 980050
+    stale_gallery = make_test_gallery(gid, title="Stale CDN Gallery")
+    fresh_gallery = make_test_gallery(
+        gid,
+        title="Stale CDN Gallery",
+        pages=[{"number": 1, "path": f"galleries/fresh-{gid}/001.webp"}],
+    )
+    gallery_dir = None
+
+    async def fake_stream(page_path: str):
+        if "custom-" in page_path:
+            raise CdnImageStreamError("not found", last_status=404, is_transient=False)
+        yield b"fresh-bytes"
+
+    try:
+        with (
+            patch(
+                "src.downloader.check_file_status_gallery",
+                new_callable=AsyncMock,
+                return_value=FileStatus.NOT_FOUND,
+            ),
+            patch.object(
+                NhentaiClientWithCache,
+                "get_gallery",
+                new_callable=AsyncMock,
+                return_value=fresh_gallery,
+            ) as mock_refresh,
+            patch.object(NhentaiClientWithCache, "get_page_image_stream", side_effect=fake_stream),
+            patch.object(pool, "save_cbz", new_callable=AsyncMock),
+        ):
+            assert await pool.add(stale_gallery) == "started"  # type: ignore[arg-type]
+            task = pool._tasks.get(gid)
+            assert task is not None
+            await asyncio.wait_for(task, timeout=5.0)
+            mock_refresh.assert_awaited_once_with(gid, bypass_cache=True)
+
+        done = await pool.get_latest_status(gid)
+        assert done is not None
+        assert done["status"] == "completed"
+        assert done["staleRefreshAttempts"] == 1
+        assert done["bytesDownloaded"] == len(b"fresh-bytes")
+    finally:
+        await _reset_pool()
+        if gallery_dir is not None:
+            shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
+async def test_stale_cdn_exhausts_after_three_refreshes_and_asks_retry() -> None:
+    from src.client.nhentai import CdnImageStreamError  # noqa: PLC0415
+
+    pool = await _reset_pool()
+    gid = 980051
+    stale_gallery = make_test_gallery(gid, title="Always Stale")
+
+    async def always_404(page_path: str):
+        del page_path
+        raise CdnImageStreamError("not found", last_status=404, is_transient=False)
+        yield b""  # pragma: no cover
+
+    try:
+        with (
+            patch(
+                "src.downloader.check_file_status_gallery",
+                new_callable=AsyncMock,
+                return_value=FileStatus.NOT_FOUND,
+            ),
+            patch.object(
+                NhentaiClientWithCache,
+                "get_gallery",
+                new_callable=AsyncMock,
+                return_value=stale_gallery,
+            ) as mock_refresh,
+            patch.object(NhentaiClientWithCache, "get_page_image_stream", side_effect=always_404),
+        ):
+            assert await pool.add(stale_gallery) == "started"  # type: ignore[arg-type]
+            task = pool._tasks.get(gid)
+            assert task is not None
+            await asyncio.wait_for(task, timeout=5.0)
+            assert mock_refresh.await_count == 3
+
+        failed = await pool.get_latest_status(gid)
+        assert failed is not None
+        assert failed["status"] == "failed"
+        assert failed["active"] is False
+        assert failed["staleRefreshAttempts"] == 3
+        assert failed["error"] == "stale CDN metadata after 3 refresh attempts; press retry to try again"
+
+        await pool._persist_job_snapshot(
+            {**failed, "status": "paused", "active": True},
+            payload=stale_gallery,  # type: ignore[arg-type]
+        )
+        ra, _ = await pool.restore_from_db()
+        assert ra == 1
+        with (
+            patch.object(
+                NhentaiClientWithCache,
+                "get_gallery",
+                new_callable=AsyncMock,
+                return_value=stale_gallery,
+            ) as mock_refresh_after,
+            patch.object(NhentaiClientWithCache, "get_page_image_stream", side_effect=always_404),
+        ):
+            assert await pool.resume(gid) is True
+            task = pool._tasks.get(gid)
+            assert task is not None
+            await asyncio.wait_for(task, timeout=5.0)
+            assert mock_refresh_after.await_count == 0
+    finally:
+        await _reset_pool()

@@ -17,7 +17,12 @@ import anyio
 from sqlalchemy import update
 from sqlmodel import delete, select
 
-from .client.nhentai import NhentaiClientWithCache, TransferTelemetry, capture_transfer_telemetry
+from .client.nhentai import (
+    CdnImageStreamError,
+    NhentaiClientWithCache,
+    TransferTelemetry,
+    capture_transfer_telemetry,
+)
 from .config import Config
 from .db import DatabaseManager
 from .enums import DownloadStatus, FileStatus
@@ -51,6 +56,14 @@ logger = get_logger(__name__)
 _MAX_HISTORY_SIZE = 100
 _CALLBACK_TIMEOUT_SECONDS = 5.0
 _CHECKPOINT_INTERVAL_SECONDS = 2.0
+_MAX_STALE_REFRESH_ATTEMPTS = 3
+_STALE_CDN_EXHAUSTED_ERROR = "stale CDN metadata after 3 refresh attempts; press retry to try again"
+
+
+def _is_stale_cdn_error(exc: Exception) -> bool:
+    return isinstance(exc, CdnImageStreamError) and not exc.is_transient and exc.last_status in (403, 404, 410)
+
+
 _STATUS_LABELS: dict[DownloadStatus, str] = {
     DownloadStatus.PENDING: "pending",
     DownloadStatus.DOWNLOADING: "downloading",
@@ -89,6 +102,7 @@ class DownloadProgress:
     retry_count: int = 0
     failover_count: int = 0
     rate_limit_hits: int = 0
+    stale_refresh_attempts: int = 0
 
     def __post_init__(self) -> None:
         if self.updated_at <= 0.0:
@@ -152,6 +166,7 @@ class DownloadProgress:
             "retryCount": self.retry_count,
             "failoverCount": self.failover_count,
             "rateLimitHits": self.rate_limit_hits,
+            "staleRefreshAttempts": self.stale_refresh_attempts,
         }
 
 
@@ -227,6 +242,7 @@ class DownloadPool(Singleton):
         self._shutting_down: bool = False
         self._shutdown_persisted_ids: set[int] = set()
         self._last_checkpoint_monotonic: dict[int, float] = {}
+        self._saw_stale_cdn_error: dict[int, bool] = {}
 
     async def _persist_progress_checkpoint(self, item: DownloadQueueItemDto, *, force: bool = False) -> None:
         gallery_id = int(item["seriesId"])
@@ -250,6 +266,7 @@ class DownloadPool(Singleton):
                     retry_count=item.get("retryCount", 0),
                     failover_count=item.get("failoverCount", 0),
                     rate_limit_hits=item.get("rateLimitHits", 0),
+                    stale_refresh_attempts=item.get("staleRefreshAttempts", 0),
                     error=item["error"],
                     updated_at=item["updatedAt"],
                 )
@@ -336,6 +353,7 @@ class DownloadPool(Singleton):
                         retry_count=item.get("retryCount", 0),
                         failover_count=item.get("failoverCount", 0),
                         rate_limit_hits=item.get("rateLimitHits", 0),
+                        stale_refresh_attempts=item.get("staleRefreshAttempts", 0),
                     )
                 else:
                     row.title = item["title"]
@@ -356,6 +374,7 @@ class DownloadPool(Singleton):
                     row.retry_count = item.get("retryCount", 0)
                     row.failover_count = item.get("failoverCount", 0)
                     row.rate_limit_hits = item.get("rateLimitHits", 0)
+                    row.stale_refresh_attempts = item.get("staleRefreshAttempts", 0)
                 session.add(row)
         except Exception as e:
             logger.warning("failed to persist download job %s: %s", item["seriesId"], e)
@@ -395,6 +414,7 @@ class DownloadPool(Singleton):
             "retryCount": row.retry_count,
             "failoverCount": row.failover_count,
             "rateLimitHits": row.rate_limit_hits,
+            "staleRefreshAttempts": row.stale_refresh_attempts,
         }
 
     async def restore_from_db(self) -> tuple[int, int]:
@@ -454,6 +474,7 @@ class DownloadPool(Singleton):
                         retry_count=row.retry_count,
                         failover_count=row.failover_count,
                         rate_limit_hits=row.rate_limit_hits,
+                        stale_refresh_attempts=row.stale_refresh_attempts,
                     )
                     pause_event = asyncio.Event()
                     pause_event.clear()
@@ -784,6 +805,10 @@ class DownloadPool(Singleton):
         if not progress_ctx:
             return
 
+        if _is_stale_cdn_error(error):
+            async with self._lock:
+                self._saw_stale_cdn_error[gallery_id] = True
+
         checkpoint_item: DownloadQueueItemDto | None = None
         async with progress_ctx.context_lock() as progress:
             progress.failed_images += 1
@@ -936,6 +961,7 @@ class DownloadPool(Singleton):
             self._gallery_paths.pop(gallery_id, None)
             self._payloads.pop(gallery_id, None)
             self._last_checkpoint_monotonic.pop(gallery_id, None)
+            self._saw_stale_cdn_error.pop(gallery_id, None)
             preserve_paused_row = self._shutting_down and gallery_id in self._shutdown_persisted_ids
         if snapshot is not None:
             if not preserve_paused_row:
@@ -997,6 +1023,7 @@ class DownloadPool(Singleton):
                 self._payloads.clear()
                 self._shutdown_persisted_ids.clear()
                 self._last_checkpoint_monotonic.clear()
+                self._saw_stale_cdn_error.clear()
 
         logger.info("download pool shutdown complete")
 
@@ -1331,24 +1358,90 @@ class DownloadPool(Singleton):
                 if owns_reservation:
                     self._reserved.discard(gallery_id)
 
+    async def _try_refresh_stale_metadata(
+        self,
+        progress_ctx: DownloadProgressWithLock,
+        gallery_id: int,
+    ) -> GalleryDetailResponse | None:
+        client = NhentaiClientWithCache()
+        while True:
+            async with progress_ctx.context_lock() as progress:
+                if progress.status == DownloadStatus.CANCELLED:
+                    return None
+                if progress.stale_refresh_attempts >= _MAX_STALE_REFRESH_ATTEMPTS:
+                    progress.status = DownloadStatus.FAILED
+                    progress.error = _STALE_CDN_EXHAUSTED_ERROR
+                    progress.updated_at = time.time()
+                    return None
+                progress.stale_refresh_attempts += 1
+                attempt = progress.stale_refresh_attempts
+                progress.status = DownloadStatus.DOWNLOADING
+                progress.error = f"stale CDN metadata; refreshing gallery ({attempt}/{_MAX_STALE_REFRESH_ATTEMPTS})"
+                progress.updated_at = time.time()
+                snapshot = progress.to_queue_item(active=True)
+
+            await self._persist_job_snapshot(snapshot)
+            refreshed = await client.get_gallery(gallery_id, bypass_cache=True)
+            refreshed_pages = refreshed.get("pages") if refreshed is not None else None
+            if refreshed is not None and refreshed_pages:
+                async with self._lock:
+                    self._payloads[gallery_id] = refreshed
+                    async with progress_ctx.context_lock() as progress:
+                        if progress.status == DownloadStatus.CANCELLED:
+                            return None
+                        progress.total_images = len(refreshed_pages)
+                        progress.downloaded_images = 0
+                        progress.failed_images = 0
+                        progress.bytes_downloaded = 0
+                        progress.error = None
+                        progress.updated_at = time.time()
+                        refreshed_snapshot = progress.to_queue_item(active=True)
+                await self._persist_job_snapshot(refreshed_snapshot, payload=refreshed)
+                logger.info(
+                    "refreshed stale metadata for gallery ID %d (attempt %d/%d)",
+                    gallery_id,
+                    attempt,
+                    _MAX_STALE_REFRESH_ATTEMPTS,
+                )
+                return refreshed
+            logger.warning(
+                "stale metadata refresh returned no pages for gallery ID %d (attempt %d/%d)",
+                gallery_id,
+                attempt,
+                _MAX_STALE_REFRESH_ATTEMPTS,
+            )
+
     async def _download_task(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
         gallery_id = info["id"]
+        current_info = info
         save_outcome: dict[str, bool] = {"succeeded": False}
         try:
-            await self._download(progress_ctx, info)
-            is_completed = False
-            async with progress_ctx.context_lock() as progress:
-                is_completed = progress.status == DownloadStatus.COMPLETED
+            while True:
+                async with self._lock:
+                    self._saw_stale_cdn_error.pop(gallery_id, None)
+                await self._download(progress_ctx, current_info)
+                async with self._lock:
+                    saw_stale = self._saw_stale_cdn_error.pop(gallery_id, False)
+                async with progress_ctx.context_lock() as progress:
+                    status = progress.status
 
-            if is_completed:
-                try:
-                    await self.save_cbz(info, progress_ctx=progress_ctx, save_outcome=save_outcome)
-                except Exception as e:
-                    logger.error("failed to save CBZ for gallery ID %d: %s", gallery_id, e)
-                    async with progress_ctx.context_lock() as progress:
-                        progress.status = DownloadStatus.FAILED
-                        progress.error = str(e)
-                        progress.updated_at = time.time()
+                if saw_stale and status in (DownloadStatus.FAILED, DownloadStatus.MISSING):
+                    refreshed = await self._try_refresh_stale_metadata(progress_ctx, gallery_id)
+                    if refreshed is None:
+                        return
+                    current_info = refreshed
+                    continue
+
+                if status == DownloadStatus.COMPLETED:
+                    try:
+                        await self.save_cbz(current_info, progress_ctx=progress_ctx, save_outcome=save_outcome)
+                    except Exception as e:
+                        logger.error("failed to save CBZ for gallery ID %d: %s", gallery_id, e)
+                        async with progress_ctx.context_lock() as progress:
+                            progress.status = DownloadStatus.FAILED
+                            progress.error = str(e)
+                            progress.updated_at = time.time()
+                return
         except asyncio.CancelledError:
             async with progress_ctx.context_lock() as progress:
                 progress.status = DownloadStatus.COMPLETED if save_outcome["succeeded"] else DownloadStatus.CANCELLED
