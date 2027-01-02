@@ -15,7 +15,7 @@ import httpx2
 import pytest
 
 from src.app import app
-from src.client.nhentai import NhentaiClient, NhentaiClientWithCache
+from src.client.nhentai import CdnImageStreamError, NhentaiClient, NhentaiClientWithCache
 from src.config import Config
 from src.downloader import DownloadPool, DownloadProgressWithLock
 from src.enums import DownloadStatus, FileStatus
@@ -112,9 +112,17 @@ async def test_new1_unloaded_cbz_truthy_delete_and_thumbnail() -> None:
 
 
 class _FakeStreamContext:
-    def __init__(self, url: str, *, fail_after_chunks: bool, chunks: list[bytes]) -> None:
+    def __init__(
+        self,
+        url: str,
+        *,
+        fail_after_chunks: bool,
+        chunks: list[bytes],
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.url = url
         self.status_code = 200
+        self.headers = headers or {}
         self._fail_after_chunks = fail_after_chunks
         self._chunks = chunks
 
@@ -134,7 +142,7 @@ class _FakeStreamContext:
 
 async def test_c1_stream_does_not_fail_over_after_yielding_chunks() -> None:
     nh_client = NhentaiClient()
-    server1_chunks = [b"a" * 8192, b"b" * 1024]
+    server1_chunks = [b"\xff\xd8\xff\xe0" + b"a" * 8188, b"b" * 1024]
     cdn_config = {
         "image_servers": ["i1.example.test", "i2.example.test"],
         "thumb_servers": ["t1.example.test", "t2.example.test"],
@@ -691,3 +699,342 @@ async def test_m6_zero_byte_files_rejected_and_cache_copy_atomic() -> None:
         await pool._remove_progress_and_task(gid)
         shutil.rmtree(gallery_dir, ignore_errors=True)
         shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+async def test_b06_stream_rejects_html_200_and_checks_magic_bytes() -> None:
+    nh_client = NhentaiClient()
+    cdn_config = {"image_servers": ["i1.example.test"], "thumb_servers": ["t1.example.test"]}
+    valid_jpeg = b"\xff\xd8\xff\xe0" + b"x" * 20
+    valid_png = b"\x89PNG\r\n\x1a\n" + b"x" * 20
+    valid_gif = b"GIF89a" + b"x" * 20
+    valid_webp = b"RIFF\x24\x00\x00\x00WEBP" + b"x" * 20
+    valid_avif = b"\x00\x00\x00\x1cftypavif" + b"x" * 20
+
+    def make_client(status: int, content: bytes, headers: dict[str, str] | None = None) -> httpx2.AsyncClient:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(status, content=content, headers=headers or {}, request=request)
+
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+    with patch.object(nh_client, "get_cdn_config", new_callable=AsyncMock, return_value=cdn_config):
+        for headers, body in (
+            ({"Content-Type": "text/html; charset=utf-8"}, b"<!DOCTYPE html><html>blocked</html>"),
+            ({"Content-Type": "application/json"}, b'{"error":"denied"}'),
+            ({}, b"<!DOCTYPE html><html>no header</html>"),
+            ({"Content-Type": "image/jpeg"}, b"not-actually-a-jpeg-payload"),
+        ):
+            fake_http = make_client(200, body, headers)
+            try:
+                with (
+                    patch.object(nh_client, "_client", fake_http),
+                    pytest.raises(CdnImageStreamError) as exc_info,
+                ):
+                    async for _ in nh_client.get_page_image_stream("galleries/1/1.jpg"):
+                        pass
+                assert exc_info.value.is_transient is True
+            finally:
+                await fake_http.aclose()
+
+        fake_thumb_html = make_client(200, b"<html>challenge</html>", {"Content-Type": "text/html"})
+        try:
+            with (
+                patch.object(nh_client, "_client", fake_thumb_html),
+                pytest.raises(CdnImageStreamError),
+            ):
+                async for _ in nh_client.get_thumbnail_image_stream("galleries/1/cover.jpg"):
+                    pass
+        finally:
+            await fake_thumb_html.aclose()
+
+        for headers, body in (
+            ({"Content-Type": "application/octet-stream"}, valid_jpeg),
+            ({}, valid_png),
+            ({"Content-Type": "image/gif"}, valid_gif),
+            ({"Content-Type": "image/webp"}, valid_webp),
+            ({"Content-Type": "image/avif"}, valid_avif),
+        ):
+            fake_ok = make_client(200, body, headers)
+            try:
+                with patch.object(nh_client, "_client", fake_ok):
+                    received = b"".join([c async for c in nh_client.get_page_image_stream("galleries/1/1.jpg")])
+                assert received == body
+            finally:
+                await fake_ok.aclose()
+
+
+async def test_b17_page_and_thumb_cache_use_unique_tmp_paths() -> None:
+    client = NhentaiClientWithCache()
+    gid = 961017
+    valid_jpeg = b"\xff\xd8\xff\xe0" + b"a" * 32
+    valid_jpeg_two = b"\xff\xd8\xff\xe0" + b"b" * 32
+    first_chunk_sent = asyncio.Event()
+    release_first = asyncio.Event()
+    call_idx = 0
+
+    async def slow_page_stream(self: NhentaiClient, page_path: str) -> AsyncIterator[bytes]:
+        nonlocal call_idx
+        del self, page_path
+        call_idx += 1
+        my_idx = call_idx
+        if my_idx == 1:
+            yield valid_jpeg[:16]
+            first_chunk_sent.set()
+            await _wait_event(release_first)
+            yield valid_jpeg[16:]
+            return
+        yield valid_jpeg_two
+
+    cache_dir = Path(Config.cache_path) / "galleries" / str(gid)
+    try:
+        await client._kv.remove(f"image_{gid}_page_1", type="image")
+        await client._kv.remove(str(gid), type="thumbnail")
+
+        with patch.object(NhentaiClient, "get_page_image_stream", new=slow_page_stream):
+            task_one = asyncio.create_task(
+                _collect_bytes(client.get_page_image_cache(1, str(gid), f"galleries/{gid}/1.jpg"))
+            )
+            await _wait_event(first_chunk_sent)
+            task_two = asyncio.create_task(
+                _collect_bytes(client.get_page_image_cache(1, str(gid), f"galleries/{gid}/1.jpg"))
+            )
+            data_two = await asyncio.wait_for(task_two, timeout=5.0)
+            release_first.set()
+            data_one = await asyncio.wait_for(task_one, timeout=5.0)
+
+        assert data_one == valid_jpeg
+        assert data_two == valid_jpeg_two
+        assert (cache_dir / "1.jpg").read_bytes() in (valid_jpeg, valid_jpeg_two)
+        assert list(cache_dir.glob("*.tmp")) == []
+
+        call_idx = 0
+        first_chunk_sent.clear()
+        release_first.clear()
+        with patch.object(NhentaiClient, "get_thumbnail_image_stream", new=slow_page_stream):
+            t_one = asyncio.create_task(
+                _collect_bytes(client.get_thumbnail_image_cache(str(gid), f"galleries/{gid}/cover.jpg"))
+            )
+            await _wait_event(first_chunk_sent)
+            t_two = asyncio.create_task(
+                _collect_bytes(client.get_thumbnail_image_cache(str(gid), f"galleries/{gid}/cover.jpg"))
+            )
+            thumb_two = await asyncio.wait_for(t_two, timeout=5.0)
+            release_first.set()
+            thumb_one = await asyncio.wait_for(t_one, timeout=5.0)
+
+        assert thumb_one == valid_jpeg
+        assert thumb_two == valid_jpeg_two
+        assert list(cache_dir.glob("*.tmp")) == []
+    finally:
+        release_first.set()
+        await client._kv.remove(f"image_{gid}_page_1", type="image")
+        await client._kv.remove(str(gid), type="thumbnail")
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+async def _collect_bytes(stream: AsyncIterator[bytes]) -> bytes:
+    return b"".join([chunk async for chunk in stream])
+
+
+def test_b12_sync_save_cbz_missing_gallery_path_raises() -> None:
+    pool = DownloadPool()
+    gid = 961012
+    info = make_test_gallery(gid, title="B12 Missing Path")
+    missing_path = Path(Config.gallery_path) / "english" / f"nonexistent-{gid}"
+    with pytest.raises(FileNotFoundError):
+        pool._sync_save_cbz(info, missing_path, remove_images=True)
+
+
+def test_b13_sync_save_cbz_cleans_img_dir_when_cbz_exists() -> None:
+    pool = DownloadPool()
+    gid = 961013
+    info = make_test_gallery(gid, title="B13 Orphan Dir")
+    gallery_dir = Path(Config.gallery_path) / "english" / f"b13-orphan-{gid}"
+    img_dir = gallery_dir / str(gid)
+    cbz_path = gallery_dir / f"{gid}.cbz"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    (img_dir / "1.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"x" * 16)
+    cbz_path.write_bytes(b"existing-cbz")
+    try:
+        pool._sync_save_cbz(info, gallery_dir, remove_images=True)
+        assert not img_dir.exists()
+        assert cbz_path.exists()
+
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "1.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"x" * 16)
+        pool._sync_save_cbz(info, gallery_dir, remove_images=False)
+        assert img_dir.exists()
+    finally:
+        shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
+async def test_b15_add_empty_title_returns_invalid_title() -> None:
+    pool = DownloadPool()
+    _reset_download_pool_state(pool)
+    gid = 961015
+    info = make_test_gallery(gid, title="!!!???")
+    info["title"] = {"english": "!!!???", "japanese": "!!!???", "pretty": "!!!???"}
+    with patch("src.downloader._resolve_gallery_title", return_value=(_parsed_title("!!!???"), False)):
+        result = await pool.add(info)
+    assert result == "invalid_title"
+
+
+async def test_b16_duplicate_page_numbers_do_not_collide() -> None:
+    pool = DownloadPool()
+    _reset_download_pool_state(pool)
+    gid = 961016
+    info = make_test_gallery(gid, title=f"B16 Dup Pages {gid}")
+    info["num_pages"] = 2
+    info["pages"] = [
+        {"number": 1, "path": f"galleries/{gid}/1a.jpg", "width": 100, "height": 100},
+        {"number": 1, "path": f"galleries/{gid}/1b.jpg", "width": 100, "height": 100},
+    ]
+
+    async def fake_stream(page_path: str) -> AsyncIterator[bytes]:
+        marker = b"A" if "1a" in page_path else b"B"
+        yield b"\xff\xd8\xff\xe0" + marker * 16
+
+    gallery_dir = Path(Config.gallery_path) / "english" / "b16 dup pages"
+    try:
+        with patch.object(NhentaiClientWithCache, "get_page_image_stream", side_effect=fake_stream):
+            status = await pool.add(info)
+            assert status == "started"
+            task = pool._tasks.get(gid)
+            assert task is not None
+            await asyncio.wait_for(task, timeout=10.0)
+
+        cbz_path = gallery_dir / f"{gid}.cbz"
+        assert cbz_path.is_file()
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            img_names = sorted(name for name in zf.namelist() if name != "ComicInfo.xml")
+        assert len(img_names) == 2
+    finally:
+        await pool._remove_progress_and_task(gid)
+        pool.clear_history()
+        shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
+async def test_b18_query_string_stripped_before_extension() -> None:
+    pool = DownloadPool()
+    _reset_download_pool_state(pool)
+    gid = 961018
+    info = make_test_gallery(gid, title=f"B18 Query Ext {gid}")
+    info["num_pages"] = 1
+    info["pages"] = [{"number": 1, "path": f"galleries/{gid}/1.jpg?token=abc&v=1", "width": 100, "height": 100}]
+    valid_jpeg = b"\xff\xd8\xff\xe0" + b"q" * 20
+
+    async def fake_stream(page_path: str) -> AsyncIterator[bytes]:
+        del page_path
+        yield valid_jpeg
+
+    gallery_dir = Path(Config.gallery_path) / "english" / "b18 query ext"
+    cache_dir = Path(Config.cache_path) / "galleries" / str(gid)
+    client = NhentaiClientWithCache()
+    try:
+        with patch.object(NhentaiClientWithCache, "get_page_image_stream", side_effect=fake_stream):
+            assert await pool.add(info) == "started"
+            task = pool._tasks.get(gid)
+            assert task is not None
+            await asyncio.wait_for(task, timeout=10.0)
+
+        cbz_path = gallery_dir / f"{gid}.cbz"
+        assert cbz_path.is_file()
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            assert "1.jpg" in zf.namelist()
+
+        await client._kv.remove(f"image_{gid}_page_1", type="image")
+        await client._kv.remove(str(gid), type="thumbnail")
+        with (
+            patch.object(NhentaiClient, "get_page_image_stream", side_effect=fake_stream),
+            patch.object(NhentaiClient, "get_thumbnail_image_stream", side_effect=fake_stream),
+        ):
+            assert await _collect_bytes(client.get_page_image_cache(1, str(gid), f"galleries/{gid}/1.jpg?token=abc"))
+            assert await _collect_bytes(client.get_thumbnail_image_cache(str(gid), f"galleries/{gid}/cover.webp?v=2"))
+        assert (cache_dir / "1.jpg").is_file()
+        assert (cache_dir / "cover.webp").is_file()
+    finally:
+        await pool._remove_progress_and_task(gid)
+        pool.clear_history()
+        await client._kv.remove(f"image_{gid}_page_1", type="image")
+        await client._kv.remove(str(gid), type="thumbnail")
+        shutil.rmtree(gallery_dir, ignore_errors=True)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+async def test_b31_windows_reserved_name_and_long_title_sanitized() -> None:
+    for reserved in ("CON", "aux", "nul", "COM1", "lpt9"):
+        path = await make_gallery_path(gallery_title=_parsed_title(reserved), gallery_language="english")
+        assert path.name.lower() != reserved.lower()
+
+    long_ascii = "a" * 300
+    long_path = await make_gallery_path(gallery_title=_parsed_title(long_ascii), gallery_language="english")
+    assert len(long_path.name.encode("utf-8")) <= 240
+
+    long_cjk = "漢" * 120
+    cjk_path = await make_gallery_path(gallery_title=_parsed_title(long_cjk), gallery_language="english")
+    assert len(cjk_path.name.encode("utf-8")) <= 240
+
+
+def test_b32_sync_save_cbz_skips_zero_byte_and_non_numeric_images() -> None:
+    pool = DownloadPool()
+    gid = 961032
+    info = make_test_gallery(gid, title="B32 Filter Images")
+    gallery_dir = Path(Config.gallery_path) / "english" / f"b32-filter-{gid}"
+    img_dir = gallery_dir / str(gid)
+    img_dir.mkdir(parents=True, exist_ok=True)
+    (img_dir / "1.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"x" * 16)
+    (img_dir / "2.jpg").write_bytes(b"")
+    (img_dir / "cover.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"y" * 16)
+    try:
+        pool._sync_save_cbz(info, gallery_dir, remove_images=True)
+        cbz_path = gallery_dir / f"{gid}.cbz"
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            names = sorted(name for name in zf.namelist() if name != "ComicInfo.xml")
+        assert names == ["1.jpg"]
+    finally:
+        shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
+async def test_b33_stale_refresh_extension_change_prunes_old_pages() -> None:
+    pool = DownloadPool()
+    _reset_download_pool_state(pool)
+    gid = 961033
+    old_info = make_test_gallery(gid, title=f"B33 Refresh Ext {gid}")
+    old_info["num_pages"] = 2
+    old_info["pages"] = [
+        {"number": 1, "path": f"galleries/{gid}/1.jpg", "width": 100, "height": 100},
+        {"number": 2, "path": f"galleries/{gid}/2.jpg", "width": 100, "height": 100},
+    ]
+    new_info = make_test_gallery(gid, title=f"B33 Refresh Ext {gid}")
+    new_info["num_pages"] = 2
+    new_info["pages"] = [
+        {"number": 1, "path": f"galleries/{gid}/1.png", "width": 100, "height": 100},
+        {"number": 2, "path": f"galleries/{gid}/2.png", "width": 100, "height": 100},
+    ]
+    valid_jpeg = b"\xff\xd8\xff\xe0" + b"j" * 16
+    valid_png = b"\x89PNG\r\n\x1a\n" + b"p" * 16
+
+    async def fake_stream(page_path: str) -> AsyncIterator[bytes]:
+        if page_path.endswith("2.jpg"):
+            raise CdnImageStreamError("stale path", last_status=404, is_transient=False)
+        yield valid_png if page_path.endswith(".png") else valid_jpeg
+
+    gallery_dir = Path(Config.gallery_path) / "english" / "b33 refresh ext"
+    try:
+        with (
+            patch.object(NhentaiClientWithCache, "get_page_image_stream", side_effect=fake_stream),
+            patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=new_info),
+        ):
+            assert await pool.add(old_info) == "started"
+            task = pool._tasks.get(gid)
+            assert task is not None
+            await asyncio.wait_for(task, timeout=10.0)
+
+        cbz_path = gallery_dir / f"{gid}.cbz"
+        assert cbz_path.is_file()
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            names = sorted(name for name in zf.namelist() if name != "ComicInfo.xml")
+        assert names == ["1.png", "2.png"]
+    finally:
+        await pool._remove_progress_and_task(gid)
+        pool.clear_history()
+        shutil.rmtree(gallery_dir, ignore_errors=True)

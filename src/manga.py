@@ -1242,6 +1242,31 @@ def _normalize_folder_key(value: str) -> str:
     return " ".join(value.lower().split())
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_MAX_DIR_NAME_BYTES = 240
+
+
+def _sanitize_dir_name(name: str) -> str:
+    candidate = name.strip(" .")
+    if not candidate:
+        return ""
+    if candidate.lower() in _WINDOWS_RESERVED_NAMES:
+        candidate = f"{candidate}_"
+    encoded = candidate.encode("utf-8")
+    if len(encoded) > _MAX_DIR_NAME_BYTES:
+        candidate = encoded[:_MAX_DIR_NAME_BYTES].decode("utf-8", errors="ignore").strip(" .")
+    return candidate
+
+
 def remove_special_characters(text: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "", text)
     # keep only Unicode letters, digits, spaces, and CJK characters
@@ -1393,7 +1418,7 @@ async def _make_gallery_path(
     if not clean_title:
         raise ValueError("gallery title is empty after sanitization")
 
-    return base_path / clean_title
+    return base_path / _sanitize_dir_name(clean_title)
 
 
 @overload

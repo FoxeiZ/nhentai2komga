@@ -316,10 +316,12 @@ async def test_transfer_telemetry_retry_429_and_failover() -> None:
         assert telemetry.retry_count == 1
     await transport.aclose()
 
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"imgdata"
+
     def stream_handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.host == "i1.nhentai.net":
             return httpx2.Response(503, request=request)
-        return httpx2.Response(200, content=b"imgdata", request=request)
+        return httpx2.Response(200, content=jpeg_bytes, request=request)
 
     client = NhentaiClient()
     fake_http = httpx2.AsyncClient(transport=httpx2.MockTransport(stream_handler))
@@ -335,7 +337,7 @@ async def test_transfer_telemetry_retry_429_and_failover() -> None:
             capture_transfer_telemetry() as stream_telemetry,
         ):
             chunks = [c async for c in client.get_page_image_stream("galleries/1/1.jpg")]
-            assert b"".join(chunks) == b"imgdata"
+            assert b"".join(chunks) == jpeg_bytes
             assert stream_telemetry.failover_count == 1
     finally:
         await fake_http.aclose()

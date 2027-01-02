@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlsplit
 
 import anyio
 from sqlalchemy import update
@@ -243,6 +244,7 @@ class DownloadPool(Singleton):
         self._shutdown_persisted_ids: set[int] = set()
         self._last_checkpoint_monotonic: dict[int, float] = {}
         self._saw_stale_cdn_error: dict[int, bool] = {}
+        self._prune_stale_pending: set[int] = set()
 
     async def _persist_progress_checkpoint(self, item: DownloadQueueItemDto, *, force: bool = False) -> None:
         gallery_id = int(item["seriesId"])
@@ -660,6 +662,38 @@ class DownloadPool(Singleton):
         logger.info("resumed download queue with %d jobs", len(entries))
         return len(entries)
 
+    @staticmethod
+    def _remove_image_dir(img_dir: Path) -> None:
+        if not img_dir.is_dir():
+            return
+        for img_file in img_dir.iterdir():
+            if img_file.is_file():
+                img_file.unlink()
+        try:
+            img_dir.rmdir()
+        except OSError as e:
+            logger.warning("could not remove image directory %s: %s", img_dir, e)
+
+    @staticmethod
+    def _prune_stale_page_files(img_dir: Path, expected_names: set[str]) -> None:
+        if not img_dir.is_dir():
+            return
+        for entry in img_dir.iterdir():
+            if not entry.is_file():
+                continue
+            if entry.name.endswith(".tmp"):
+                with suppress(OSError):
+                    entry.unlink(missing_ok=True)
+                continue
+            if (
+                entry.stem.isascii()
+                and entry.stem.isdigit()
+                and entry.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES
+                and entry.name not in expected_names
+            ):
+                with suppress(OSError):
+                    entry.unlink(missing_ok=True)
+
     async def _download(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
         """Download images for the given gallery information."""
         async with self._semaphore:
@@ -732,25 +766,47 @@ class DownloadPool(Singleton):
 
             download_tasks: list[asyncio.Task[None]] = []
             cancelled_mid_loop = False
+            planned_pages: list[tuple[str, int, str, Path]] = []
+            seen_page_numbers: set[int] = set()
+            expected_names: set[str] = set()
+            for img_idx, image in enumerate(pages, start=1):
+                page_num = resolve_page_number(image.get("number"), img_idx)
+                if page_num in seen_page_numbers:
+                    original_num = page_num
+                    while page_num in seen_page_numbers:
+                        page_num += 1
+                    logger.warning(
+                        "duplicate page number %d for gallery %d reassigned to %d",
+                        original_num,
+                        gallery_id,
+                        page_num,
+                    )
+                seen_page_numbers.add(page_num)
+                page_path = image.get("path")
+                if not page_path:
+                    await self._on_download_image_error(
+                        gallery_id,
+                        ValueError(f"missing CDN path for gallery {gallery_id} page {page_num}"),
+                    )
+                    continue
+                ext = Path(urlsplit(page_path).path).suffix.lstrip(".").lower() or "jpg"
+                path = gallery_path / f"{page_num}.{ext}"
+                expected_names.add(path.name)
+                planned_pages.append((page_path, page_num, ext, path))
+
+            async with self._lock:
+                prune_stale_pages = gallery_id in self._prune_stale_pending
+                self._prune_stale_pending.discard(gallery_id)
+            if prune_stale_pages:
+                await asyncio.to_thread(self._prune_stale_page_files, gallery_path, expected_names)
+
             try:
-                for img_idx, image in enumerate(pages, start=1):
+                for page_path, page_num, ext, path in planned_pages:
                     await self._wait_if_paused(gallery_id)
                     async with progress_ctx.context_lock() as progress:
                         if progress.status == DownloadStatus.CANCELLED:
                             cancelled_mid_loop = True
                             break
-
-                    page_num = resolve_page_number(image.get("number"), img_idx)
-                    page_path = image.get("path")
-                    if not page_path:
-                        await self._on_download_image_error(
-                            gallery_id,
-                            ValueError(f"missing CDN path for gallery {gallery_id} page {page_num}"),
-                        )
-                        continue
-
-                    ext = Path(page_path).suffix.lstrip(".").lower() or "jpg"
-                    path = gallery_path / f"{page_num}.{ext}"
 
                     task = asyncio.create_task(self._download_image(page_path, page_num, ext, path, gallery_id))
                     download_tasks.append(task)
@@ -1024,30 +1080,38 @@ class DownloadPool(Singleton):
                 self._shutdown_persisted_ids.clear()
                 self._last_checkpoint_monotonic.clear()
                 self._saw_stale_cdn_error.clear()
+                self._prune_stale_pending.clear()
 
         logger.info("download pool shutdown complete")
 
     def _sync_save_cbz(self, info: GalleryDetailResponse, gallery_path: Path, remove_images: bool = True) -> None:
         if not gallery_path.exists():
-            logger.error("gallery path does not exist: %s", gallery_path)
-            return
+            raise FileNotFoundError(f"gallery path does not exist: {gallery_path}")
 
         file_path = gallery_path / f"{info['id']}.cbz"
         tmp_path = file_path.with_suffix(".cbz.tmp")
+        img_dir = gallery_path / str(info["id"])
         if file_path.exists():
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
+            if remove_images:
+                self._remove_image_dir(img_dir)
             logger.info("cbz file already exists: %s", file_path)
             return
 
-        img_dir = gallery_path / str(info["id"])
         if not img_dir.is_dir():
             raise FileNotFoundError(f"image directory does not exist for gallery {info['id']}: {img_dir}")
         try:
             with zipfile.ZipFile(tmp_path, "w") as cbz_zip:
                 total_images = 0
                 for img_file in sorted(img_dir.iterdir(), key=lambda p: image_sort_key(p.name)):
-                    if img_file.is_file() and img_file.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES:
+                    if (
+                        img_file.is_file()
+                        and img_file.stem.isascii()
+                        and img_file.stem.isdigit()
+                        and img_file.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES
+                        and img_file.stat().st_size > 0
+                    ):
                         cbz_zip.write(img_file, img_file.name)
                         total_images += 1
 
@@ -1066,13 +1130,7 @@ class DownloadPool(Singleton):
 
         if remove_images:
             logger.info("removing images after conversion to cbz")
-            for img_file in img_dir.iterdir():
-                if img_file.is_file():
-                    img_file.unlink()
-            try:
-                img_dir.rmdir()
-            except OSError as e:
-                logger.warning("could not remove image directory %s: %s", img_dir, e)
+            self._remove_image_dir(img_dir)
 
     async def _mark_saved_completed_unlocked(
         self,
@@ -1250,6 +1308,20 @@ class DownloadPool(Singleton):
             return "already_downloading"
         return None
 
+    async def _check_gallery_status(
+        self,
+        gallery_id: int,
+        status_info: GalleryDetailResponse,
+    ) -> tuple[FileStatus | None, str | None]:
+        try:
+            return await check_file_status_gallery(gallery_info=status_info), None
+        except UnsupportedLanguageError as e:
+            logger.error("unsupported gallery language for ID %d: %s", gallery_id, e)
+            return None, "unsupported_language"
+        except ValueError as e:
+            logger.error("invalid gallery path for ID %d: %s", gallery_id, e)
+            return None, "invalid_title"
+
     async def add(self, info: GalleryDetailResponse, *, reservation_held: bool = False) -> str:
         """submit a download task for the given gallery information"""
         gallery_id = info["id"]
@@ -1279,11 +1351,9 @@ class DownloadPool(Singleton):
                     },
                 )
 
-            try:
-                file_status = await check_file_status_gallery(gallery_info=status_info)
-            except ValueError as e:
-                logger.error("unsupported gallery language for ID %d: %s", gallery_id, e)
-                return "unsupported_language"
+            file_status, status_error = await self._check_gallery_status(gallery_id, status_info)
+            if status_error is not None:
+                return status_error
 
             if file_status == FileStatus.CONVERTED:
                 logger.info(
@@ -1430,6 +1500,8 @@ class DownloadPool(Singleton):
                     if refreshed is None:
                         return
                     current_info = refreshed
+                    async with self._lock:
+                        self._prune_stale_pending.add(gallery_id)
                     continue
 
                 if status == DownloadStatus.COMPLETED:

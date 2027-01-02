@@ -7,6 +7,7 @@ import math
 import os
 import random
 import time
+import uuid
 import weakref
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager, suppress
@@ -16,6 +17,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
+from urllib.parse import urlsplit
 
 import anyio
 import dns.asyncquery
@@ -114,6 +116,64 @@ def _is_api_host(host: str) -> bool:
 
 def _is_transient_status(status_code: int) -> bool:
     return status_code in {408, 429} or status_code >= 500
+
+
+_NON_IMAGE_CONTENT_TYPES = ("text/", "application/json", "application/xml", "application/xhtml+xml")
+
+
+def _is_non_image_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type.startswith(_NON_IMAGE_CONTENT_TYPES)
+
+
+def _has_image_magic_bytes(data: bytes) -> bool:
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return True
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    return len(data) >= 12 and data[4:8] == b"ftyp"
+
+
+async def _iter_validated_image_chunks(
+    response: httpx2.Response,
+) -> AsyncGenerator[bytes, None]:
+    content_type = response.headers.get("content-type")
+    if _is_non_image_content_type(content_type):
+        raise ValueError(f"unexpected content-type: {content_type}")
+
+    checked = False
+    prefix = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=8192):
+        if not chunk:
+            continue
+        if not checked:
+            if not prefix and len(chunk) >= 12:
+                if not _has_image_magic_bytes(chunk):
+                    raise ValueError("invalid image magic bytes")
+                checked = True
+                yield chunk
+                continue
+            prefix.extend(chunk)
+            if len(prefix) < 12:
+                continue
+            if not _has_image_magic_bytes(bytes(prefix)):
+                raise ValueError("invalid image magic bytes")
+            checked = True
+            yield bytes(prefix)
+            prefix.clear()
+            continue
+        yield chunk
+
+    if not checked and prefix:
+        if not _has_image_magic_bytes(bytes(prefix)):
+            raise ValueError("invalid image magic bytes")
+        yield bytes(prefix)
 
 
 def _build_limiter(rps: float, burst: int) -> Limiter:
@@ -931,10 +991,17 @@ class NhentaiClient(Singleton):
                     extensions={"deadline": deadline},
                 ) as r:
                     if r.status_code == 200:
-                        async for chunk in r.aiter_bytes(chunk_size=8192):
-                            yielded_any = True
-                            yield chunk
-                        return
+                        try:
+                            async for chunk in _iter_validated_image_chunks(r):
+                                yielded_any = True
+                                yield chunk
+                            return
+                        except ValueError as e:
+                            last_status = 200
+                            last_error = str(e)
+                            saw_transient = True
+                            logger.warning("invalid page image from server %s: %s", server, e)
+                            continue
                     last_status = r.status_code
                     if _is_transient_status(r.status_code):
                         saw_transient = True
@@ -984,10 +1051,17 @@ class NhentaiClient(Singleton):
                     extensions={"deadline": deadline},
                 ) as r:
                     if r.status_code == 200:
-                        async for chunk in r.aiter_bytes(chunk_size=8192):
-                            yielded_any = True
-                            yield chunk
-                        return
+                        try:
+                            async for chunk in _iter_validated_image_chunks(r):
+                                yielded_any = True
+                                yield chunk
+                            return
+                        except ValueError as e:
+                            last_status = 200
+                            last_error = str(e)
+                            saw_transient = True
+                            logger.warning("invalid cover image from server %s: %s", server, e)
+                            continue
                     last_status = r.status_code
                     if _is_transient_status(r.status_code):
                         saw_transient = True
@@ -1198,7 +1272,7 @@ class NhentaiClientWithCache(NhentaiClient):
             raise ValueError("page_path is required")
         cache_key = f"image_{media_id}_page_{page_num}"
         cache_path = await anyio.Path(
-            f"{Config.cache_path}/galleries/{media_id}/{page_num}{Path(page_path).suffix.lower()}"
+            f"{Config.cache_path}/galleries/{media_id}/{page_num}{Path(urlsplit(page_path).path).suffix.lower()}"
         ).resolve()
         if (await self._kv.get(cache_key, type="image")) and await cache_path.exists():
             async with await cache_path.open("rb") as f:
@@ -1212,7 +1286,7 @@ class NhentaiClientWithCache(NhentaiClient):
         if not (await cache_path.parent.exists()):
             await cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp")
+        tmp_path = cache_path.with_name(f"{cache_path.name}.{uuid.uuid4().hex}.tmp")
         written_bytes = 0
         try:
             async with await tmp_path.open("wb") as f:
@@ -1231,7 +1305,9 @@ class NhentaiClientWithCache(NhentaiClient):
         await self._kv.put(cache_key, str(cache_path), 86400, "image")
 
     async def get_thumbnail_image_cache(self, media_id: str, cover_path: str) -> AsyncGenerator[bytes, None]:
-        cache_path = await anyio.Path(f"{Config.cache_path}/galleries/{media_id}/{Path(cover_path).name}").resolve()
+        cache_path = await anyio.Path(
+            f"{Config.cache_path}/galleries/{media_id}/{Path(urlsplit(cover_path).path).name}"
+        ).resolve()
         if (await self._kv.get(media_id, type="thumbnail")) and await cache_path.exists():
             async with await cache_path.open("rb") as f:
                 while True:
@@ -1244,7 +1320,7 @@ class NhentaiClientWithCache(NhentaiClient):
         if not (await cache_path.parent.exists()):
             await cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp")
+        tmp_path = cache_path.with_name(f"{cache_path.name}.{uuid.uuid4().hex}.tmp")
         written_bytes = 0
         try:
             async with await tmp_path.open("wb") as f:
