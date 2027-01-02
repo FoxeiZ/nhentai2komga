@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import os
 import random
 import time
@@ -51,6 +52,10 @@ logger = get_logger(__name__)
 
 class UpstreamUnavailableError(RuntimeError):
     """raised when an upstream nhentai listing request fails"""
+
+
+class RateLimitTimeoutError(httpx2.ConnectTimeout):
+    """raised when waiting for a local rate limit slot or cooldown times out"""
 
 
 @dataclass
@@ -179,7 +184,24 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=UTC)
             delay = (dt - datetime.now(UTC)).total_seconds()
-        return max(0.0, min(delay, self._wait_max))
+            return max(0.0, min(delay, self._wait_max))
+        if not math.isfinite(delay) or delay < 0.0:
+            return None
+        return min(delay, self._wait_max)
+
+    @staticmethod
+    def _parse_deadline(request: httpx2.Request) -> float | None:
+        raw = request.extensions.get("deadline")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return None
+
+    @staticmethod
+    def _can_wait_for_retry(deadline: float | None, delay: float) -> bool:
+        if deadline is None:
+            return True
+        remaining = deadline - time.monotonic()
+        return remaining > 0.0 and delay < remaining
 
     def _compute_backoff(self, attempt_num: int) -> float:
         base = min(self._wait_max, self._wait_initial * (2 ** (attempt_num - 1)))
@@ -193,16 +215,21 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
         if not is_retryable_method and not is_opted_in:
             return await self._transport.handle_async_request(request)
 
+        deadline = self._parse_deadline(request)
         telemetry = _active_transfer_telemetry.get()
         for attempt_num in range(1, self._attempts + 1):
             try:
                 response = await self._transport.handle_async_request(request)
+            except RateLimitTimeoutError:
+                raise
             except _RETRYABLE_EXCEPTIONS:
                 if attempt_num >= self._attempts:
                     raise
+                delay = self._compute_backoff(attempt_num)
+                if not self._can_wait_for_retry(deadline, delay):
+                    raise
                 if telemetry is not None:
                     telemetry.retry_count += 1
-                delay = self._compute_backoff(attempt_num)
                 if delay > 0:
                     await asyncio.sleep(delay)
                 continue
@@ -220,6 +247,8 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
                 self._cooldown_callback(request.url.host.lower(), delay)
 
             if attempt_num >= self._attempts:
+                return response
+            if not self._can_wait_for_retry(deadline, delay):
                 return response
 
             if telemetry is not None:
@@ -262,7 +291,13 @@ class RateLimitTransport(httpx2.AsyncBaseTransport):
         if target > current:
             self._cooldown_until[normalized] = target
 
-    async def wait_for_cooldown(self, host: str) -> None:
+    async def wait_for_cooldown(
+        self,
+        host: str,
+        *,
+        deadline: float | None = None,
+        request: httpx2.Request | None = None,
+    ) -> None:
         normalized = host.lower().rstrip(".")
         if not normalized:
             return
@@ -274,6 +309,8 @@ class RateLimitTransport(httpx2.AsyncBaseTransport):
                     self._cooldown_until.pop(normalized, None)
                     return
                 sleep_for = until - now
+            if deadline is not None and sleep_for >= (deadline - now):
+                raise RateLimitTimeoutError(f"host cooldown exceeds deadline for {normalized}", request=request)
             await asyncio.sleep(sleep_for)
 
     def _select_limiter(self, host: str) -> tuple[str, Limiter]:
@@ -284,11 +321,24 @@ class RateLimitTransport(httpx2.AsyncBaseTransport):
     @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         host = request.url.host
-        await self.wait_for_cooldown(host)
+        raw_deadline = request.extensions.get("deadline")
+        deadline = (
+            float(raw_deadline)
+            if isinstance(raw_deadline, (int, float)) and not isinstance(raw_deadline, bool)
+            else None
+        )
+        await self.wait_for_cooldown(host, deadline=deadline, request=request)
         bucket, limiter = self._select_limiter(host)
-        acquired = await limiter.try_acquire_async(bucket, timeout=self._acquire_timeout)
+        acquire_timeout = self._acquire_timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise RateLimitTimeoutError(f"request deadline exceeded before {bucket} rate limit", request=request)
+            clamped = max(0.001, remaining)
+            acquire_timeout = clamped if acquire_timeout < 0 else min(acquire_timeout, clamped)
+        acquired = await limiter.try_acquire_async(bucket, timeout=acquire_timeout)
         if not acquired:
-            raise httpx2.ConnectTimeout(f"rate limit acquire timed out for {bucket}", request=request)
+            raise RateLimitTimeoutError(f"rate limit acquire timed out for {bucket}", request=request)
         return await self._transport.handle_async_request(request)
 
     @override
@@ -423,7 +473,7 @@ class DoHAsyncTransport(httpx2.AsyncBaseTransport):
 
     async def _resolve_ips(self, original_host: str) -> list[str]:
         # check cache without lock first
-        now = time.time()
+        now = time.monotonic()
         cached = self._dns_cache.get(original_host)
         if cached is not None and now < cached[1]:
             if cached[0]:
@@ -436,7 +486,7 @@ class DoHAsyncTransport(httpx2.AsyncBaseTransport):
         try:
             async with lock:
                 # double-check cache after acquiring lock
-                now = time.time()
+                now = time.monotonic()
                 cached = self._dns_cache.get(original_host)
                 if cached is not None and now < cached[1]:
                     return list(cached[0])
@@ -455,7 +505,7 @@ class DoHAsyncTransport(httpx2.AsyncBaseTransport):
                     except Exception as e:
                         logger.warning("DoH resolution via %s failed for %s: %s", doh_url, original_host, e)
 
-                finished_at = time.time()
+                finished_at = time.monotonic()
                 if resolved_ips:
                     self._dns_cache[original_host] = (resolved_ips, finished_at + record_ttl)
                 else:
@@ -601,7 +651,7 @@ class NhentaiClient(Singleton):
         bypass_cache: bool = False,
     ) -> tuple[CdnConfigResponse, bool]:
         # callers must hold self._cdn_lock before invoking this helper
-        now = time.time()
+        now = time.monotonic()
         if not bypass_cache and self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
             return self._cdn_config, True
 
@@ -613,7 +663,7 @@ class NhentaiClient(Singleton):
             response.raise_for_status()
             cdn_data: CdnConfigResponse = response.json()
             self._cdn_config = cdn_data
-            self._cdn_config_updated_at = time.time()
+            self._cdn_config_updated_at = time.monotonic()
             return cdn_data, True
         except Exception as e:
             if not fallback:
@@ -641,7 +691,7 @@ class NhentaiClient(Singleton):
         )
 
     async def get_cdn_config(self, fallback: bool = True, bypass_cache: bool = False) -> CdnConfigResponse:
-        now = time.time()
+        now = time.monotonic()
         if not bypass_cache and self._cdn_config is not None and (now - self._cdn_config_updated_at < 3600):
             return self._cdn_config
 
@@ -874,7 +924,12 @@ class NhentaiClient(Singleton):
             url = self._ensure_http_url(f"{server}/{page_path}")
             yielded_any = False
             try:
-                async with self._client.stream("GET", url, timeout=min(30.0, remaining)) as r:
+                async with self._client.stream(
+                    "GET",
+                    url,
+                    timeout=min(30.0, remaining),
+                    extensions={"deadline": deadline},
+                ) as r:
                     if r.status_code == 200:
                         async for chunk in r.aiter_bytes(chunk_size=8192):
                             yielded_any = True
@@ -922,7 +977,12 @@ class NhentaiClient(Singleton):
             url = self._ensure_http_url(f"{server}/{cover_path}")
             yielded_any = False
             try:
-                async with self._client.stream("GET", url, timeout=min(30.0, remaining)) as r:
+                async with self._client.stream(
+                    "GET",
+                    url,
+                    timeout=min(30.0, remaining),
+                    extensions={"deadline": deadline},
+                ) as r:
                     if r.status_code == 200:
                         async for chunk in r.aiter_bytes(chunk_size=8192):
                             yielded_any = True

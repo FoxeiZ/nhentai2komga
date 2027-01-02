@@ -18,11 +18,13 @@ from fastapi import HTTPException
 
 from src.client.nhentai import (
     CdnImageStreamError,
+    DoHAsyncTransport,
     NhentaiClient,
     NhentaiClientWithCache,
     RateLimitTransport,
     RetryAsyncTransport,
     _build_limiter,
+    capture_transfer_telemetry,
 )
 from src.config import Config, ConfigSingleton
 from src.downloader import DownloadPool, DownloadProgressWithLock
@@ -414,7 +416,12 @@ async def test_m9_stream_errors_status_mapping(
     cdn_cfg = {"image_servers": ["i1.example"], "thumb_servers": ["t1.example"]}
 
     @asynccontextmanager
-    async def fake_stream(method: str, url: str, timeout: float = 30.0) -> AsyncGenerator[httpx2.Response, None]:
+    async def fake_stream(
+        method: str,
+        url: str,
+        timeout: float = 30.0,
+        extensions: dict[str, object] | None = None,
+    ) -> AsyncGenerator[httpx2.Response, None]:
         yield httpx2.Response(status_code, request=httpx2.Request(method, url))
 
     with (
@@ -445,15 +452,22 @@ async def test_m9_stream_total_deadline_stops_failover(kind: str) -> None:
         "thumb_servers": ["t1.example", "t2.example", "t3.example"],
     }
     attempted_urls: list[str] = []
+    seen_extensions: list[dict[str, object] | None] = []
     now = 100.0
 
     def fake_monotonic() -> float:
         return now
 
     @asynccontextmanager
-    async def fake_stream(method: str, url: str, timeout: float = 30.0) -> AsyncGenerator[httpx2.Response, None]:
+    async def fake_stream(
+        method: str,
+        url: str,
+        timeout: float = 30.0,
+        extensions: dict[str, object] | None = None,
+    ) -> AsyncGenerator[httpx2.Response, None]:
         nonlocal now
         attempted_urls.append(url)
+        seen_extensions.append(extensions)
         now = 110.0
         yield httpx2.Response(503, request=httpx2.Request(method, url))
 
@@ -474,6 +488,7 @@ async def test_m9_stream_total_deadline_stops_failover(kind: str) -> None:
                 pass
 
         assert len(attempted_urls) == 1
+        assert seen_extensions == [{"deadline": 105.0}]
         assert exc_info.value.is_transient is True
         assert exc_info.value.suggested_http_status == 502
         assert exc_info.value.last_error == "total cdn image timeout exceeded"
@@ -588,3 +603,160 @@ async def test_l2_download_image_empty_stream_records_error_and_cleans_tmp() -> 
             pool._progress.pop(gid, None)
         pool.clear_history()
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def test_b03_retry_transport_does_not_retry_rate_limit_timeout() -> None:
+    inner = _ScriptedTransport([httpx2.Response(200, text="ok")])
+
+    class CountingRateLimitTransport(RateLimitTransport):
+        def __init__(self) -> None:
+            super().__init__(_build_limiter(0.5, 1), inner, acquire_timeout=0.05)
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            self.calls += 1
+            return await super().handle_async_request(request)
+
+    rate_limited = CountingRateLimitTransport()
+    retry_transport = RetryAsyncTransport(
+        rate_limited,
+        attempts=3,
+        wait_initial=0.0,
+        wait_max=1.0,
+        wait_jitter=0.0,
+    )
+
+    first = await retry_transport.handle_async_request(httpx2.Request("GET", "https://i1.example/1.jpg"))
+    assert first.status_code == 200
+
+    with capture_transfer_telemetry() as telemetry, pytest.raises(httpx2.ConnectTimeout):
+        await retry_transport.handle_async_request(httpx2.Request("GET", "https://i1.example/2.jpg"))
+
+    assert rate_limited.calls == 2
+    assert inner.calls == 1
+    assert telemetry.retry_count == 0
+
+
+@pytest.mark.parametrize("raw_value", ["NaN", "inf", "-inf", "-5", "-0.1"])
+def test_b04_parse_retry_after_rejects_nan_inf_and_negative(raw_value: str) -> None:
+    transport = RetryAsyncTransport(_ScriptedTransport([]), wait_max=30.0)
+    resp = httpx2.Response(429, headers={"Retry-After": raw_value})
+    assert transport._parse_retry_after(resp) is None
+
+
+async def test_b05_retry_sleep_bounded_by_request_deadline() -> None:
+    cooldown_calls: list[tuple[str, float]] = []
+    inner = _ScriptedTransport([httpx2.Response(429, headers={"Retry-After": "25"})])
+    transport = RetryAsyncTransport(
+        inner,
+        attempts=3,
+        wait_initial=1.0,
+        wait_max=30.0,
+        wait_jitter=0.0,
+        cooldown_callback=lambda host, delay: cooldown_calls.append((host, delay)),
+    )
+    req = httpx2.Request("GET", "https://i1.example/1.jpg", extensions={"deadline": 105.0})
+    with (
+        patch("src.client.nhentai.time.monotonic", return_value=100.0),
+        patch("src.client.nhentai.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        resp = await transport.handle_async_request(req)
+
+    assert resp.status_code == 429
+    assert inner.calls == 1
+    mock_sleep.assert_not_awaited()
+    assert cooldown_calls == [("i1.example", 25.0)]
+
+    exc_inner = _ScriptedTransport([httpx2.ReadTimeout("slow")])
+    exc_transport = RetryAsyncTransport(exc_inner, attempts=3, wait_initial=10.0, wait_max=30.0, wait_jitter=0.0)
+    exc_req = httpx2.Request("GET", "https://i1.example/2.jpg", extensions={"deadline": 105.0})
+    with (
+        patch("src.client.nhentai.time.monotonic", return_value=100.0),
+        patch("src.client.nhentai.asyncio.sleep", new_callable=AsyncMock) as mock_exc_sleep,
+        pytest.raises(httpx2.ReadTimeout),
+    ):
+        await exc_transport.handle_async_request(exc_req)
+
+    assert exc_inner.calls == 1
+    mock_exc_sleep.assert_not_awaited()
+
+
+async def test_b05_cooldown_respects_request_deadline() -> None:
+    inner = _ScriptedTransport([httpx2.Response(200, text="ok")])
+    rate_limited = RateLimitTransport(_build_limiter(10.0, 5), inner, acquire_timeout=1.0)
+    mono_now = 100.0
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal mono_now
+        slept.append(seconds)
+        mono_now += seconds
+
+    with patch("src.client.nhentai.time.monotonic", side_effect=lambda: mono_now):
+        rate_limited.trigger_cooldown("i1.example", 25.0)
+        req = httpx2.Request("GET", "https://i1.example/1.jpg", extensions={"deadline": 105.0})
+        with (
+            patch("src.client.nhentai.asyncio.sleep", side_effect=fake_sleep),
+            pytest.raises(httpx2.ConnectTimeout),
+        ):
+            await rate_limited.handle_async_request(req)
+
+    assert inner.calls == 0
+    assert slept == []
+
+
+async def test_monotonic_dns_cache_and_cdn_config_ttl() -> None:
+    host = "monotonic-audit.example"
+    client = NhentaiClient()
+    old_cdn = client._cdn_config
+    old_updated = client._cdn_config_updated_at
+    old_dns = DoHAsyncTransport._dns_cache.pop(host, None)
+    wall_now = 1_700_000_000.0
+    mono_now = 500.0
+    transport = DoHAsyncTransport(_ScriptedTransport([]))
+    cdn_payload = {"image_servers": ["i1.example"], "thumb_servers": ["t1.example"]}
+
+    try:
+        with (
+            patch("src.client.nhentai.time.time", side_effect=lambda: wall_now),
+            patch("src.client.nhentai.time.monotonic", side_effect=lambda: mono_now),
+            patch.object(transport, "_query_provider", new_callable=AsyncMock, return_value=(["203.0.113.1"], 60.0)),
+        ):
+            first_ips = await transport._resolve_ips(host)
+            assert first_ips == ["203.0.113.1"]
+            wall_now -= 7200.0
+            mono_now += 61.0
+            with patch.object(
+                transport,
+                "_query_provider",
+                new_callable=AsyncMock,
+                return_value=(["203.0.113.2"], 60.0),
+            ):
+                refreshed_ips = await transport._resolve_ips(host)
+            assert refreshed_ips == ["203.0.113.2"]
+
+        client._cdn_config = None
+        client._cdn_config_updated_at = 0.0
+        wall_now = 1_700_000_000.0
+        mono_now = 500.0
+        cdn_resp = httpx2.Response(
+            200, json=cdn_payload, request=httpx2.Request("GET", "https://nhentai.net/api/v2/cdn")
+        )
+        with (
+            patch("src.client.nhentai.time.time", side_effect=lambda: wall_now),
+            patch("src.client.nhentai.time.monotonic", side_effect=lambda: mono_now),
+            patch.object(client._client, "get", new_callable=AsyncMock, return_value=cdn_resp) as mock_get,
+        ):
+            assert await client.get_cdn_config() == cdn_payload
+            assert mock_get.await_count == 1
+            wall_now -= 7200.0
+            mono_now += 3601.0
+            assert await client.get_cdn_config() == cdn_payload
+            assert mock_get.await_count == 2
+    finally:
+        client._cdn_config = old_cdn
+        client._cdn_config_updated_at = old_updated
+        if old_dns is None:
+            DoHAsyncTransport._dns_cache.pop(host, None)
+        else:
+            DoHAsyncTransport._dns_cache[host] = old_dns

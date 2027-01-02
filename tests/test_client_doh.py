@@ -115,7 +115,7 @@ async def test_health_cdn_dependency() -> None:
 
         await nhentai_client._kv.put("cdn_config", good_config, ttl=3600)
         nhentai_client._cdn_config = good_config
-        nhentai_client._cdn_config_updated_at = time.time()
+        nhentai_client._cdn_config_updated_at = time.monotonic()
         with patch.object(nhentai_client._client, "get", new_callable=AsyncMock, return_value=bad_response):
             try:
                 await nhentai_client.get_cdn_config(fallback=False, bypass_cache=True)
