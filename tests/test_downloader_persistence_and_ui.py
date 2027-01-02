@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -379,3 +380,182 @@ async def test_admin_page_and_auth_status_expose_download_queue(client: TestClie
         'id="downloads-table"',
     ):
         assert marker in html
+
+
+async def test_resume_resets_bytes_and_rejects_while_globally_paused(client: TestClient) -> None:
+    pool = await _reset_pool()
+    gid = 980040
+    gallery = make_test_gallery(gid, title="Bytes Reset Gallery")
+    gallery_dir = None
+
+    try:
+        from src.manga import make_gallery_path  # noqa: PLC0415
+
+        gallery_dir = await make_gallery_path(
+            gallery_title={
+                "main_title": "Bytes Reset Gallery",
+                "chapter_number": 1,
+                "chapter_title": "",
+                "english_title": None,
+            },
+            gallery_language="english",
+        )
+        img_dir = gallery_dir / str(gid)
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "1.webp").write_bytes(b"a" * 512)
+
+        await pool._persist_job_snapshot(
+            {
+                "seriesId": str(gid),
+                "title": "Bytes Reset Gallery",
+                "status": "paused",
+                "totalImages": 1,
+                "downloadedImages": 1,
+                "failedImages": 0,
+                "progressPercentage": 100.0,
+                "active": True,
+                "error": None,
+                "updatedAt": time.time(),
+                "bytesDownloaded": 512,
+            },
+            payload=gallery,  # type: ignore[arg-type]
+        )
+        ra, _ = await pool.restore_from_db()
+        assert ra == 1
+
+        await pool.pause_all()
+        assert await pool.resume(gid) is False
+        assert client.post(f"/api/v1/downloads/{gid}/resume").status_code == 409
+        await pool.resume_all()
+
+        task = pool._tasks.get(gid)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=5.0)
+        done = await pool.get_latest_status(gid)
+        assert done is not None
+        assert done["status"] == "completed"
+        assert done["bytesDownloaded"] == 512
+    finally:
+        await pool.resume_all()
+        await _reset_pool()
+        if gallery_dir is not None:
+            shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
+async def test_restore_reconciles_interrupted_on_disk_and_cleans_cbz_tmp() -> None:
+    pool = await _reset_pool()
+    gid = 980041
+    gallery = make_test_gallery(gid, title="Interrupted Gallery")
+    gallery_dir = None
+
+    try:
+        from src.manga import make_gallery_path  # noqa: PLC0415
+
+        gallery_dir = await make_gallery_path(
+            gallery_title={
+                "main_title": "Interrupted Gallery",
+                "chapter_number": 1,
+                "chapter_title": "",
+                "english_title": None,
+            },
+            gallery_language="english",
+        )
+        img_dir = gallery_dir / str(gid)
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "1.webp").write_bytes(b"x" * 256)
+        cbz_tmp = gallery_dir / f"{gid}.cbz.tmp"
+        cbz_tmp.write_bytes(b"partial-zip")
+
+        await pool._persist_job_snapshot(
+            {
+                "seriesId": str(gid),
+                "title": "Interrupted Gallery",
+                "status": "downloading",
+                "totalImages": 2,
+                "downloadedImages": 0,
+                "failedImages": 0,
+                "progressPercentage": 0.0,
+                "active": True,
+                "error": None,
+                "updatedAt": time.time(),
+                "bytesDownloaded": 0,
+            },
+            payload=gallery,  # type: ignore[arg-type]
+        )
+
+        ra, _ = await pool.restore_from_db()
+        assert ra == 1
+        assert not cbz_tmp.exists()
+        st = await pool.get_latest_status(gid)
+        assert st is not None
+        assert st["status"] == "paused"
+        assert st["downloadedImages"] == 1
+        assert st["bytesDownloaded"] == 256
+
+        existing_cbz = gallery_dir / f"{gid}.cbz"
+        existing_cbz.write_bytes(b"done")
+        cbz_tmp.write_bytes(b"stray")
+        pool._sync_save_cbz(gallery, gallery_dir)  # type: ignore[arg-type]
+        assert not cbz_tmp.exists()
+    finally:
+        await _reset_pool()
+        if gallery_dir is not None:
+            shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
+async def test_debounced_progress_checkpoint_preserves_payload() -> None:
+    pool = await _reset_pool()
+    gid = 980042
+    gallery = make_test_gallery(gid, title="Checkpoint Gallery")
+    db = DatabaseManager()
+
+    try:
+        await pool._persist_job_snapshot(
+            {
+                "seriesId": str(gid),
+                "title": "Checkpoint Gallery",
+                "status": "downloading",
+                "totalImages": 5,
+                "downloadedImages": 0,
+                "failedImages": 0,
+                "progressPercentage": 0.0,
+                "active": True,
+                "error": None,
+                "updatedAt": time.time(),
+                "bytesDownloaded": 0,
+            },
+            payload=gallery,  # type: ignore[arg-type]
+        )
+        base_item = {
+            "seriesId": str(gid),
+            "title": "Checkpoint Gallery",
+            "status": "downloading",
+            "totalImages": 5,
+            "downloadedImages": 1,
+            "failedImages": 0,
+            "progressPercentage": 20.0,
+            "active": True,
+            "error": None,
+            "updatedAt": time.time(),
+            "bytesDownloaded": 100,
+        }
+        await pool._persist_progress_checkpoint(base_item)  # type: ignore[arg-type]
+        debounced_item = {**base_item, "downloadedImages": 2, "bytesDownloaded": 200}
+        await pool._persist_progress_checkpoint(debounced_item)  # type: ignore[arg-type]
+
+        async with db.session_scope(commit=False) as session:
+            row = await session.get(DownloadJob, gid)
+            assert row is not None
+            assert row.downloaded_images == 1
+            assert row.bytes_downloaded == 100
+            assert row.payload_json is not None
+
+        await pool._persist_progress_checkpoint(debounced_item, force=True)  # type: ignore[arg-type]
+        async with db.session_scope(commit=False) as session:
+            row = await session.get(DownloadJob, gid)
+            assert row is not None
+            assert row.downloaded_images == 2
+            assert row.bytes_downloaded == 200
+            assert row.payload_json is not None
+    finally:
+        await _reset_pool()

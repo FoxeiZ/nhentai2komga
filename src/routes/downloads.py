@@ -114,7 +114,10 @@ async def pause_download(series_id: str) -> dict[str, object]:
 @router.post("/{series_id}/resume", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def resume_download(series_id: str) -> dict[str, object]:
     gallery_id = parse_series_id(series_id)
-    resumed = await DownloadPool().resume(gallery_id)
+    pool = DownloadPool()
+    if pool.is_queue_paused():
+        raise HTTPException(status_code=409, detail="Queue is globally paused; call resume-all first")
+    resumed = await pool.resume(gallery_id)
     return {"seriesId": str(gallery_id), "resumed": resumed}
 
 

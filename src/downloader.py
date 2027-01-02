@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import anyio
+from sqlalchemy import update
 from sqlmodel import delete, select
 
 from .client.nhentai import NhentaiClientWithCache, TransferTelemetry, capture_transfer_telemetry
@@ -49,6 +50,7 @@ logger = get_logger(__name__)
 
 _MAX_HISTORY_SIZE = 100
 _CALLBACK_TIMEOUT_SECONDS = 5.0
+_CHECKPOINT_INTERVAL_SECONDS = 2.0
 _STATUS_LABELS: dict[DownloadStatus, str] = {
     DownloadStatus.PENDING: "pending",
     DownloadStatus.DOWNLOADING: "downloading",
@@ -224,6 +226,83 @@ class DownloadPool(Singleton):
         self._callbacks: list[DownloadEventCallback] = []
         self._shutting_down: bool = False
         self._shutdown_persisted_ids: set[int] = set()
+        self._last_checkpoint_monotonic: dict[int, float] = {}
+
+    async def _persist_progress_checkpoint(self, item: DownloadQueueItemDto, *, force: bool = False) -> None:
+        gallery_id = int(item["seriesId"])
+        now_mono = time.monotonic()
+        if not force:
+            last = self._last_checkpoint_monotonic.get(gallery_id)
+            if last is not None and now_mono - last < _CHECKPOINT_INTERVAL_SECONDS:
+                return
+        self._last_checkpoint_monotonic[gallery_id] = now_mono
+        try:
+            db = DatabaseManager()
+            if db._engine is None:
+                return
+            stmt = (
+                update(DownloadJob)
+                .where(DownloadJob.gallery_id == gallery_id)  # type: ignore[arg-type]
+                .values(
+                    downloaded_images=item["downloadedImages"],
+                    failed_images=item["failedImages"],
+                    bytes_downloaded=item.get("bytesDownloaded", 0),
+                    retry_count=item.get("retryCount", 0),
+                    failover_count=item.get("failoverCount", 0),
+                    rate_limit_hits=item.get("rateLimitHits", 0),
+                    error=item["error"],
+                    updated_at=item["updatedAt"],
+                )
+            )
+            async with db.session_scope() as session:
+                await session.exec(stmt)
+        except Exception as e:
+            logger.warning("failed to checkpoint download job %d: %s", gallery_id, e)
+
+    async def _reconcile_interrupted_on_disk(
+        self,
+        gallery_id: int,
+        payload: GalleryDetailResponse,
+    ) -> tuple[int, int] | None:
+        try:
+            gallery_title_parsed, _ = _resolve_gallery_title(payload)
+            tags_list = payload.get("tags", [])
+            languages = [t["name"] for t in tags_list if t.get("type") == "language" and t.get("name") != "translated"]
+            gallery_language = languages[0] if languages else "english"
+            gallery_path = await make_gallery_path(
+                gallery_title=gallery_title_parsed,
+                gallery_language=gallery_language,
+            )
+        except Exception:
+            return None
+
+        def _scan() -> tuple[int, int]:
+            cbz_tmp = gallery_path / f"{gallery_id}.cbz.tmp"
+            with suppress(OSError):
+                cbz_tmp.unlink(missing_ok=True)
+            img_dir = gallery_path / str(gallery_id)
+            if not img_dir.is_dir():
+                return 0, 0
+            count = 0
+            total_bytes = 0
+            for img_idx, image in enumerate(payload.get("pages", []), start=1):
+                page_path = image.get("path")
+                if not page_path:
+                    continue
+                page_num = resolve_page_number(image.get("number"), img_idx)
+                ext = Path(page_path).suffix.lstrip(".").lower() or "jpg"
+                candidate = img_dir / f"{page_num}.{ext}"
+                try:
+                    if candidate.is_file():
+                        size = candidate.stat().st_size
+                        if size > 0:
+                            count += 1
+                            total_bytes += size
+                except OSError:
+                    continue
+            return count, total_bytes
+
+        return await asyncio.to_thread(_scan)
 
     async def _persist_job_snapshot(
         self,
@@ -332,6 +411,7 @@ class DownloadPool(Singleton):
         restored_active = 0
         restored_history = 0
         to_persist: list[tuple[DownloadQueueItemDto, GalleryDetailResponse | None]] = []
+        interrupted_to_reconcile: list[tuple[int, DownloadProgressWithLock, GalleryDetailResponse]] = []
 
         async with self._lock:
             self._shutting_down = False
@@ -380,8 +460,11 @@ class DownloadPool(Singleton):
                     self._progress[row.gallery_id] = progress_ctx
                     self._paused_events[row.gallery_id] = pause_event
                     self._payloads[row.gallery_id] = payload
-                    async with progress_ctx.context_lock() as progress:
-                        to_persist.append((progress.to_queue_item(active=True), payload))
+                    if row.status in ("pending", "downloading"):
+                        interrupted_to_reconcile.append((row.gallery_id, progress_ctx, payload))
+                    else:
+                        async with progress_ctx.context_lock() as progress:
+                            to_persist.append((progress.to_queue_item(active=True), payload))
                     restored_active += 1
                 else:
                     if row.gallery_id in self._progress:
@@ -392,6 +475,14 @@ class DownloadPool(Singleton):
 
             while len(self._history) > _MAX_HISTORY_SIZE:
                 self._history.popitem(last=False)
+
+        for gallery_id, progress_ctx, payload in interrupted_to_reconcile:
+            reconciled = await self._reconcile_interrupted_on_disk(gallery_id, payload)
+            async with progress_ctx.context_lock() as progress:
+                if reconciled is not None:
+                    progress.downloaded_images, progress.bytes_downloaded = reconciled
+                    progress.failed_images = 0
+                to_persist.append((progress.to_queue_item(active=True), payload))
 
         for item, payload in to_persist:
             await self._persist_job_snapshot(item, payload=payload)
@@ -466,6 +557,8 @@ class DownloadPool(Singleton):
         return True
 
     async def resume(self, gallery_id: int) -> bool:
+        if self.is_queue_paused():
+            return False
         item: DownloadQueueItemDto | None = None
         payload: GalleryDetailResponse | None = None
         async with self._lock:
@@ -482,6 +575,7 @@ class DownloadPool(Singleton):
                     progress.updated_at = time.time()
                     progress.downloaded_images = 0
                     progress.failed_images = 0
+                    progress.bytes_downloaded = 0
                     new_task = asyncio.create_task(self._download_task(progress_ctx, payload))
                     self._tasks[gallery_id] = new_task
                 else:
@@ -533,6 +627,7 @@ class DownloadPool(Singleton):
                             progress.status = DownloadStatus.PENDING
                             progress.downloaded_images = 0
                             progress.failed_images = 0
+                            progress.bytes_downloaded = 0
                             self._tasks[gallery_id] = asyncio.create_task(self._download_task(progress_ctx, payload))
                         else:
                             progress.status = DownloadStatus.DOWNLOADING
@@ -689,6 +784,7 @@ class DownloadPool(Singleton):
         if not progress_ctx:
             return
 
+        checkpoint_item: DownloadQueueItemDto | None = None
         async with progress_ctx.context_lock() as progress:
             progress.failed_images += 1
             progress.error = str(error)
@@ -700,6 +796,10 @@ class DownloadPool(Singleton):
                 error,
             )
             _finalize_progress_status(progress)
+            if progress.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING, DownloadStatus.PAUSED):
+                checkpoint_item = progress.to_queue_item(active=True)
+        if checkpoint_item is not None:
+            await self._persist_progress_checkpoint(checkpoint_item)
 
     async def _on_download_image_complete(
         self,
@@ -715,11 +815,16 @@ class DownloadPool(Singleton):
         if not progress_ctx:
             return
 
+        checkpoint_item: DownloadQueueItemDto | None = None
         async with progress_ctx.context_lock() as progress:
             progress.downloaded_images += 1
             progress.apply_telemetry(telemetry, bytes_added=bytes_added)
             progress.updated_at = time.time()
             _finalize_progress_status(progress)
+            if progress.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING, DownloadStatus.PAUSED):
+                checkpoint_item = progress.to_queue_item(active=True)
+        if checkpoint_item is not None:
+            await self._persist_progress_checkpoint(checkpoint_item)
 
     def _is_nonempty_file(self, file_path: Path) -> bool:
         try:
@@ -830,6 +935,7 @@ class DownloadPool(Singleton):
             self._paused_events.pop(gallery_id, None)
             self._gallery_paths.pop(gallery_id, None)
             self._payloads.pop(gallery_id, None)
+            self._last_checkpoint_monotonic.pop(gallery_id, None)
             preserve_paused_row = self._shutting_down and gallery_id in self._shutdown_persisted_ids
         if snapshot is not None:
             if not preserve_paused_row:
@@ -890,6 +996,7 @@ class DownloadPool(Singleton):
                 self._gallery_paths.clear()
                 self._payloads.clear()
                 self._shutdown_persisted_ids.clear()
+                self._last_checkpoint_monotonic.clear()
 
         logger.info("download pool shutdown complete")
 
@@ -899,15 +1006,16 @@ class DownloadPool(Singleton):
             return
 
         file_path = gallery_path / f"{info['id']}.cbz"
+        tmp_path = file_path.with_suffix(".cbz.tmp")
         if file_path.exists():
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
             logger.info("cbz file already exists: %s", file_path)
             return
 
         img_dir = gallery_path / str(info["id"])
         if not img_dir.is_dir():
             raise FileNotFoundError(f"image directory does not exist for gallery {info['id']}: {img_dir}")
-
-        tmp_path = file_path.with_suffix(".cbz.tmp")
         try:
             with zipfile.ZipFile(tmp_path, "w") as cbz_zip:
                 total_images = 0
