@@ -84,8 +84,7 @@ async def test_persist_shutdown_and_restore_as_paused_manual_resume() -> None:
             await pool.shutdown(wait=True)
             items_after_shutdown, active_after, _ = await pool.list_progress(include_history=True)
             assert active_after == 0
-            hist_entry = next(i for i in items_after_shutdown if i["seriesId"] == str(gid))
-            assert hist_entry["status"] == "cancelled"
+            assert all(i["seriesId"] != str(gid) for i in items_after_shutdown)
 
         pool.clear_history()
         restored_active, restored_history = await pool.restore_from_db()

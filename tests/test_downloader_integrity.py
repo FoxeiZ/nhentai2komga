@@ -565,11 +565,8 @@ async def test_m3_shutdown_sets_flag_and_preserves_history() -> None:
 
             items, active_count, history_count = await pool.list_progress(include_history=True)
             assert active_count == 0
-            assert history_count >= 1
-            entry = next((item for item in items if item["seriesId"] == str(gid)), None)
-            assert entry is not None
-            assert entry["status"] == "cancelled"
-            assert entry["active"] is False
+            assert history_count == 0
+            assert all(item["seriesId"] != str(gid) for item in items)
     finally:
         pool._shutting_down = False
 

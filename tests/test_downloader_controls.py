@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -835,3 +836,403 @@ async def test_lifecycle_callbacks_order_resilience_and_unregister() -> None:
         shutil.rmtree(completed_dir, ignore_errors=True)
         shutil.rmtree(cancelled_dir, ignore_errors=True)
         shutil.rmtree(failed_dir, ignore_errors=True)
+
+
+async def test_b01_add_while_globally_paused_enqueues_paused_without_semaphore() -> None:
+    pool = DownloadPool()
+    gid = 970201
+    gallery = _as_gallery(make_test_gallery(gid, title="B01 Paused Enqueue"))
+    events: list[tuple[str, str]] = []
+
+    async def _recorder(event: str, item: DownloadQueueItemDto) -> None:
+        events.append((event, item["status"]))
+
+    pool.register_callback(_recorder)
+    original_sem = pool._semaphore
+    pool._semaphore = asyncio.Semaphore(1)
+    await pool._semaphore.acquire()
+    try:
+        with patch(
+            "src.downloader.check_file_status_gallery",
+            new_callable=AsyncMock,
+            return_value=FileStatus.NOT_FOUND,
+        ):
+            await pool.pause_all()
+            result = await asyncio.wait_for(pool.add(gallery), timeout=2.0)
+
+        assert result == "paused"
+        assert pool._semaphore._value == 0
+        latest = await pool.get_latest_status(gid)
+        assert latest is not None
+        assert latest["active"] is True
+        assert latest["status"] == "paused"
+        assert gid not in pool._tasks
+        assert not any(ev == "started" for ev, _ in events)
+        assert ("queued", "paused") in events
+    finally:
+        pool._semaphore.release()
+        pool._semaphore = original_sem
+
+
+async def test_b02_paused_job_releases_semaphores_for_queued_job() -> None:
+    pool = DownloadPool()
+    gid_a = 970202
+    gid_b = 970203
+    gallery_a = _as_gallery(make_test_gallery(gid_a, title="B02 Paused A", pages=_make_pages(gid_a, [1, 2])))
+    gallery_b = _as_gallery(make_test_gallery(gid_b, title="B02 Running B", pages=_make_pages(gid_b, [1])))
+    dir_a = Path(Config.gallery_path) / "english" / "b02 paused a"
+    dir_b = Path(Config.gallery_path) / "english" / "b02 running b"
+
+    original_sem = pool._semaphore
+    original_img_sem = pool._image_semaphore
+    pool._semaphore = asyncio.Semaphore(1)
+    pool._image_semaphore = asyncio.Semaphore(1)
+
+    a_page1_started = asyncio.Event()
+    a_page1_release = asyncio.Event()
+    b_completed = asyncio.Event()
+
+    async def _fake_stream(self: NhentaiClientWithCache, page_path: str) -> AsyncGenerator[bytes, None]:
+        if f"ctrl-{gid_a}/1.jpg" in page_path:
+            a_page1_started.set()
+            await _wait_event(a_page1_release)
+            yield b"a1"
+            return
+        if f"ctrl-{gid_b}/" in page_path:
+            b_completed.set()
+            yield b"b1"
+            return
+        yield b"a2"
+
+    try:
+        with (
+            patch(
+                "src.downloader.check_file_status_gallery",
+                new_callable=AsyncMock,
+                return_value=FileStatus.NOT_FOUND,
+            ),
+            patch.object(NhentaiClientWithCache, "get_page_image_stream", new=_fake_stream),
+            patch.object(pool, "save_cbz", new_callable=AsyncMock),
+        ):
+            assert await pool.add(gallery_a) == "started"
+            await _wait_event(a_page1_started)
+            assert await pool.pause(gid_a) is True
+            a_page1_release.set()
+            await asyncio.sleep(0.05)
+
+            assert await pool.add(gallery_b) == "started"
+            task_b = pool._tasks.get(gid_b)
+            assert task_b is not None
+            await asyncio.wait_for(task_b, timeout=3.0)
+            assert b_completed.is_set() is True
+
+            latest_a = await pool.get_latest_status(gid_a)
+            assert latest_a is not None
+            assert latest_a["status"] == "paused"
+            assert latest_a["active"] is True
+    finally:
+        a_page1_release.set()
+        pool._semaphore = original_sem
+        pool._image_semaphore = original_img_sem
+        shutil.rmtree(dir_a, ignore_errors=True)
+        shutil.rmtree(dir_b, ignore_errors=True)
+
+
+async def test_b07_shutdown_emits_paused_and_does_not_pollute_history() -> None:
+    pool = DownloadPool()
+    gid = 970204
+    gallery = _as_gallery(make_test_gallery(gid, title="B07 Shutdown"))
+    started = asyncio.Event()
+    events: list[tuple[str, str]] = []
+
+    async def _recorder(event: str, item: DownloadQueueItemDto) -> None:
+        if item["seriesId"] == str(gid):
+            events.append((event, item["status"]))
+
+    async def _blocking_download(progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
+        del progress_ctx, info
+        started.set()
+        await asyncio.sleep(30.0)
+
+    pool.register_callback(_recorder)
+    try:
+        with (
+            patch(
+                "src.downloader.check_file_status_gallery",
+                new_callable=AsyncMock,
+                return_value=FileStatus.NOT_FOUND,
+            ),
+            patch.object(pool, "_download", side_effect=_blocking_download),
+        ):
+            assert await pool.add(gallery) == "started"
+            await _wait_event(started)
+            await asyncio.wait_for(pool.shutdown(wait=True), timeout=3.0)
+
+        assert ("paused", "paused") in events
+        assert not any(ev == "cancelled" for ev, _ in events)
+        assert gid not in pool._history
+    finally:
+        pool._shutting_down = False
+
+
+async def test_b09_pause_all_during_queued_callback_pauses_new_job() -> None:
+    pool = DownloadPool()
+    gid = 970205
+    gallery = _as_gallery(make_test_gallery(gid, title="B09 Pause During Queued"))
+    download_entered = asyncio.Event()
+
+    async def _pause_on_queued(event: str, item: DownloadQueueItemDto) -> None:
+        if event == "queued" and item["seriesId"] == str(gid):
+            await pool.pause_all()
+
+    async def _track_download(progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
+        del progress_ctx, info
+        download_entered.set()
+
+    pool.register_callback(_pause_on_queued)
+    with (
+        patch(
+            "src.downloader.check_file_status_gallery",
+            new_callable=AsyncMock,
+            return_value=FileStatus.NOT_FOUND,
+        ),
+        patch.object(pool, "_download", side_effect=_track_download),
+    ):
+        result = await asyncio.wait_for(pool.add(gallery), timeout=2.0)
+
+    assert result == "paused"
+    latest = await pool.get_latest_status(gid)
+    assert latest is not None
+    assert latest["active"] is True
+    assert latest["status"] == "paused"
+    await asyncio.sleep(0.05)
+    assert download_entered.is_set() is False
+
+
+async def test_b10_cancel_during_queued_callback_emits_event_and_records_history() -> None:
+    pool = DownloadPool()
+    gid = 970206
+    gallery = _as_gallery(make_test_gallery(gid, title="B10 Cancel During Queued"))
+    events: list[str] = []
+
+    async def _cancel_on_queued(event: str, item: DownloadQueueItemDto) -> None:
+        if item["seriesId"] != str(gid):
+            return
+        events.append(event)
+        if event == "queued":
+            assert await pool.cancel(gid, wait=True) is True
+
+    pool.register_callback(_cancel_on_queued)
+    with (
+        patch(
+            "src.downloader.check_file_status_gallery",
+            new_callable=AsyncMock,
+            return_value=FileStatus.NOT_FOUND,
+        ),
+        patch.object(pool, "_download", new_callable=AsyncMock),
+    ):
+        result = await asyncio.wait_for(pool.add(gallery), timeout=2.0)
+
+    assert result == "cancelled"
+    assert "cancelled" in events
+    latest = await pool.get_latest_status(gid)
+    assert latest is not None
+    assert latest["active"] is False
+    assert latest["status"] == "cancelled"
+
+
+async def test_b20_callback_mutation_does_not_corrupt_history_or_other_callbacks() -> None:
+    pool = DownloadPool()
+    gid = 970207
+    seen_statuses: list[str] = []
+
+    async def _mutating_callback(event: str, item: DownloadQueueItemDto) -> None:
+        del event
+        item["status"] = "corrupted"
+        item["error"] = "mutated"
+
+    async def _observer_callback(event: str, item: DownloadQueueItemDto) -> None:
+        del event
+        seen_statuses.append(item["status"])
+
+    pool.register_callback(_mutating_callback)
+    pool.register_callback(_observer_callback)
+
+    pool._progress[gid] = DownloadProgressWithLock(
+        gallery_id=gid,
+        gallery_title="B20 Copy Check",
+        total_images=1,
+        downloaded_images=1,
+        status=DownloadStatus.COMPLETED,
+    )
+    await pool._remove_progress_and_task(gid)
+
+    assert seen_statuses == ["completed"]
+    latest = await pool.get_latest_status(gid)
+    assert latest is not None
+    assert latest["status"] == "completed"
+    assert latest["error"] is None
+
+
+async def test_b21_callbacks_execute_concurrently() -> None:
+    pool = DownloadPool()
+    both_entered = asyncio.Event()
+    entered_count = 0
+
+    async def _barrier_callback(event: str, item: DownloadQueueItemDto) -> None:
+        nonlocal entered_count
+        del event, item
+        entered_count += 1
+        if entered_count >= 2:
+            both_entered.set()
+        await _wait_event(both_entered, timeout=1.0)
+
+    async def _second_barrier_callback(event: str, item: DownloadQueueItemDto) -> None:
+        nonlocal entered_count
+        del event, item
+        entered_count += 1
+        if entered_count >= 2:
+            both_entered.set()
+        await _wait_event(both_entered, timeout=1.0)
+
+    pool.register_callback(_barrier_callback)
+    pool.register_callback(_second_barrier_callback)
+
+    item: DownloadQueueItemDto = {
+        "seriesId": "970208",
+        "title": "B21 Concurrent",
+        "status": "completed",
+        "totalImages": 1,
+        "downloadedImages": 1,
+        "failedImages": 0,
+        "progressPercentage": 100.0,
+        "active": False,
+        "error": None,
+        "updatedAt": time.time(),
+    }
+    original_timeout = downloader_module._CALLBACK_TIMEOUT_SECONDS
+    downloader_module._CALLBACK_TIMEOUT_SECONDS = 0.5
+    try:
+        start = time.monotonic()
+        await pool._emit_event("completed", item)
+        elapsed = time.monotonic() - start
+    finally:
+        downloader_module._CALLBACK_TIMEOUT_SECONDS = original_timeout
+
+    assert both_entered.is_set() is True
+    assert elapsed < 0.4
+
+
+async def test_b26_speed_bps_freezes_while_paused_and_uses_monotonic_clock() -> None:
+    pool = DownloadPool()
+    gid = 970209
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=gid,
+        gallery_title="B26 Speed Freeze",
+        total_images=4,
+        downloaded_images=2,
+        status=DownloadStatus.DOWNLOADING,
+        bytes_downloaded=4096,
+    )
+    mono_now = 100.0
+    wall_now = 1700000000.0
+
+    def _fake_mono() -> float:
+        return mono_now
+
+    def _fake_wall() -> float:
+        return wall_now
+
+    with (
+        patch("src.downloader.time.monotonic", side_effect=_fake_mono),
+        patch("src.downloader.time.time", side_effect=_fake_wall),
+    ):
+        async with progress_ctx.context_lock() as progress:
+            progress.started_at = wall_now
+            progress._started_monotonic = mono_now
+        pool._progress[gid] = progress_ctx
+
+        mono_now = 102.0
+        wall_now = 1700000002.0
+        async with progress_ctx.context_lock() as progress:
+            running_speed = progress.speed_bps
+        assert running_speed == 2048.0
+
+        assert await pool.pause(gid) is True
+
+        mono_now = 202.0
+        wall_now = 1700005000.0
+        async with progress_ctx.context_lock() as progress:
+            paused_speed = progress.speed_bps
+        assert paused_speed == 2048.0
+
+        assert await pool.resume(gid) is True
+        mono_now = 204.0
+        wall_now = 1700005002.0
+        async with progress_ctx.context_lock() as progress:
+            resumed_speed = progress.speed_bps
+        assert resumed_speed == 1024.0
+
+
+async def test_b30_stale_refresh_respects_pause_and_backs_off_on_empty() -> None:
+    pool = DownloadPool()
+    gid = 970210
+    progress_ctx = DownloadProgressWithLock(
+        gallery_id=gid,
+        gallery_title="B30 Stale Pause",
+        total_images=1,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[gid] = progress_ctx
+    pause_event = asyncio.Event()
+    pause_event.set()
+    pool._paused_events[gid] = pause_event
+
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+    refreshed_gallery = _as_gallery(make_test_gallery(gid, title="B30 Stale Pause"))
+
+    async def _slow_get_gallery(target_gid: int, *, bypass_cache: bool = False) -> GalleryDetailResponse | None:
+        del target_gid, bypass_cache
+        fetch_started.set()
+        await _wait_event(release_fetch)
+        return refreshed_gallery
+
+    with patch.object(NhentaiClientWithCache, "get_gallery", side_effect=_slow_get_gallery):
+        refresh_task = asyncio.create_task(pool._try_refresh_stale_metadata(progress_ctx, gid))
+        await _wait_event(fetch_started)
+        assert await pool.pause(gid) is True
+        release_fetch.set()
+        await asyncio.sleep(0.05)
+
+        assert refresh_task.done() is False
+        latest = await pool.get_latest_status(gid)
+        assert latest is not None
+        assert latest["status"] == "paused"
+
+        assert await pool.resume(gid) is True
+        result = await asyncio.wait_for(refresh_task, timeout=2.0)
+        assert result is not None
+
+    empty_gid = 970211
+    empty_ctx = DownloadProgressWithLock(
+        gallery_id=empty_gid,
+        gallery_title="B30 Empty Backoff",
+        total_images=1,
+        status=DownloadStatus.DOWNLOADING,
+    )
+    pool._progress[empty_gid] = empty_ctx
+    sleeps: list[float] = []
+
+    async def _record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with (
+        patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=None),
+        patch("src.downloader.asyncio.sleep", side_effect=_record_sleep),
+    ):
+        empty_result = await pool._try_refresh_stale_metadata(empty_ctx, empty_gid)
+
+    assert empty_result is None
+    assert len(sleeps) >= 2
+    assert all(d > 0 for d in sleeps)
