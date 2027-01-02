@@ -25,7 +25,8 @@ from .logger import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from .._types.komga import ApiKeyDto, ManagedUserDto, UserDto
+    from .._types.auth import ManagedUserDto
+    from .._types.komga import ApiKeyDto, UserDto
 
 logger = get_logger(__name__)
 

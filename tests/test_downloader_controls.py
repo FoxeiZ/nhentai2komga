@@ -38,7 +38,7 @@ from .conftest import make_test_gallery, write_off_test_cbz
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
 
-    from src._types.komga import DownloadQueueItemDto
+    from src._types.downloads import DownloadQueueItemDto
     from src._types.nhentai import GalleryDetailResponse, ParsedMangaTitle
 
 

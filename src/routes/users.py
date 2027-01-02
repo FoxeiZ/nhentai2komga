@@ -4,7 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
-from .._types.komga import ApiKeyDto, ApiKeyRequestDto, ChangePasswordRequestDto, UserDto
+from .._types.auth import ChangePasswordRequestDto  # noqa: TC001
+from .._types.komga import ApiKeyDto, ApiKeyRequestDto, UserDto
 from ..config import Config
 from ..utils.auth import (
     AuthUser,

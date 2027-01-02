@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 
-from .._types.komga import (
+from .._types.auth import (
     CreateUserRequestDto,
     ManagedUserDto,
     ResetPasswordRequestDto,

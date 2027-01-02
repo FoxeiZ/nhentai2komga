@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from typing import Any
 
-    from ._types.komga import DownloadQueueItemDto
+    from ._types.downloads import DownloadQueueItemDto
     from ._types.nhentai import GalleryDetailResponse, ParsedMangaTitle
 
     DownloadEventCallback = Callable[[str, DownloadQueueItemDto], Awaitable[None]]

@@ -254,40 +254,6 @@ class CollectionDto(TypedDict):
     filtered: bool
 
 
-class DownloadQueueItemDto(TypedDict):
-    seriesId: str
-    title: str
-    status: str
-    totalImages: int
-    downloadedImages: int
-    failedImages: int
-    progressPercentage: float
-    active: bool
-    error: str | None
-    updatedAt: float
-    startedAt: NotRequired[float | None]
-    finishedAt: NotRequired[float | None]
-    bytesDownloaded: NotRequired[int]
-    speedBps: NotRequired[float]
-    etaSeconds: NotRequired[float | None]
-    retryCount: NotRequired[int]
-    failoverCount: NotRequired[int]
-    rateLimitHits: NotRequired[int]
-
-
-class DownloadRetryFailedResponse(TypedDict):
-    retriedIds: list[str]
-    skippedIds: list[str]
-    errors: dict[str, str]
-
-
-class DownloadQueueResponse(TypedDict):
-    items: list[DownloadQueueItemDto]
-    activeCount: int
-    historyCount: int
-    queuePaused: NotRequired[bool]
-
-
 class ReadListDto(TypedDict):
     id: str
     name: str
@@ -364,32 +330,3 @@ class ApiKeyDto(TypedDict):
 
 class ApiKeyRequestDto(TypedDict):
     comment: str
-
-
-class ManagedUserDto(TypedDict):
-    id: str
-    email: str
-    roles: list[str]
-    createdAt: str
-    updatedAt: str
-
-
-class CreateUserRequestDto(TypedDict):
-    username: str
-    password: str
-    email: NotRequired[str]
-    role: NotRequired[str]
-    roles: NotRequired[list[str]]
-
-
-class UpdateUserRolesRequestDto(TypedDict):
-    roles: list[str]
-
-
-class ResetPasswordRequestDto(TypedDict):
-    newPassword: str
-
-
-class ChangePasswordRequestDto(TypedDict):
-    currentPassword: str
-    newPassword: str

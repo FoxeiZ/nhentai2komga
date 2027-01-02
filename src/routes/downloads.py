@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from .._types.komga import DownloadQueueResponse, DownloadRetryFailedResponse
+from .._types.downloads import DownloadQueueResponse, DownloadRetryFailedResponse
 from ..client.nhentai import NhentaiClientWithCache
 from ..downloader import DownloadPool
 from ..enums import Permission
