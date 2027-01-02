@@ -1,4 +1,5 @@
 from .custom import KeyValueData
+from .download_job import DownloadJob
 from .links import (
     SeriesArtistLink,
     SeriesCategoryLink,
@@ -21,6 +22,7 @@ __all__ = (
     "Category",
     "Character",
     "DbObjsByRelation",
+    "DownloadJob",
     "Group",
     "KeyValueData",
     "Language",

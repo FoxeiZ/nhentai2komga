@@ -265,6 +265,20 @@ class DownloadQueueItemDto(TypedDict):
     active: bool
     error: str | None
     updatedAt: float
+    startedAt: NotRequired[float | None]
+    finishedAt: NotRequired[float | None]
+    bytesDownloaded: NotRequired[int]
+    speedBps: NotRequired[float]
+    etaSeconds: NotRequired[float | None]
+    retryCount: NotRequired[int]
+    failoverCount: NotRequired[int]
+    rateLimitHits: NotRequired[int]
+
+
+class DownloadRetryFailedResponse(TypedDict):
+    retriedIds: list[str]
+    skippedIds: list[str]
+    errors: dict[str, str]
 
 
 class DownloadQueueResponse(TypedDict):

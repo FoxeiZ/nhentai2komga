@@ -35,6 +35,8 @@
   .notice-ok { color: #1a662b; }
   .notice-err { color: #a11a1a; }
   .muted { color: #555; }
+  .toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .cell-error { color: #a11a1a; max-width: 180px; word-break: break-word; }
   @media (prefers-color-scheme: dark) {
     body { background: #181818; color: #e4e4e4; }
     header, fieldset { border-color: #555; }
@@ -44,6 +46,7 @@
     .notice-ok { color: #8ad697; }
     .notice-err { color: #f29696; }
     .muted { color: #aaa; }
+    .cell-error { color: #f29696; }
   }
 </style>
 </head>
@@ -74,6 +77,26 @@
   Authentication is disabled (<code>AUTH_ENABLED=false</code>).
   Set <code>AUTH_ENABLED=true</code> and restart to enforce login.
 </p>
+
+<section id="downloads-section" hidden>
+  <h2>Downloads</h2>
+  <p id="downloads-summary" class="muted">Active: 0 | History: 0 | Queue: Running</p>
+  <div class="toolbar">
+    <button id="dl-pause-all-btn" type="button">Pause all</button>
+    <button id="dl-resume-all-btn" type="button">Resume all</button>
+    <button id="dl-retry-failed-btn" type="button">Retry failed</button>
+    <button id="dl-cancel-all-btn" type="button">Cancel all</button>
+    <button id="dl-clear-history-btn" type="button">Clear history</button>
+    <button id="dl-refresh-btn" type="button">Refresh</button>
+  </div>
+  <table id="downloads-table" hidden>
+    <thead>
+      <tr><th>Series</th><th>Title</th><th>Status</th><th>Progress</th><th>Error</th><th></th></tr>
+    </thead>
+    <tbody id="downloads-tbody"></tbody>
+  </table>
+  <p id="downloads-empty" class="muted" hidden>No active or recent downloads.</p>
+</section>
 
 <section id="users-section" hidden>
   <h2>Users</h2>
@@ -158,6 +181,17 @@
   const logoutBtn = document.getElementById("logout-btn");
   const loggedOutSection = document.getElementById("logged-out-section");
   const disabledNote = document.getElementById("auth-disabled-note");
+  const downloadsSection = document.getElementById("downloads-section");
+  const downloadsSummary = document.getElementById("downloads-summary");
+  const downloadsTable = document.getElementById("downloads-table");
+  const downloadsTbody = document.getElementById("downloads-tbody");
+  const downloadsEmpty = document.getElementById("downloads-empty");
+  const dlPauseAllBtn = document.getElementById("dl-pause-all-btn");
+  const dlResumeAllBtn = document.getElementById("dl-resume-all-btn");
+  const dlRetryFailedBtn = document.getElementById("dl-retry-failed-btn");
+  const dlCancelAllBtn = document.getElementById("dl-cancel-all-btn");
+  const dlClearHistoryBtn = document.getElementById("dl-clear-history-btn");
+  const dlRefreshBtn = document.getElementById("dl-refresh-btn");
   const usersSection = document.getElementById("users-section");
   const usersTbody = document.getElementById("users-tbody");
   const usersEmpty = document.getElementById("users-empty");
@@ -177,6 +211,134 @@
 
   let resetTargetId = null;
   let rolesTargetId = null;
+  let downloadsPollTimer = null;
+  let downloadsEnabled = false;
+  let downloadsInFlight = false;
+
+  function stopDownloadsPoll() {
+    if (downloadsPollTimer !== null) {
+      clearTimeout(downloadsPollTimer);
+      downloadsPollTimer = null;
+    }
+  }
+
+  function scheduleDownloadsPoll(hasActive) {
+    stopDownloadsPoll();
+    if (!downloadsEnabled || !hasActive) return;
+    downloadsPollTimer = setTimeout(() => {
+      loadDownloads();
+    }, 2000);
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatProgress(item) {
+    const parts = [`${item.downloadedImages}/${item.totalImages} (${item.progressPercentage}%)`];
+    const bytesText = formatBytes(item.bytesDownloaded);
+    if (bytesText) parts.push(bytesText);
+    if (item.speedBps && item.speedBps > 0) parts.push(`${formatBytes(item.speedBps)}/s`);
+    if (item.etaSeconds !== null && item.etaSeconds !== undefined) parts.push(`ETA ${item.etaSeconds}s`);
+    if (item.retryCount > 0) parts.push(`retries ${item.retryCount}`);
+    if (item.failoverCount > 0) parts.push(`failovers ${item.failoverCount}`);
+    if (item.rateLimitHits > 0) parts.push(`429s ${item.rateLimitHits}`);
+    return parts.join(" | ");
+  }
+
+  async function runDownloadAction(btn, fn) {
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+      await loadDownloads();
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function loadDownloads() {
+    if (!downloadsEnabled || downloadsInFlight) return;
+    downloadsInFlight = true;
+    let hasActive = false;
+    try {
+      const data = await api("/api/v1/downloads?include_history=true");
+      const items = Array.isArray(data.items) ? data.items : [];
+      hasActive = Number(data.activeCount || 0) > 0;
+      const queueLabel = data.queuePaused ? "Paused" : "Running";
+      downloadsSummary.textContent = `Active: ${data.activeCount} | History: ${data.historyCount} | Queue: ${queueLabel}`;
+      dlPauseAllBtn.disabled = Boolean(data.queuePaused);
+      dlResumeAllBtn.disabled = !data.queuePaused && !items.some((i) => i.status === "paused");
+
+      downloadsTbody.textContent = "";
+      downloadsEmpty.hidden = items.length > 0;
+      downloadsTable.hidden = items.length === 0;
+      for (const item of items) {
+        const tr = document.createElement("tr");
+        const idTd = document.createElement("td");
+        const link = document.createElement("a");
+        link.href = `/api/v1/series/${encodeURIComponent(item.seriesId)}/html`;
+        link.textContent = item.seriesId;
+        idTd.appendChild(link);
+
+        const titleTd = document.createElement("td");
+        titleTd.textContent = item.title || "";
+
+        const statusTd = document.createElement("td");
+        statusTd.textContent = item.status;
+
+        const progTd = document.createElement("td");
+        progTd.textContent = formatProgress(item);
+
+        const errTd = document.createElement("td");
+        errTd.className = "cell-error";
+        errTd.textContent = item.error || "";
+
+        const actTd = document.createElement("td");
+        actTd.className = "actions";
+        if (item.active && (item.status === "pending" || item.status === "downloading")) {
+          const btn = makeBtn("Pause", () => runDownloadAction(btn, async () => {
+            await api(`/api/v1/downloads/${encodeURIComponent(item.seriesId)}/pause`, { method: "POST" });
+            notify(`Paused series ${item.seriesId}.`);
+          }));
+          actTd.appendChild(btn);
+        } else if (item.active && item.status === "paused") {
+          const btn = makeBtn("Resume", () => runDownloadAction(btn, async () => {
+            await api(`/api/v1/downloads/${encodeURIComponent(item.seriesId)}/resume`, { method: "POST" });
+            notify(`Resumed series ${item.seriesId}.`);
+          }));
+          actTd.appendChild(btn);
+        }
+        if (item.active) {
+          if (actTd.childNodes.length > 0) actTd.appendChild(document.createTextNode(" "));
+          const cancelBtn = makeBtn("Cancel", () => runDownloadAction(cancelBtn, async () => {
+            await api(`/api/v1/downloads/${encodeURIComponent(item.seriesId)}/cancel`, { method: "POST" });
+            notify(`Cancelled series ${item.seriesId}.`);
+          }));
+          actTd.appendChild(cancelBtn);
+        } else if (item.status === "failed" || item.status === "partial" || item.status === "cancelled") {
+          const retryBtn = makeBtn("Retry", () => runDownloadAction(retryBtn, async () => {
+            await api(`/api/v1/downloads/${encodeURIComponent(item.seriesId)}/retry`, { method: "POST" });
+            notify(`Retried series ${item.seriesId}.`);
+          }));
+          actTd.appendChild(retryBtn);
+        }
+
+        tr.append(idTd, titleTd, statusTd, progTd, errTd, actTd);
+        downloadsTbody.appendChild(tr);
+      }
+    } catch (err) {
+      downloadsSummary.textContent = "Queue unavailable";
+      notify(err.message, true);
+    } finally {
+      downloadsInFlight = false;
+      scheduleDownloadsPoll(hasActive);
+    }
+  }
 
   function notify(msg, isError = false) {
     noticeEl.textContent = msg;
@@ -316,9 +478,12 @@
       headerMeta.textContent = `${stateLabel} | ${status.currentUser.id} (${roles})`;
       logoutBtn.hidden = !status.authEnabled;
       disabledNote.hidden = status.authEnabled;
+      downloadsEnabled = Boolean(status.canDownload || status.isAdmin);
+      downloadsSection.hidden = !downloadsEnabled;
       usersSection.hidden = !status.isAdmin;
       keysSection.hidden = !status.authEnabled;
       pwSection.hidden = !status.authEnabled;
+      if (downloadsEnabled) await loadDownloads();
       if (status.isAdmin) await loadUsers();
       if (status.authEnabled) await loadKeys();
     } catch (err) {
@@ -335,6 +500,10 @@
         headers: { Authorization: "Basic " + btoa("logout:logout") },
       });
     } catch (_) {}
+    stopDownloadsPoll();
+    downloadsEnabled = false;
+    downloadsTbody.textContent = "";
+    downloadsSection.hidden = true;
     usersTbody.textContent = "";
     keysTbody.textContent = "";
     newKeyVal.textContent = "";
@@ -475,6 +644,34 @@
       notify(err.message, true);
     }
   });
+
+  dlPauseAllBtn.addEventListener("click", () => runDownloadAction(dlPauseAllBtn, async () => {
+    const res = await api("/api/v1/downloads/pause-all", { method: "POST" });
+    notify(`Paused ${res.pausedCount} download(s).`);
+  }));
+
+  dlResumeAllBtn.addEventListener("click", () => runDownloadAction(dlResumeAllBtn, async () => {
+    const res = await api("/api/v1/downloads/resume-all", { method: "POST" });
+    notify(`Resumed ${res.resumedCount} download(s).`);
+  }));
+
+  dlRetryFailedBtn.addEventListener("click", () => runDownloadAction(dlRetryFailedBtn, async () => {
+    const res = await api("/api/v1/downloads/retry-failed", { method: "POST" });
+    const errCount = Object.keys(res.errors || {}).length;
+    notify(`Retried ${res.retriedIds.length}, skipped ${res.skippedIds.length}, errors ${errCount}.`, errCount > 0);
+  }));
+
+  dlCancelAllBtn.addEventListener("click", () => runDownloadAction(dlCancelAllBtn, async () => {
+    const res = await api("/api/v1/downloads/cancel-all", { method: "POST" });
+    notify(`Cancelled ${res.cancelledIds.length} download(s).`);
+  }));
+
+  dlClearHistoryBtn.addEventListener("click", () => runDownloadAction(dlClearHistoryBtn, async () => {
+    const res = await api("/api/v1/downloads/history", { method: "DELETE" });
+    notify(`Cleared ${res.clearedCount} history item(s).`);
+  }));
+
+  dlRefreshBtn.addEventListener("click", () => runDownloadAction(dlRefreshBtn, async () => {}));
 
   init();
 })();

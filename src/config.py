@@ -63,6 +63,7 @@ class ConfigSingleton(Singleton):
             "CDN_IMAGE_TOTAL_TIMEOUT_SECONDS": 90.0,
             "DOWNLOAD_MAX_WORKERS": 5,
             "DOWNLOAD_MAX_IMAGE_WORKERS": 10,
+            "DOWNLOAD_MAX_QUEUE_SIZE": 100,
             "API_KEY": None,
             "AUTH_ENABLED": False,
             "KOMGA_INTERNAL_URL": None,
@@ -259,6 +260,10 @@ class ConfigSingleton(Singleton):
     @property
     def download_max_image_workers(self) -> int:
         return max(1, min(50, int(self._config.get("DOWNLOAD_MAX_IMAGE_WORKERS", 10))))
+
+    @property
+    def download_max_queue_size(self) -> int:
+        return max(0, int(self._config.get("DOWNLOAD_MAX_QUEUE_SIZE", 100)))
 
     @property
     def api_key(self) -> str | None:

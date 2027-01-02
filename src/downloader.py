@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
 import zipfile
@@ -13,9 +14,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import anyio
+from sqlmodel import delete, select
 
-from .client.nhentai import NhentaiClientWithCache
+from .client.nhentai import NhentaiClientWithCache, TransferTelemetry, capture_transfer_telemetry
 from .config import Config
+from .db import DatabaseManager
 from .enums import DownloadStatus, FileStatus
 from .manga import (
     SUPPORTED_IMAGE_TYPES,
@@ -27,6 +30,7 @@ from .manga import (
     remove_special_characters,
     resolve_page_number,
 )
+from .models.download_job import DownloadJob
 from .utils.logger import get_logger
 from .utils.singleton import Singleton
 from .utils.xml import XMLIOWriter
@@ -56,8 +60,15 @@ _STATUS_LABELS: dict[DownloadStatus, str] = {
 }
 
 
+_STATUS_TO_ENUM: dict[str, DownloadStatus] = {label: status for status, label in _STATUS_LABELS.items()}
+
+
 def _status_label(status: DownloadStatus) -> str:
     return _STATUS_LABELS.get(status, status.value)
+
+
+def _status_from_label(label: str) -> DownloadStatus:
+    return _STATUS_TO_ENUM.get(label.strip().lower(), DownloadStatus.FAILED)
 
 
 @dataclass
@@ -70,6 +81,12 @@ class DownloadProgress:
     status: DownloadStatus = DownloadStatus.PENDING
     error: str | None = None
     updated_at: float = 0.0
+    started_at: float | None = None
+    finished_at: float | None = None
+    bytes_downloaded: int = 0
+    retry_count: int = 0
+    failover_count: int = 0
+    rate_limit_hits: int = 0
 
     def __post_init__(self) -> None:
         if self.updated_at <= 0.0:
@@ -85,6 +102,34 @@ class DownloadProgress:
     def is_complete(self) -> bool:
         return self.total_images > 0 and self.downloaded_images == self.total_images
 
+    @property
+    def speed_bps(self) -> float:
+        if self.started_at is None or self.bytes_downloaded <= 0:
+            return 0.0
+        end = self.finished_at if self.finished_at is not None else time.time()
+        elapsed = max(0.001, end - self.started_at)
+        return round(self.bytes_downloaded / elapsed, 2)
+
+    @property
+    def eta_seconds(self) -> float | None:
+        if self.started_at is None or self.finished_at is not None:
+            return None
+        if self.status != DownloadStatus.DOWNLOADING:
+            return None
+        remaining = self.total_images - self.downloaded_images - self.failed_images
+        if remaining <= 0 or self.downloaded_images <= 0:
+            return None
+        elapsed = max(0.001, time.time() - self.started_at)
+        return round(remaining * (elapsed / self.downloaded_images), 1)
+
+    def apply_telemetry(self, telemetry: TransferTelemetry | None, *, bytes_added: int = 0) -> None:
+        if bytes_added > 0:
+            self.bytes_downloaded += bytes_added
+        if telemetry is not None:
+            self.retry_count += telemetry.retry_count
+            self.failover_count += telemetry.failover_count
+            self.rate_limit_hits += telemetry.rate_limit_hits
+
     def to_queue_item(self, *, active: bool) -> DownloadQueueItemDto:
         return {
             "seriesId": str(self.gallery_id),
@@ -97,6 +142,14 @@ class DownloadProgress:
             "active": active,
             "error": self.error,
             "updatedAt": self.updated_at,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+            "bytesDownloaded": self.bytes_downloaded,
+            "speedBps": self.speed_bps,
+            "etaSeconds": self.eta_seconds,
+            "retryCount": self.retry_count,
+            "failoverCount": self.failover_count,
+            "rateLimitHits": self.rate_limit_hits,
         }
 
 
@@ -167,8 +220,189 @@ class DownloadPool(Singleton):
         self._queue_paused = asyncio.Event()
         self._queue_paused.set()
         self._gallery_paths: dict[int, Path] = {}
+        self._payloads: dict[int, GalleryDetailResponse] = {}
         self._callbacks: list[DownloadEventCallback] = []
         self._shutting_down: bool = False
+        self._shutdown_persisted_ids: set[int] = set()
+
+    async def _persist_job_snapshot(
+        self,
+        item: DownloadQueueItemDto,
+        *,
+        payload: GalleryDetailResponse | None = None,
+    ) -> None:
+        try:
+            db = DatabaseManager()
+            if db._engine is None:
+                return
+            gallery_id = int(item["seriesId"])
+            payload_json = json.dumps(payload) if payload is not None and item["active"] else None
+            async with db.session_scope() as session:
+                row = await session.get(DownloadJob, gallery_id)
+                if row is None:
+                    row = DownloadJob(
+                        gallery_id=gallery_id,
+                        title=item["title"],
+                        status=item["status"],
+                        active=item["active"],
+                        total_images=item["totalImages"],
+                        downloaded_images=item["downloadedImages"],
+                        failed_images=item["failedImages"],
+                        error=item["error"],
+                        payload_json=payload_json,
+                        started_at=item.get("startedAt"),
+                        finished_at=item.get("finishedAt"),
+                        updated_at=item["updatedAt"],
+                        bytes_downloaded=item.get("bytesDownloaded", 0),
+                        retry_count=item.get("retryCount", 0),
+                        failover_count=item.get("failoverCount", 0),
+                        rate_limit_hits=item.get("rateLimitHits", 0),
+                    )
+                else:
+                    row.title = item["title"]
+                    row.status = item["status"]
+                    row.active = item["active"]
+                    row.total_images = item["totalImages"]
+                    row.downloaded_images = item["downloadedImages"]
+                    row.failed_images = item["failedImages"]
+                    row.error = item["error"]
+                    if payload_json is not None:
+                        row.payload_json = payload_json
+                    elif not item["active"]:
+                        row.payload_json = None
+                    row.started_at = item.get("startedAt")
+                    row.finished_at = item.get("finishedAt")
+                    row.updated_at = item["updatedAt"]
+                    row.bytes_downloaded = item.get("bytesDownloaded", 0)
+                    row.retry_count = item.get("retryCount", 0)
+                    row.failover_count = item.get("failoverCount", 0)
+                    row.rate_limit_hits = item.get("rateLimitHits", 0)
+                session.add(row)
+        except Exception as e:
+            logger.warning("failed to persist download job %s: %s", item["seriesId"], e)
+
+    async def _delete_persisted_history(self) -> None:
+        try:
+            db = DatabaseManager()
+            if db._engine is None:
+                return
+            async with db.session_scope() as session:
+                await session.exec(delete(DownloadJob).where(DownloadJob.active == False))  # type: ignore[arg-type]  # noqa: E712
+        except Exception as e:
+            logger.warning("failed to clear persisted download history: %s", e)
+
+    def _row_to_queue_item(self, row: DownloadJob, *, active: bool) -> DownloadQueueItemDto:
+        pct = round((row.downloaded_images / row.total_images) * 100, 2) if row.total_images > 0 else 0.0
+        speed_bps = 0.0
+        if row.started_at is not None and row.bytes_downloaded > 0:
+            end = row.finished_at if row.finished_at is not None else time.time()
+            speed_bps = round(row.bytes_downloaded / max(0.001, end - row.started_at), 2)
+        return {
+            "seriesId": str(row.gallery_id),
+            "title": row.title,
+            "status": row.status,
+            "totalImages": row.total_images,
+            "downloadedImages": row.downloaded_images,
+            "failedImages": row.failed_images,
+            "progressPercentage": pct,
+            "active": active,
+            "error": row.error,
+            "updatedAt": row.updated_at,
+            "startedAt": row.started_at,
+            "finishedAt": row.finished_at,
+            "bytesDownloaded": row.bytes_downloaded,
+            "speedBps": speed_bps,
+            "etaSeconds": None,
+            "retryCount": row.retry_count,
+            "failoverCount": row.failover_count,
+            "rateLimitHits": row.rate_limit_hits,
+        }
+
+    async def restore_from_db(self) -> tuple[int, int]:
+        try:
+            db = DatabaseManager()
+            if db._engine is None:
+                return 0, 0
+            async with db.session_scope(commit=False) as session:
+                rows = list((await session.exec(select(DownloadJob).order_by(DownloadJob.updated_at))).all())  # type: ignore[arg-type]
+        except Exception as e:
+            logger.warning("failed to load persisted download jobs: %s", e)
+            return 0, 0
+
+        restored_active = 0
+        restored_history = 0
+        to_persist: list[tuple[DownloadQueueItemDto, GalleryDetailResponse | None]] = []
+
+        async with self._lock:
+            self._shutting_down = False
+            self._shutdown_persisted_ids.clear()
+            for row in rows:
+                is_resumable = row.active or row.status in ("pending", "downloading", "paused")
+                if is_resumable:
+                    payload: GalleryDetailResponse | None = None
+                    if row.payload_json:
+                        try:
+                            parsed = json.loads(row.payload_json)
+                            if isinstance(parsed, dict) and parsed.get("id") and parsed.get("pages"):
+                                payload = cast("GalleryDetailResponse", parsed)
+                        except ValueError:
+                            payload = None
+                    if payload is None:
+                        failed_item = self._row_to_queue_item(row, active=False)
+                        failed_item["status"] = "failed"
+                        failed_item["error"] = failed_item["error"] or "missing persisted metadata for restart resume"
+                        failed_item["finishedAt"] = time.time()
+                        self._history.pop(row.gallery_id, None)
+                        self._history[row.gallery_id] = failed_item
+                        restored_history += 1
+                        to_persist.append((failed_item, None))
+                        continue
+                    if row.gallery_id in self._progress:
+                        continue
+                    progress_ctx = DownloadProgressWithLock(
+                        gallery_id=row.gallery_id,
+                        gallery_title=row.title,
+                        total_images=row.total_images,
+                        downloaded_images=row.downloaded_images,
+                        failed_images=row.failed_images,
+                        status=DownloadStatus.PAUSED,
+                        error=row.error,
+                        updated_at=time.time(),
+                        started_at=row.started_at,
+                        finished_at=None,
+                        bytes_downloaded=row.bytes_downloaded,
+                        retry_count=row.retry_count,
+                        failover_count=row.failover_count,
+                        rate_limit_hits=row.rate_limit_hits,
+                    )
+                    pause_event = asyncio.Event()
+                    pause_event.clear()
+                    self._progress[row.gallery_id] = progress_ctx
+                    self._paused_events[row.gallery_id] = pause_event
+                    self._payloads[row.gallery_id] = payload
+                    async with progress_ctx.context_lock() as progress:
+                        to_persist.append((progress.to_queue_item(active=True), payload))
+                    restored_active += 1
+                else:
+                    if row.gallery_id in self._progress:
+                        continue
+                    self._history.pop(row.gallery_id, None)
+                    self._history[row.gallery_id] = self._row_to_queue_item(row, active=False)
+                    restored_history += 1
+
+            while len(self._history) > _MAX_HISTORY_SIZE:
+                self._history.popitem(last=False)
+
+        for item, payload in to_persist:
+            await self._persist_job_snapshot(item, payload=payload)
+
+        if restored_active or restored_history:
+            logger.info(
+                "restored %d paused jobs and %d history entries from database",
+                restored_active,
+                restored_history,
+            )
+        return restored_active, restored_history
 
     def register_callback(self, callback: DownloadEventCallback) -> None:
         if callback not in self._callbacks:
@@ -209,6 +443,7 @@ class DownloadPool(Singleton):
 
     async def pause(self, gallery_id: int) -> bool:
         item: DownloadQueueItemDto | None = None
+        payload: GalleryDetailResponse | None = None
         async with self._lock:
             progress_ctx = self._progress.get(gallery_id)
             if progress_ctx is None:
@@ -224,12 +459,15 @@ class DownloadPool(Singleton):
                 progress.status = DownloadStatus.PAUSED
                 progress.updated_at = time.time()
                 item = progress.to_queue_item(active=True)
+                payload = self._payloads.get(gallery_id)
+        await self._persist_job_snapshot(item, payload=payload)
         await self._emit_event("paused", item)
         logger.info("paused download for gallery ID %d", gallery_id)
         return True
 
     async def resume(self, gallery_id: int) -> bool:
         item: DownloadQueueItemDto | None = None
+        payload: GalleryDetailResponse | None = None
         async with self._lock:
             progress_ctx = self._progress.get(gallery_id)
             if progress_ctx is None:
@@ -237,18 +475,29 @@ class DownloadPool(Singleton):
             async with progress_ctx.context_lock() as progress:
                 if progress.status != DownloadStatus.PAUSED:
                     return False
+                task = self._tasks.get(gallery_id)
+                payload = self._payloads.get(gallery_id)
+                if (task is None or task.done()) and payload is not None and not self._shutting_down:
+                    progress.status = DownloadStatus.PENDING
+                    progress.updated_at = time.time()
+                    progress.downloaded_images = 0
+                    progress.failed_images = 0
+                    new_task = asyncio.create_task(self._download_task(progress_ctx, payload))
+                    self._tasks[gallery_id] = new_task
+                else:
+                    progress.status = DownloadStatus.DOWNLOADING
+                    progress.updated_at = time.time()
                 event = self._paused_events.get(gallery_id)
                 if event is not None:
                     event.set()
-                progress.status = DownloadStatus.DOWNLOADING
-                progress.updated_at = time.time()
                 item = progress.to_queue_item(active=True)
+        await self._persist_job_snapshot(item, payload=payload)
         await self._emit_event("resumed", item)
         logger.info("resumed download for gallery ID %d", gallery_id)
         return True
 
     async def pause_all(self) -> int:
-        items: list[DownloadQueueItemDto] = []
+        entries: list[tuple[DownloadQueueItemDto, GalleryDetailResponse | None]] = []
         async with self._lock:
             self._queue_paused.clear()
             for gallery_id, progress_ctx in self._progress.items():
@@ -261,14 +510,15 @@ class DownloadPool(Singleton):
                         event.clear()
                         progress.status = DownloadStatus.PAUSED
                         progress.updated_at = time.time()
-                        items.append(progress.to_queue_item(active=True))
-        for item in items:
+                        entries.append((progress.to_queue_item(active=True), self._payloads.get(gallery_id)))
+        for item, payload in entries:
+            await self._persist_job_snapshot(item, payload=payload)
             await self._emit_event("paused", item)
-        logger.info("paused download queue with %d active jobs", len(items))
-        return len(items)
+        logger.info("paused download queue with %d active jobs", len(entries))
+        return len(entries)
 
     async def resume_all(self) -> int:
-        items: list[DownloadQueueItemDto] = []
+        entries: list[tuple[DownloadQueueItemDto, GalleryDetailResponse | None]] = []
         async with self._lock:
             self._queue_paused.set()
             for gallery_id, progress_ctx in self._progress.items():
@@ -277,13 +527,22 @@ class DownloadPool(Singleton):
                     event.set()
                 async with progress_ctx.context_lock() as progress:
                     if progress.status == DownloadStatus.PAUSED:
-                        progress.status = DownloadStatus.DOWNLOADING
+                        task = self._tasks.get(gallery_id)
+                        payload = self._payloads.get(gallery_id)
+                        if (task is None or task.done()) and payload is not None and not self._shutting_down:
+                            progress.status = DownloadStatus.PENDING
+                            progress.downloaded_images = 0
+                            progress.failed_images = 0
+                            self._tasks[gallery_id] = asyncio.create_task(self._download_task(progress_ctx, payload))
+                        else:
+                            progress.status = DownloadStatus.DOWNLOADING
                         progress.updated_at = time.time()
-                        items.append(progress.to_queue_item(active=True))
-        for item in items:
+                        entries.append((progress.to_queue_item(active=True), payload))
+        for item, payload in entries:
+            await self._persist_job_snapshot(item, payload=payload)
             await self._emit_event("resumed", item)
-        logger.info("resumed download queue with %d jobs", len(items))
-        return len(items)
+        logger.info("resumed download queue with %d jobs", len(entries))
+        return len(entries)
 
     async def _download(self, progress_ctx: DownloadProgressWithLock, info: GalleryDetailResponse) -> None:
         """Download images for the given gallery information."""
@@ -328,7 +587,10 @@ class DownloadPool(Singleton):
                     return
                 if progress.status == DownloadStatus.PENDING:
                     progress.status = DownloadStatus.DOWNLOADING
-                    progress.updated_at = time.time()
+                    now = time.time()
+                    if progress.started_at is None:
+                        progress.started_at = now
+                    progress.updated_at = now
                     started_item = progress.to_queue_item(active=True)
             if started_item is not None:
                 await self._emit_event("started", started_item)
@@ -412,7 +674,14 @@ class DownloadPool(Singleton):
                     await asyncio.gather(*download_tasks, return_exceptions=True)
                 raise
 
-    async def _on_download_image_error(self, gallery_id: int, error: Exception):
+    async def _on_download_image_error(
+        self,
+        gallery_id: int,
+        error: Exception,
+        *,
+        telemetry: TransferTelemetry | None = None,
+        bytes_added: int = 0,
+    ):
         """Handle errors during image download."""
         async with self._lock:
             progress_ctx = self._progress.get(gallery_id)
@@ -423,6 +692,7 @@ class DownloadPool(Singleton):
         async with progress_ctx.context_lock() as progress:
             progress.failed_images += 1
             progress.error = str(error)
+            progress.apply_telemetry(telemetry, bytes_added=bytes_added)
             progress.updated_at = time.time()
             logger.error(
                 "error downloading image for gallery ID %d: %s",
@@ -431,7 +701,13 @@ class DownloadPool(Singleton):
             )
             _finalize_progress_status(progress)
 
-    async def _on_download_image_complete(self, gallery_id: int):
+    async def _on_download_image_complete(
+        self,
+        gallery_id: int,
+        *,
+        telemetry: TransferTelemetry | None = None,
+        bytes_added: int = 0,
+    ):
         """Callback for when a download task is completed."""
         async with self._lock:
             progress_ctx = self._progress.get(gallery_id)
@@ -441,6 +717,7 @@ class DownloadPool(Singleton):
 
         async with progress_ctx.context_lock() as progress:
             progress.downloaded_images += 1
+            progress.apply_telemetry(telemetry, bytes_added=bytes_added)
             progress.updated_at = time.time()
             _finalize_progress_status(progress)
 
@@ -468,7 +745,10 @@ class DownloadPool(Singleton):
             await self._wait_if_paused(gallery_id)
             if await asyncio.to_thread(self._is_nonempty_file, path):
                 logger.debug("image already exists: %s", path)
-                await self._on_download_image_complete(gallery_id)
+                existing_size = 0
+                with suppress(OSError):
+                    existing_size = (await asyncio.to_thread(path.stat)).st_size
+                await self._on_download_image_complete(gallery_id, bytes_added=existing_size)
                 return
 
             with suppress(OSError):
@@ -483,25 +763,34 @@ class DownloadPool(Singleton):
                     logger.info("utilizing cached image for gallery %d page %d", gallery_id, page_number)
                     copied = await asyncio.to_thread(self._copy_cache_file_atomic, cache_file, path, tmp_path)
                     if copied:
-                        await self._on_download_image_complete(gallery_id)
+                        copied_size = 0
+                        with suppress(OSError):
+                            copied_size = (await asyncio.to_thread(path.stat)).st_size
+                        await self._on_download_image_complete(gallery_id, bytes_added=copied_size)
                         return
                     logger.warning("cached image copy was empty for gallery %d page %d", gallery_id, page_number)
                 except Exception as e:
                     logger.error("failed to copy image from cache: %s", e)
 
+            written_bytes = 0
+            telemetry = TransferTelemetry()
             try:
                 client = NhentaiClientWithCache()
-                written_bytes = 0
 
-                async with await anyio.open_file(tmp_path, "wb") as f:
-                    async for chunk in client.get_page_image_stream(page_path):
-                        await f.write(chunk)
-                        written_bytes += len(chunk)
+                with capture_transfer_telemetry() as telemetry:
+                    async with await anyio.open_file(tmp_path, "wb") as f:
+                        async for chunk in client.get_page_image_stream(page_path):
+                            await f.write(chunk)
+                            written_bytes += len(chunk)
 
                 if written_bytes > 0:
                     await anyio.Path(tmp_path).replace(path)
                     logger.debug("successfully downloaded page %d for gallery %d", page_number, gallery_id)
-                    await self._on_download_image_complete(gallery_id)
+                    await self._on_download_image_complete(
+                        gallery_id,
+                        telemetry=telemetry,
+                        bytes_added=written_bytes,
+                    )
                     return
                 with suppress(Exception):
                     await anyio.Path(tmp_path).unlink(missing_ok=True)
@@ -513,15 +802,24 @@ class DownloadPool(Singleton):
             except Exception as e:
                 with suppress(Exception):
                     await anyio.Path(tmp_path).unlink(missing_ok=True)
-                await self._on_download_image_error(gallery_id, e)
+                await self._on_download_image_error(
+                    gallery_id,
+                    e,
+                    telemetry=telemetry,
+                    bytes_added=written_bytes,
+                )
 
     async def _remove_progress_and_task(self, gallery_id: int) -> None:
         snapshot: DownloadQueueItemDto | None = None
+        preserve_paused_row = False
         async with self._lock:
             progress_ctx = self._progress.get(gallery_id)
             if progress_ctx is not None:
                 async with progress_ctx.context_lock() as progress:
-                    progress.updated_at = time.time()
+                    now = time.time()
+                    progress.updated_at = now
+                    if progress.finished_at is None:
+                        progress.finished_at = now
                     snapshot = progress.to_queue_item(active=False)
                 self._history.pop(gallery_id, None)
                 self._history[gallery_id] = snapshot
@@ -531,15 +829,41 @@ class DownloadPool(Singleton):
             self._tasks.pop(gallery_id, None)
             self._paused_events.pop(gallery_id, None)
             self._gallery_paths.pop(gallery_id, None)
-        if snapshot is not None and snapshot["status"] in ("completed", "partial", "failed", "cancelled"):
-            await self._emit_event(snapshot["status"], snapshot)
+            self._payloads.pop(gallery_id, None)
+            preserve_paused_row = self._shutting_down and gallery_id in self._shutdown_persisted_ids
+        if snapshot is not None:
+            if not preserve_paused_row:
+                await self._persist_job_snapshot(snapshot)
+            if snapshot["status"] in ("completed", "partial", "failed", "cancelled"):
+                await self._emit_event(snapshot["status"], snapshot)
 
     async def shutdown(self, wait: bool = True) -> None:
         """Shutdown the download pool and cancel all running tasks."""
         logger.info("shutting down download pool...")
 
+        to_persist: list[tuple[DownloadQueueItemDto, GalleryDetailResponse]] = []
         async with self._lock:
             self._shutting_down = True
+            self._shutdown_persisted_ids.clear()
+            for gallery_id, progress_ctx in self._progress.items():
+                payload = self._payloads.get(gallery_id)
+                if payload is not None:
+                    async with progress_ctx.context_lock() as progress:
+                        if progress.status in (
+                            DownloadStatus.PENDING,
+                            DownloadStatus.DOWNLOADING,
+                            DownloadStatus.PAUSED,
+                        ):
+                            paused_item = progress.to_queue_item(active=True)
+                            paused_item["status"] = "paused"
+                            paused_item["updatedAt"] = time.time()
+                            to_persist.append((paused_item, payload))
+                            self._shutdown_persisted_ids.add(gallery_id)
+
+        for item, payload in to_persist:
+            await self._persist_job_snapshot(item, payload=payload)
+
+        async with self._lock:
             self._queue_paused.set()
             for event in self._paused_events.values():
                 event.set()
@@ -564,6 +888,8 @@ class DownloadPool(Singleton):
                 self._cancelled_reserved.clear()
                 self._paused_events.clear()
                 self._gallery_paths.clear()
+                self._payloads.clear()
+                self._shutdown_persisted_ids.clear()
 
         logger.info("download pool shutdown complete")
 
@@ -703,7 +1029,10 @@ class DownloadPool(Singleton):
                     return "cancelled"
                 if progress.status == DownloadStatus.PENDING:
                     progress.status = DownloadStatus.DOWNLOADING
-                    progress.updated_at = time.time()
+                    now = time.time()
+                    if progress.started_at is None:
+                        progress.started_at = now
+                    progress.updated_at = now
                     started_item = progress.to_queue_item(active=True)
             if started_item is not None:
                 await self._emit_event("started", started_item)
@@ -757,6 +1086,17 @@ class DownloadPool(Singleton):
                     gallery_id,
                 )
                 return "already_downloading", False
+            max_queue = Config.download_max_queue_size
+            if max_queue > 0:
+                occupied = len(self._progress) + len(self._reserved) - (1 if gallery_id in self._reserved else 0)
+                if occupied >= max_queue:
+                    logger.warning(
+                        "download queue is full (%d/%d), rejecting gallery ID %d",
+                        occupied,
+                        max_queue,
+                        gallery_id,
+                    )
+                    return "queue_full", False
             if gallery_id not in self._reserved:
                 # reserve gallery id so concurrent add calls skip without holding global lock across I/O
                 self._reserved.add(gallery_id)
@@ -830,24 +1170,52 @@ class DownloadPool(Singleton):
                     blocked = self._can_start_unlocked(gallery_id)
                     if blocked is not None:
                         return blocked
-                    async with progress_ctx.context_lock() as progress:
-                        queued_item = progress.to_queue_item(active=True)
-                    convert_task = asyncio.create_task(self._convert_task(progress_ctx, info))
-                    self._progress[gallery_id] = progress_ctx
-                    self._tasks[gallery_id] = convert_task
+                async with progress_ctx.context_lock() as progress:
+                    queued_item = progress.to_queue_item(active=True)
+                await self._persist_job_snapshot(queued_item, payload=info)
                 await self._emit_event("queued", queued_item)
+                blocked = None
+                async with self._lock:
+                    blocked = self._can_start_unlocked(gallery_id)
+                    if blocked is None:
+                        convert_task = asyncio.create_task(self._convert_task(progress_ctx, info))
+                        self._progress[gallery_id] = progress_ctx
+                        self._tasks[gallery_id] = convert_task
+                        self._payloads[gallery_id] = info
+                if blocked is not None:
+                    if blocked == "cancelled":
+                        cancelled_item: DownloadQueueItemDto = queued_item.copy()
+                        cancelled_item["status"] = "cancelled"
+                        cancelled_item["active"] = False
+                        cancelled_item["updatedAt"] = time.time()
+                        await self._persist_job_snapshot(cancelled_item)
+                    return blocked
                 return "converting"
 
             async with self._lock:
                 blocked = self._can_start_unlocked(gallery_id)
                 if blocked is not None:
                     return blocked
-                async with progress_ctx.context_lock() as progress:
-                    queued_item = progress.to_queue_item(active=True)
-                task = asyncio.create_task(self._download_task(progress_ctx, info))
-                self._progress[gallery_id] = progress_ctx
-                self._tasks[gallery_id] = task
+            async with progress_ctx.context_lock() as progress:
+                queued_item = progress.to_queue_item(active=True)
+            await self._persist_job_snapshot(queued_item, payload=info)
             await self._emit_event("queued", queued_item)
+            blocked = None
+            async with self._lock:
+                blocked = self._can_start_unlocked(gallery_id)
+                if blocked is None:
+                    task = asyncio.create_task(self._download_task(progress_ctx, info))
+                    self._progress[gallery_id] = progress_ctx
+                    self._tasks[gallery_id] = task
+                    self._payloads[gallery_id] = info
+            if blocked is not None:
+                if blocked == "cancelled":
+                    cancelled_item: DownloadQueueItemDto = queued_item.copy()
+                    cancelled_item["status"] = "cancelled"
+                    cancelled_item["active"] = False
+                    cancelled_item["updatedAt"] = time.time()
+                    await self._persist_job_snapshot(cancelled_item)
+                return blocked
             return "started"
         finally:
             async with self._lock:
@@ -917,6 +1285,8 @@ class DownloadPool(Singleton):
 
         if wait and task is not None:
             await asyncio.gather(task, return_exceptions=True)
+        elif cancelled and progress_ctx is not None and (task is None or task.done()):
+            await self._remove_progress_and_task(gallery_id)
 
         pending_saves: list[asyncio.Task[None]] = []
         if wait:
@@ -1025,11 +1395,16 @@ class DownloadPool(Singleton):
 
         return combined, len(active_items), len(history_items)
 
+    async def get_failed_history_ids(self) -> list[int]:
+        async with self._lock:
+            return [gid for gid, item in self._history.items() if item["status"] == "failed"]
+
     async def clear_history_async(self) -> int:
         async with self._lock:
             count = len(self._history)
             self._history.clear()
-            return count
+        await self._delete_persisted_history()
+        return count
 
     def clear_history(self) -> None:
         """clear recorded download history entries"""

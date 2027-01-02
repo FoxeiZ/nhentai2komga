@@ -25,6 +25,7 @@ async def lifespan(app: FastAPI):
     configure_uvicorn_logging()
     db = DatabaseManager()
     await db.ensure_initialized()
+    await DownloadPool().restore_from_db()
     await ensure_bootstrap_admin()
     scheduler = MaintenanceScheduler()
     scheduler.start()

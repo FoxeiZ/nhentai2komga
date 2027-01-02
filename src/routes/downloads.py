@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from .._types.komga import DownloadQueueResponse
+from .._types.komga import DownloadQueueResponse, DownloadRetryFailedResponse
 from ..client.nhentai import NhentaiClientWithCache
 from ..downloader import DownloadPool
 from ..enums import Permission
@@ -59,6 +59,43 @@ async def cancel_all_downloads(
 ) -> dict[str, list[str]]:
     cancelled_ids = await DownloadPool().cancel_all(wait=True, delete_artifacts=delete_artifacts)
     return {"cancelledIds": [str(gid) for gid in cancelled_ids]}
+
+
+@router.post(
+    "/retry-failed",
+    response_model=DownloadRetryFailedResponse,
+    dependencies=[Depends(require_permission(Permission.DOWNLOAD))],
+)
+async def retry_failed_downloads(
+    bypass_cache: bool = Query(default=False, description="Bypass cached gallery metadata"),
+) -> DownloadRetryFailedResponse:
+    pool = DownloadPool()
+    failed_ids = await pool.get_failed_history_ids()
+    retried_ids: list[str] = []
+    skipped_ids: list[str] = []
+    errors: dict[str, str] = {}
+    client = NhentaiClientWithCache()
+
+    for gallery_id in failed_ids:
+        if await pool.is_active(gallery_id):
+            skipped_ids.append(str(gallery_id))
+            continue
+        gallery = await client.get_gallery(gallery_id, bypass_cache=bypass_cache)
+        if gallery is None:
+            errors[str(gallery_id)] = "series not found"
+            continue
+        result = await pool.add(gallery)
+        if result in ("started", "converting"):
+            retried_ids.append(str(gallery_id))
+        elif result == "already_downloaded":
+            skipped_ids.append(str(gallery_id))
+        elif result == "queue_full":
+            errors[str(gallery_id)] = "queue_full"
+            break
+        else:
+            errors[str(gallery_id)] = result
+
+    return {"retriedIds": retried_ids, "skippedIds": skipped_ids, "errors": errors}
 
 
 @router.delete("/history", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
@@ -118,6 +155,8 @@ async def retry_download(
         raise HTTPException(status_code=409, detail="Download is already active for this series")
     if result == "cancelled":
         raise HTTPException(status_code=409, detail="Download cancelled")
+    if result == "queue_full":
+        raise HTTPException(status_code=429, detail="Download queue is full")
     if result in ("no_pages", "no_images"):
         raise HTTPException(status_code=422, detail=f"Cannot download gallery: {result}")
     if result == "unsupported_language":

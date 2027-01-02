@@ -1152,6 +1152,8 @@ def _build_start_download_response(result: str) -> dict[str, str]:
         raise HTTPException(status_code=409, detail="Download is already active for this series")
     if result == "cancelled":
         raise HTTPException(status_code=409, detail="Download cancelled")
+    if result == "queue_full":
+        raise HTTPException(status_code=429, detail="Download queue is full")
 
     messages = {
         "started": "download started",

@@ -8,7 +8,9 @@ import random
 import time
 import weakref
 from collections.abc import AsyncGenerator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -49,6 +51,29 @@ logger = get_logger(__name__)
 
 class UpstreamUnavailableError(RuntimeError):
     """raised when an upstream nhentai listing request fails"""
+
+
+@dataclass
+class TransferTelemetry:
+    retry_count: int = 0
+    failover_count: int = 0
+    rate_limit_hits: int = 0
+
+
+_active_transfer_telemetry: ContextVar[TransferTelemetry | None] = ContextVar(
+    "active_transfer_telemetry",
+    default=None,
+)
+
+
+@contextmanager
+def capture_transfer_telemetry():
+    collector = TransferTelemetry()
+    token = _active_transfer_telemetry.set(collector)
+    try:
+        yield collector
+    finally:
+        _active_transfer_telemetry.reset(token)
 
 
 class CdnImageStreamError(Exception):
@@ -168,12 +193,15 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
         if not is_retryable_method and not is_opted_in:
             return await self._transport.handle_async_request(request)
 
+        telemetry = _active_transfer_telemetry.get()
         for attempt_num in range(1, self._attempts + 1):
             try:
                 response = await self._transport.handle_async_request(request)
             except _RETRYABLE_EXCEPTIONS:
                 if attempt_num >= self._attempts:
                     raise
+                if telemetry is not None:
+                    telemetry.retry_count += 1
                 delay = self._compute_backoff(attempt_num)
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -181,6 +209,9 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
 
             if response.status_code not in self._status_forcelist:
                 return response
+
+            if response.status_code == 429 and telemetry is not None:
+                telemetry.rate_limit_hits += 1
 
             retry_after = self._parse_retry_after(response)
             delay = retry_after if retry_after is not None else self._compute_backoff(attempt_num)
@@ -191,6 +222,8 @@ class RetryAsyncTransport(httpx2.AsyncBaseTransport):
             if attempt_num >= self._attempts:
                 return response
 
+            if telemetry is not None:
+                telemetry.retry_count += 1
             await response.aclose()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -829,12 +862,15 @@ class NhentaiClient(Singleton):
         last_error: str | None = None
         saw_transient = False
 
-        for server in image_servers:
+        telemetry = _active_transfer_telemetry.get()
+        for server_idx, server in enumerate(image_servers):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 last_error = "total cdn image timeout exceeded"
                 saw_transient = True
                 break
+            if server_idx > 0 and telemetry is not None:
+                telemetry.failover_count += 1
             url = self._ensure_http_url(f"{server}/{page_path}")
             yielded_any = False
             try:
@@ -874,12 +910,15 @@ class NhentaiClient(Singleton):
         last_error: str | None = None
         saw_transient = False
 
-        for server in thumb_servers:
+        telemetry = _active_transfer_telemetry.get()
+        for server_idx, server in enumerate(thumb_servers):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 last_error = "total cdn image timeout exceeded"
                 saw_transient = True
                 break
+            if server_idx > 0 and telemetry is not None:
+                telemetry.failover_count += 1
             url = self._ensure_http_url(f"{server}/{cover_path}")
             yielded_any = False
             try:

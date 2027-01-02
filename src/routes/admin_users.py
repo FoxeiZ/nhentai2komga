@@ -13,6 +13,7 @@ from .._types.komga import (
 )
 from ..client.nhentai import NhentaiClientWithCache
 from ..config import Config
+from ..enums import Permission
 from ..utils.auth import (
     AuthUser,
     create_user,
@@ -39,6 +40,7 @@ async def get_auth_status(
         "authEnabled": Config.auth_enabled,
         "currentUser": user.to_dto(),
         "isAdmin": user.is_admin,
+        "canDownload": user.has_permission(Permission.DOWNLOAD),
     }
 
 
