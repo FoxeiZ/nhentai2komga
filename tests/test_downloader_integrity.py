@@ -396,7 +396,7 @@ async def test_h3_cancel_during_save_cbz_indexes_and_marks_completed() -> None:
             release_save.set()
             assert await asyncio.wait_for(cancel_task, timeout=5.0) is True
             add_result = await asyncio.wait_for(add_task, timeout=5.0)
-            assert add_result in ("cancelled", "converted")
+            assert add_result == "converting"
 
         assert (gallery_dir / f"{gid}.cbz").exists()
         indexed = await GalleryScanner.get_chapter_file(gid)

@@ -1,6 +1,7 @@
 # pyright: reportUnknownVariableType=false
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from typing import TYPE_CHECKING, TypedDict
 
@@ -13,6 +14,8 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 LANGUAGE_ISO_MAP: dict[str, str] = {
     "english": "en",
@@ -66,9 +69,9 @@ class XMLWriter:
             """Escape XML special characters"""
             if not text:
                 return ""
+            sanitized = _ILLEGAL_XML_CHARS_RE.sub("", str(text))
             return (
-                str(text)
-                .replace("&", "&amp;")
+                sanitized.replace("&", "&amp;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
                 .replace('"', "&quot;")
@@ -136,7 +139,7 @@ class XMLWriter:
 
         translated = any(t["name"] == "translated" for t in tags_list if t.get("type") == "language")
 
-        metadata_page_count = gallery_info["num_pages"]
+        metadata_page_count = gallery_info.get("num_pages", 0)
         actual_page_count = page_count if page_count is not None else metadata_page_count
         if page_count is not None and page_count != metadata_page_count:
             logger.warning(

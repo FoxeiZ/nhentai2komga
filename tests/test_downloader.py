@@ -97,7 +97,14 @@ async def test_dl05_distinguishes_no_images_from_language(client: TestClient) ->
 
     with patch("src.downloader.check_file_status_gallery", new_callable=AsyncMock, return_value=FileStatus.COMPLETED):
         add_result = await pool.add(gallery)  # type: ignore[arg-type]
-        assert add_result == "no_images", f"expected 'no_images', got {add_result!r}"
+        assert add_result == "converting", f"expected 'converting', got {add_result!r}"
+        task = pool._tasks.get(910006)
+        assert task is not None
+        await asyncio.gather(task, return_exceptions=True)
+        latest = await pool.get_latest_status(910006)
+        assert latest is not None
+        assert latest["status"] == "failed"
+        assert latest["error"] is not None
 
     with (
         patch.object(NhentaiClientWithCache, "get_gallery", new_callable=AsyncMock, return_value=gallery),
@@ -302,7 +309,7 @@ async def test_api03_cancel_waits_for_save_thread() -> None:
         add_result = await asyncio.wait_for(add_task, timeout=2)
         assert conv_finished.is_set()
         assert not sentinel_dir.exists()
-        assert add_result == "cancelled"
+        assert add_result == "converting"
 
 
 async def test_dlbug01_error_finalizes_status() -> None:

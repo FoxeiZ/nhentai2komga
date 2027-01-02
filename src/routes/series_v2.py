@@ -11,6 +11,7 @@ from ..utils.library_state import (
     get_series_tachiyomi_progress,
     set_read_progress,
 )
+from ._common import parse_series_id
 from ._common import resolve_total_pages as _resolve_total_pages
 
 router = APIRouter(
@@ -19,18 +20,12 @@ router = APIRouter(
 )
 
 
-def _parse_series_id(series_id: str) -> int:
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    return int(series_id)
-
-
 @router.get("/{series_id}/read-progress/tachiyomi", response_model=TachiyomiReadProgressV2Dto)
 async def get_series_read_progress_tachiyomi(
     series_id: str,
     user_id: Annotated[str, Depends(get_current_user_id)],
 ) -> TachiyomiReadProgressV2Dto:
-    gallery_id = _parse_series_id(series_id)
+    gallery_id = parse_series_id(series_id)
     return await get_series_tachiyomi_progress(str(gallery_id), user_id=user_id)
 
 
@@ -40,7 +35,7 @@ async def update_series_read_progress_tachiyomi(
     body: TachiyomiReadProgressUpdateV2Dto,
     user_id: Annotated[str, Depends(get_current_user_id)],
 ) -> Response:
-    gallery_id = _parse_series_id(series_id)
+    gallery_id = parse_series_id(series_id)
     last_sort = body["lastBookNumberSortRead"]
     if last_sort < 0:
         raise HTTPException(status_code=400, detail="lastBookNumberSortRead must be >= 0")

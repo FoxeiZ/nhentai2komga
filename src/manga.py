@@ -56,6 +56,7 @@ __all__ = (
     "make_gallery_path",
     "parse_manga_title",
     "remove_special_characters",
+    "resolve_page_number",
     "rewrite_cbz_comic_info",
     "split_and_clean",
 )
@@ -110,6 +111,12 @@ def image_sort_key(name: str) -> tuple[int, int, str]:
     if stem.isdigit():
         return (0, int(stem), name.lower())
     return (1, 0, name.lower())
+
+
+def resolve_page_number(raw_number: object, fallback: int) -> int:
+    if isinstance(raw_number, int) and not isinstance(raw_number, bool) and raw_number > 0:
+        return raw_number
+    return fallback
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -1383,6 +1390,9 @@ async def _make_gallery_path(
     if eng_matches:
         return base_path / eng_matches[0][0]
 
+    if not clean_title:
+        raise ValueError("gallery title is empty after sanitization")
+
     return base_path / clean_title
 
 
@@ -1533,10 +1543,11 @@ async def check_file_status_gallery(gallery_info: GalleryDetailResponse) -> File
             if not pages or not all(image.get("path") for image in pages):
                 return FileStatus.MISSING
 
-            expected_files = [
-                img_dir / f"{img_idx}.{Path(image['path']).suffix.lstrip('.').lower() or 'jpg'}"
-                for img_idx, image in enumerate(pages, start=1)
-            ]
+            expected_files: list[Path] = []
+            for img_idx, image in enumerate(pages, start=1):
+                page_num = resolve_page_number(image.get("number"), img_idx)
+                ext = Path(image["path"]).suffix.lstrip(".").lower() or "jpg"
+                expected_files.append(img_dir / f"{page_num}.{ext}")
 
             def _non_empty_file_flags(paths: list[Path]) -> list[bool]:
                 flags: list[bool] = []

@@ -5,7 +5,7 @@ import re
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, TypedDict
+from typing import TYPE_CHECKING, Annotated, NotRequired, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
@@ -20,9 +20,10 @@ from .._types.komga import (
 from ..client.nhentai import NhentaiClientWithCache, UpstreamUnavailableError
 from ..config import Config
 from ..downloader import DownloadPool
-from ..enums import DownloadStatus, FileStatus, Permission
+from ..enums import FileStatus, Permission
 from ..manga import (
     SUPPORTED_IMAGE_TYPES,
+    SUPPORTED_LANGUAGES,
     GalleryScanner,
     SeriesMatchResult,
     check_file_status_gallery,
@@ -45,6 +46,7 @@ from ..utils.xml import LANGUAGE_ISO_MAP
 from ._common import (
     EMPTY_SORT,
     open_cdn_streaming_response,
+    parse_series_id,
 )
 from ._common import (
     make_pageable as _make_pageable,
@@ -393,7 +395,7 @@ async def build_tracked_series_page(
     nh_client = NhentaiClientWithCache()
     dtos: list[SeriesDto] = []
     for book_id, _ in matching_entries:
-        if not book_id.isdigit():
+        if not (book_id.isascii() and book_id.isdigit()):
             continue
         gid = int(book_id)
         cbz_file = await GalleryScanner.get_chapter_file(gid)
@@ -745,6 +747,8 @@ class BatchStatusEntryDto(TypedDict):
     komgaUrl: str | None
     seriesMatch: SeriesMatchResult | None
     otherLanguageIds: dict[str, int]
+    error: NotRequired[str | None]
+    updatedAt: NotRequired[float | None]
 
 
 class BatchStatusResponseDto(TypedDict):
@@ -803,21 +807,6 @@ async def post_series_status(
         )
         file_status_value = file_status.value
 
-        download_status: str | None = None
-        downloaded: int | None = None
-        failed = 0
-        total: int | None = None
-        progress = 100.0 if file_status_value in (FileStatus.CONVERTED.value, FileStatus.COMPLETED.value) else 0.0
-
-        progress_ctx = await pool.get_progress(gallery_id)
-        if progress_ctx is not None:
-            async with progress_ctx.context_lock() as p:
-                download_status = "partial" if p.status == DownloadStatus.MISSING else p.status.value
-                downloaded = p.downloaded_images
-                failed = p.failed_images
-                total = p.total_images
-                progress = p.progress_percentage
-
         komga_url = (
             resolver.get_cached_series_url(gallery_id)
             if komga_enabled and file_status_value in (FileStatus.CONVERTED.value, FileStatus.COMPLETED.value)
@@ -827,17 +816,38 @@ async def post_series_status(
         if file_status_value not in (FileStatus.NOT_FOUND.value, FileStatus.IN_DIFF_LANG.value):
             series_match = None
 
-        statuses[str(gallery_id)] = {
+        entry: BatchStatusEntryDto = {
             "fileStatus": file_status_value,
-            "downloadStatus": download_status,
-            "downloaded": downloaded,
-            "failed": failed,
-            "total": total,
-            "progress": progress,
+            "downloadStatus": None,
+            "downloaded": None,
+            "failed": 0,
+            "total": None,
+            "progress": 100.0 if file_status_value in (FileStatus.CONVERTED.value, FileStatus.COMPLETED.value) else 0.0,
             "komgaUrl": komga_url,
             "seriesMatch": series_match,
             "otherLanguageIds": other_language_ids,
         }
+
+        latest = await pool.get_latest_status(gallery_id)
+        if latest is not None:
+            if latest["active"]:
+                entry["downloadStatus"] = latest["status"]
+                entry["downloaded"] = latest["downloadedImages"]
+                entry["failed"] = latest["failedImages"]
+                entry["total"] = latest["totalImages"]
+                entry["progress"] = round(latest["progressPercentage"], 2)
+                entry["error"] = latest["error"]
+                entry["updatedAt"] = latest["updatedAt"]
+            elif latest["status"] in ("failed", "cancelled") and file_status_value not in (
+                FileStatus.CONVERTED.value,
+                FileStatus.COMPLETED.value,
+            ):
+                entry["downloadStatus"] = latest["status"]
+                entry["failed"] = latest["failedImages"]
+                entry["error"] = latest["error"]
+                entry["updatedAt"] = latest["updatedAt"]
+
+        statuses[str(gallery_id)] = entry
 
     return {
         "permissions": sorted(perm.value for perm in user.permissions),
@@ -855,9 +865,7 @@ async def get_series_by_id(
     """fetch metadata for a single gallery dynamically"""
     _client = NhentaiClientWithCache()
 
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     gallery = await _client.get_gallery(gallery_id)
     accept = request.headers.get("accept", "")
@@ -883,9 +891,7 @@ async def get_series_by_id(
 async def get_series_html(series_id: str, request: Request):
     _client = NhentaiClientWithCache()
 
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     gallery = await _client.get_gallery(gallery_id)
     if not gallery:
@@ -903,9 +909,7 @@ async def get_series_thumbnail(series_id: str):
     """stream the cover image from nHentai CDN dynamically"""
     _client = NhentaiClientWithCache()
 
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     # check if CBZ exists and serve its thumbnail
     cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
@@ -958,9 +962,7 @@ async def get_series_books(
     deleted: bool = False,
 ) -> PageWrapperDto[BookDto]:
     """hallucinate the single Book layer required by Komga clients"""
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     book_dto = await build_single_book_dto(gallery_id, media_status=media_status, user_id=user_id)
     if book_dto is None:
@@ -984,43 +986,92 @@ async def get_series_books(
 
 @router.get("/{series_id}/komga-url", response_model=KomgaUrlResponseDto)
 async def get_series_komga_url(series_id: str) -> KomgaUrlResponseDto:
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
+    gallery_id = parse_series_id(series_id)
     if not Config.komga_enabled:
         return {"enabled": False, "url": None}
-    url = await _resolve_komga_url_for_local(int(series_id))
+    url = await _resolve_komga_url_for_local(gallery_id)
     return {"enabled": True, "url": url}
 
 
 @router.get("/{series_id}/open-komga", response_class=RedirectResponse)
 async def open_series_in_komga(series_id: str) -> RedirectResponse:
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    url = await _resolve_komga_url_for_local(int(series_id))
+    gallery_id = parse_series_id(series_id)
+    url = await _resolve_komga_url_for_local(gallery_id)
     if not url:
         raise HTTPException(status_code=404, detail="Series not found in standalone Komga")
     return RedirectResponse(url=url, status_code=302)
 
 
+def _count_downloaded_images(img_dir: Path) -> int:
+    if not img_dir.exists() or not img_dir.is_dir():
+        return 0
+    count = 0
+    for entry in img_dir.iterdir():
+        if entry.is_file() and entry.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES:
+            count += 1
+    return count
+
+
+def _queue_item_to_download_status_payload(
+    item_status: str,
+    downloaded: int,
+    failed: int,
+    total: int,
+    progress: float,
+    error: str | None,
+    updated_at: float,
+) -> dict[str, object]:
+    return {
+        "status": item_status,
+        "downloaded": downloaded,
+        "failed": failed,
+        "total": total,
+        "progress": round(progress, 2),
+        "error": error,
+        "updatedAt": updated_at,
+        "komgaUrl": None,
+    }
+
+
 @router.get("/{series_id}/download-status")
 async def get_download_status(series_id: str):
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
-    pool = DownloadPool()
-    progress_ctx = await pool.get_progress(gallery_id)
-    if progress_ctx:
-        async with progress_ctx.context_lock() as p:
-            status = "partial" if p.status == DownloadStatus.MISSING else p.status.value
-            return {
-                "status": status,
-                "downloaded": p.downloaded_images,
-                "failed": p.failed_images,
-                "total": p.total_images,
-                "progress": p.progress_percentage,
-                "komgaUrl": None,
-            }
+    latest = await DownloadPool().get_latest_status(gallery_id)
+    if latest is not None and latest["active"]:
+        return _queue_item_to_download_status_payload(
+            latest["status"],
+            latest["downloadedImages"],
+            latest["failedImages"],
+            latest["totalImages"],
+            latest["progressPercentage"],
+            latest["error"],
+            latest["updatedAt"],
+        )
+
+    cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
+    if cbz_file is not None:
+        total_pages = await cbz_file.get_page_count()
+        komga_url = await _resolve_komga_url_for_local(gallery_id)
+        return {
+            "status": "completed",
+            "downloaded": total_pages,
+            "failed": 0,
+            "total": total_pages,
+            "progress": 100.0,
+            "komgaUrl": komga_url,
+        }
+
+    if latest is not None and latest["status"] in ("failed", "cancelled"):
+        return _queue_item_to_download_status_payload(
+            latest["status"],
+            latest["downloadedImages"],
+            latest["failedImages"],
+            latest["totalImages"],
+            latest["progressPercentage"],
+            latest["error"],
+            latest["updatedAt"],
+        )
 
     _client = NhentaiClientWithCache()
     gallery = await _client.get_gallery(gallery_id)
@@ -1031,7 +1082,8 @@ async def get_download_status(series_id: str):
         file_status = await check_file_status_gallery(gallery)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    total_pages = len(gallery.get("pages", []))
+    pages = gallery.get("pages", [])
+    total_pages = len(pages) if pages else int(gallery.get("num_pages") or 0)
 
     if file_status in (FileStatus.CONVERTED, FileStatus.COMPLETED):
         komga_url = await _resolve_komga_url_for_local(gallery_id)
@@ -1043,7 +1095,7 @@ async def get_download_status(series_id: str):
             "progress": 100.0,
             "komgaUrl": komga_url,
         }
-    elif file_status == FileStatus.MISSING:
+    if file_status == FileStatus.MISSING:
         raw_title = (
             gallery["title"].get("english") or gallery["title"].get("japanese") or gallery["title"].get("pretty") or ""
         )
@@ -1055,28 +1107,23 @@ async def get_download_status(series_id: str):
 
         gallery_path = await make_gallery_path(gallery_title=gallery_title, gallery_language=gallery_language)
         img_dir = gallery_path / str(gallery_id)
-        downloaded = 0
-        if img_dir.exists() and img_dir.is_dir():
-            for entry in img_dir.iterdir():
-                if entry.is_file() and entry.suffix.lower().lstrip(".") in SUPPORTED_IMAGE_TYPES:
-                    downloaded += 1
+        downloaded = await asyncio.to_thread(_count_downloaded_images, img_dir)
         return {
             "status": "partial",
             "downloaded": downloaded,
             "failed": 0,
             "total": total_pages,
-            "progress": (downloaded / total_pages * 100.0) if total_pages > 0 else 0.0,
+            "progress": round((downloaded / total_pages * 100.0), 2) if total_pages > 0 else 0.0,
             "komgaUrl": None,
         }
-    else:
-        return {
-            "status": "not_downloaded",
-            "downloaded": 0,
-            "failed": 0,
-            "total": total_pages,
-            "progress": 0.0,
-            "komgaUrl": None,
-        }
+    return {
+        "status": "not_downloaded",
+        "downloaded": 0,
+        "failed": 0,
+        "total": total_pages,
+        "progress": 0.0,
+        "komgaUrl": None,
+    }
 
 
 def _remove_cbz_artifacts(gallery_id: int, cbz_path: Path, info_file: Path) -> None:
@@ -1101,13 +1148,15 @@ def _build_start_download_response(result: str) -> dict[str, str]:
         raise HTTPException(status_code=422, detail="No supported image files found for gallery")
     if result == "unsupported_language":
         raise HTTPException(status_code=400, detail="Unsupported gallery language")
+    if result == "already_downloading":
+        raise HTTPException(status_code=409, detail="Download is already active for this series")
     if result == "cancelled":
         raise HTTPException(status_code=409, detail="Download cancelled")
 
     messages = {
         "started": "download started",
         "converted": "gallery converted to CBZ",
-        "already_downloading": "download already in progress",
+        "converting": "gallery conversion started",
         "already_downloaded": "gallery already downloaded",
     }
     return {"status": result, "message": messages.get(result, result)}
@@ -1130,12 +1179,18 @@ async def _hold_cancelled_reservation(
 
 
 async def _delete_series_artifacts(gallery_id: int) -> None:
+    errors: list[str] = []
+    affected_dirs: set[tuple[str, str]] = set()
+
     cbz_file = await GalleryScanner.get_chapter_file(gallery_id)
     if cbz_file is not None:
+        cbz_dir = cbz_file.path.parent
+        affected_dirs.add((cbz_dir.parent.name.lower(), cbz_dir.name))
         try:
             await asyncio.to_thread(_remove_cbz_artifacts, gallery_id, cbz_file.path, cbz_file._info_file)
         except Exception as e:
             logger.error("failed to delete CBZ file: %s", e)
+            errors.append(f"cbz: {e}")
 
     _client = NhentaiClientWithCache()
     gallery = await _client.get_gallery(gallery_id)
@@ -1151,28 +1206,38 @@ async def _delete_series_artifacts(gallery_id: int) -> None:
 
         try:
             gallery_path = await make_gallery_path(gallery_title=gallery_title, gallery_language=gallery_language)
+            affected_dirs.add((gallery_path.parent.name.lower(), gallery_path.name))
             img_dir = gallery_path / str(gallery_id)
             await asyncio.to_thread(_remove_dir_if_exists, img_dir)
         except ValueError as e:
             logger.warning("skipping raw directory cleanup for gallery %d: %s", gallery_id, e)
         except Exception as e:
             logger.error("failed to delete raw directory: %s", e)
+            errors.append(f"raw_dir: {e}")
 
     cache_dir = Path(Config.cache_path) / "galleries" / str(gallery_id)
     try:
         await asyncio.to_thread(_remove_dir_if_exists, cache_dir)
     except Exception as e:
         logger.error("failed to delete cache directory: %s", e)
+        errors.append(f"cache_dir: {e}")
 
-    GalleryScanner.clear_gallery_dirs()
+    if GalleryScanner._gallery_dirs:
+        for lang, dir_name in sorted(affected_dirs):
+            if lang in SUPPORTED_LANGUAGES:
+                await GalleryScanner.scan_gallery_dir(lang, dir_name)
     KomgaLinkResolver.get_instance().invalidate(gallery_id)
+
+    if errors:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete series artifacts: {'; '.join(errors)}",
+        )
 
 
 @router.post("/{series_id}/download", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def start_download(series_id: str):
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     _client = NhentaiClientWithCache()
     gallery = await _client.get_gallery(gallery_id)
@@ -1186,9 +1251,7 @@ async def start_download(series_id: str):
 
 @router.post("/{series_id}/delete", dependencies=[Depends(require_permission(Permission.DELETE))])
 async def delete_series(series_id: str):
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     pool = DownloadPool()
     async with _hold_cancelled_reservation(pool, gallery_id) as reserved:
@@ -1206,9 +1269,7 @@ async def delete_series(series_id: str):
     ],
 )
 async def redownload_series(series_id: str):
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     pool = DownloadPool()
     async with _hold_cancelled_reservation(pool, gallery_id) as reserved:
@@ -1226,9 +1287,7 @@ async def redownload_series(series_id: str):
 @router.post("/{series_id}/refresh", dependencies=[Depends(require_permission(Permission.DOWNLOAD))])
 async def refresh_series_metadata(series_id: str):
     """bypass metadata cache, refresh SQLite, and rewrite ComicInfo.xml for a local CBZ if present"""
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
-    gallery_id = int(series_id)
+    gallery_id = parse_series_id(series_id)
 
     pool = DownloadPool()
     async with pool.reserve(gallery_id) as reserved:
@@ -1269,13 +1328,12 @@ async def get_series_suggestions(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ):
     """list community tag-change proposals from nHentai API v2"""
-    if not series_id.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid series ID")
+    gallery_id = parse_series_id(series_id)
     if tier not in VALID_SUGGESTION_TIERS:
         raise HTTPException(status_code=400, detail=f"Unsupported tier: {tier}")
 
     _client = NhentaiClientWithCache()
-    data = await _client.get_gallery_suggestions(int(series_id), tier=tier, limit=limit)
+    data = await _client.get_gallery_suggestions(gallery_id, tier=tier, limit=limit)
     if data is None:
         raise HTTPException(status_code=502, detail="Failed to fetch suggestions from upstream")
     return data

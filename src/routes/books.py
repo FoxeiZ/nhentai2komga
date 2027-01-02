@@ -9,7 +9,7 @@ from ..manga import GalleryScanner, format_bytes
 from ..utils.auth import get_current_user_id
 from ..utils.library_state import delete_read_progress, set_read_progress
 from ..utils.logger import get_logger
-from ._common import open_cdn_streaming_response
+from ._common import open_cdn_streaming_response, parse_series_id
 from ._common import resolve_total_pages as _resolve_total_pages
 from .series_dto import MediaStatus, build_single_book_dto
 
@@ -30,9 +30,7 @@ router = APIRouter(
 
 def _get_gallery_id_from_book_id(book_id: str) -> int:
     gallery_id_str = book_id.split("-", maxsplit=1)[0] if "-" in book_id else book_id
-    if not gallery_id_str.isdigit():
-        raise HTTPException(status_code=400, detail="Invalid book ID")
-    return int(gallery_id_str)
+    return parse_series_id(gallery_id_str, detail="Invalid book ID")
 
 
 @router.get("")

@@ -19,6 +19,12 @@ logger = get_logger(__name__)
 EMPTY_SORT: Sort = {"empty": True, "sorted": False, "unsorted": True}
 
 
+def parse_series_id(raw: str, detail: str = "Invalid series ID") -> int:
+    if not (raw.isascii() and raw.isdigit()):
+        raise HTTPException(status_code=400, detail=detail)
+    return int(raw)
+
+
 def make_pageable(page: int, size: int, *, paged: bool = True) -> Pageable:
     return {
         "offset": page * size if paged else 0,

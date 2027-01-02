@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from ..client.nhentai import NhentaiClientWithCache
 from ..utils.logger import get_logger
+from ._common import parse_series_id
 
 logger = get_logger(__name__)
 
@@ -39,9 +40,8 @@ async def get_book_tags(
         return []
     client = NhentaiClientWithCache()
     if series_id is not None:
-        if not series_id.isdigit():
-            raise HTTPException(status_code=400, detail="Invalid series ID")
-        gallery = await client.get_gallery(int(series_id))
+        gallery_id = parse_series_id(series_id)
+        gallery = await client.get_gallery(gallery_id)
         if not gallery:
             raise HTTPException(status_code=404, detail="Series not found")
         return [t["name"] for t in gallery.get("tags", []) if t.get("type") == "tag"]

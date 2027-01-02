@@ -351,7 +351,12 @@ def test_api08_status_vocabulary_and_start_download(client: TestClient) -> None:
         failed_images=2,
         status=DownloadStatus.MISSING,
     )
-    with patch.object(DownloadPool, "get_progress", new_callable=AsyncMock, return_value=missing_ctx):
+    with patch.object(
+        DownloadPool,
+        "get_latest_status",
+        new_callable=AsyncMock,
+        return_value=missing_ctx._progress.to_queue_item(active=True),
+    ):
         resp = client.get("/api/v1/series/910080/download-status")
         assert resp.status_code == 200
         assert resp.json()["status"] == "partial"

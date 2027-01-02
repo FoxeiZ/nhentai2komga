@@ -271,6 +271,7 @@ class DownloadQueueResponse(TypedDict):
     items: list[DownloadQueueItemDto]
     activeCount: int
     historyCount: int
+    queuePaused: NotRequired[bool]
 
 
 class ReadListDto(TypedDict):

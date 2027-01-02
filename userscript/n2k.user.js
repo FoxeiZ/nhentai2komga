@@ -22,6 +22,8 @@
   const KEY_API_KEY = "n2k_api_key";
   const BATCH_SIZE = 100;
   const POLL_INTERVAL_MS = 2000;
+  const POLL_MAX_INTERVAL_MS = 30000;
+  const MAX_POLL_RETRIES = 5;
   const CARD_CACHE_TTL_MS = 60000;
 
   const BADGE_LABELS = {
@@ -109,6 +111,13 @@
       background: color-mix(in srgb, var(--error) 14%, transparent);
       color: var(--error);
       white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .n2k-status-pill-muted {
+      color: var(--text-secondary);
+      opacity: 0.85;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
     .n2k-status-pill-bar {
       position: absolute;
@@ -157,6 +166,10 @@
     .n2k-btn:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
+    }
+    .n2k-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
     }
     .n2k-btn-primary {
       background-color: var(--accent);
@@ -287,14 +300,20 @@
             resolve({ status: resp.status, data: json, text: resp.responseText });
           } else {
             const detail = json && json.detail ? String(json.detail) : `HTTP ${resp.status}`;
-            reject(new Error(detail));
+            const err = new Error(detail);
+            err.status = resp.status;
+            reject(err);
           }
         },
         onerror() {
-          reject(new Error("Network error"));
+          const err = new Error("Network error");
+          err.status = null;
+          reject(err);
         },
         ontimeout() {
-          reject(new Error("Request timed out"));
+          const err = new Error("Request timed out");
+          err.status = null;
+          reject(err);
         },
       });
     });
@@ -461,6 +480,14 @@
       text = "Pending...";
     } else if (entry.downloadStatus === "downloading") {
       text = `Downloading ${formatProgress(entry)}`;
+    } else if (entry.downloadStatus === "converting") {
+      text = "Converting...";
+    } else if (entry.downloadStatus === "paused") {
+      text = `Paused ${formatProgress(entry)}`;
+    } else if (entry.downloadStatus === "failed") {
+      text = "Failed";
+    } else if (entry.downloadStatus === "cancelled") {
+      text = "Cancelled";
     } else {
       const seriesMeta = resolveSeriesMatchBadge(entry);
       const meta = seriesMeta || BADGE_LABELS[entry.fileStatus];
@@ -678,6 +705,10 @@
   function createDetailController(galleryId) {
     let row = null;
     let pollTimer = null;
+    let pollRetries = 0;
+    let pollGeneration = 0;
+    let isPolling = false;
+    let actionInFlight = false;
     let canDelete = false;
     let komgaEnabled = false;
     let komgaLookupRequested = false;
@@ -686,19 +717,35 @@
     let fetchStarted = false;
 
     function isActive(status) {
-      return status === "pending" || status === "downloading";
+      return status === "pending" || status === "downloading" || status === "converting";
+    }
+
+    function getRetryDelay(attempt) {
+      return Math.min(POLL_MAX_INTERVAL_MS, POLL_INTERVAL_MS * Math.pow(2, attempt - 1));
+    }
+
+    function setRowButtonsDisabled(disabled) {
+      if (!row) return;
+      for (const btn of row.querySelectorAll("button")) {
+        btn.disabled = disabled;
+      }
     }
 
     function stopPolling() {
+      pollGeneration += 1;
+      isPolling = false;
       if (pollTimer !== null) {
-        clearInterval(pollTimer);
+        clearTimeout(pollTimer);
         pollTimer = null;
       }
     }
 
-    function startPolling() {
+    function startPolling(delayMs = POLL_INTERVAL_MS) {
       if (destroyed || document.hidden || pollTimer !== null) return;
-      pollTimer = setInterval(pollDownloadStatus, POLL_INTERVAL_MS);
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        pollDownloadStatus();
+      }, delayMs);
     }
 
     function isGalleryDomReady() {
@@ -768,16 +815,39 @@
 
       const fs = entry.fileStatus;
       const ds = entry.downloadStatus;
+      const errorText = typeof entry.error === "string" ? entry.error.trim() : "";
 
       if (ds === "pending") {
+        row.appendChild(makeDetailButton("Pause", "n2k-btn n2k-btn-secondary", () => runAction("pause")));
         row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
         row.appendChild(makeStatusPill("Pending...", ""));
+        setRowButtonsDisabled(actionInFlight);
         return;
       }
 
       if (ds === "downloading") {
+        row.appendChild(makeDetailButton("Pause", "n2k-btn n2k-btn-secondary", () => runAction("pause")));
         row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
         row.appendChild(makeStatusPill(`Downloading ${formatProgress(entry)}`, "", entry.progress || 0));
+        setRowButtonsDisabled(actionInFlight);
+        return;
+      }
+
+      if (ds === "converting") {
+        row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
+        row.appendChild(makeStatusPill("Converting...", "accent", entry.progress || 100));
+        setRowButtonsDisabled(actionInFlight);
+        return;
+      }
+
+      if (ds === "paused") {
+        row.appendChild(makeDetailButton("Resume", "n2k-btn n2k-btn-primary", () => runAction("resume")));
+        row.appendChild(makeDetailButton("Cancel", "n2k-btn n2k-btn-secondary", () => runAction("cancel")));
+        row.appendChild(makeStatusPill(`Paused ${formatProgress(entry)}`, "muted", entry.progress || 0));
+        if (errorText) {
+          row.appendChild(makeStatusPill(errorText, "error"));
+        }
+        setRowButtonsDisabled(actionInFlight);
         return;
       }
 
@@ -812,10 +882,11 @@
           row.appendChild(makeDetailButton("Redownload", "n2k-btn n2k-btn-secondary", () => runAction("redownload")));
           row.appendChild(makeDetailButton("Delete", "n2k-btn n2k-btn-danger", () => runAction("delete")));
         }
+        setRowButtonsDisabled(actionInFlight);
         return;
       }
 
-      const addLabel = fs === "missing" || ds === "partial" ? "Resume in n2k" : "Add to n2k";
+      const addLabel = fs === "missing" || ds === "partial" ? "Resume in n2k" : ds === "failed" ? "Retry in n2k" : "Add to n2k";
       row.appendChild(makeDetailButton(addLabel, "n2k-btn n2k-btn-primary", () => runAction("download")));
 
       const match = entry.seriesMatch;
@@ -856,9 +927,14 @@
         row.appendChild(makeDetailButton("Delete", "n2k-btn n2k-btn-danger", () => runAction("delete")));
       }
 
-      if (ds === "failed" || ds === "cancelled") {
-        row.appendChild(makeStatusPill(ds === "failed" ? "Failed" : "Cancelled", ds === "failed" ? "error" : ""));
+      if (ds === "failed") {
+        row.appendChild(makeStatusPill(errorText ? `Failed: ${errorText}` : "Failed", "error"));
+      } else if (ds === "cancelled") {
+        row.appendChild(makeStatusPill(errorText ? `Cancelled: ${errorText}` : "Cancelled", "muted"));
+      } else if (errorText) {
+        row.appendChild(makeStatusPill(errorText, "error"));
       }
+      setRowButtonsDisabled(actionInFlight);
     }
 
     async function resolveKomgaUrl() {
@@ -896,10 +972,12 @@
           failed: 0,
           total: null,
           progress: 0,
+          error: null,
           komgaUrl: null,
           seriesMatch: null,
           otherLanguageIds: {},
         };
+        pollRetries = 0;
         renderRow(entry);
         if (isActive(entry.downloadStatus)) {
           startPolling();
@@ -921,10 +999,15 @@
         stopPolling();
         return;
       }
+      if (isPolling) return;
+      const reqGen = pollGeneration;
+      isPolling = true;
       try {
         const res = await gmRequest("GET", `/api/v1/series/${galleryId}/download-status`);
-        if (destroyed) return;
+        if (destroyed || reqGen !== pollGeneration) return;
+        pollRetries = 0;
         const data = res.data || {};
+        const nextError = typeof data.error === "string" && data.error.trim() ? data.error.trim() : null;
         if (isActive(data.status)) {
           renderRow({
             fileStatus: lastEntry ? lastEntry.fileStatus : "not_found",
@@ -933,28 +1016,78 @@
             failed: data.failed || 0,
             total: data.total,
             progress: data.progress || 0,
+            error: nextError,
+            komgaUrl: lastEntry ? lastEntry.komgaUrl : null,
+            seriesMatch: lastEntry ? lastEntry.seriesMatch : null,
+            otherLanguageIds: lastEntry ? lastEntry.otherLanguageIds : {},
+          });
+          if (!document.hidden) {
+            startPolling();
+          }
+        } else if (data.status === "paused" || data.status === "failed" || data.status === "cancelled") {
+          stopPolling();
+          renderRow({
+            fileStatus: lastEntry ? lastEntry.fileStatus : "not_found",
+            downloadStatus: data.status,
+            downloaded: data.downloaded,
+            failed: data.failed || 0,
+            total: data.total,
+            progress: data.progress || 0,
+            error: nextError,
+            komgaUrl: lastEntry ? lastEntry.komgaUrl : null,
+            seriesMatch: lastEntry ? lastEntry.seriesMatch : null,
+            otherLanguageIds: lastEntry ? lastEntry.otherLanguageIds : {},
           });
         } else {
           stopPolling();
           await fetchInitialStatus();
         }
-      } catch (_) {
-        stopPolling();
+      } catch (err) {
+        if (destroyed || reqGen !== pollGeneration) return;
+        const statusCode = typeof err?.status === "number" ? err.status : null;
+        const transient = statusCode === null || statusCode === 429 || statusCode >= 500;
+        if (!transient || pollRetries >= MAX_POLL_RETRIES) {
+          stopPolling();
+          return;
+        }
+        pollRetries += 1;
+        if (!document.hidden && lastEntry && isActive(lastEntry.downloadStatus)) {
+          startPolling(getRetryDelay(pollRetries));
+        }
+      } finally {
+        if (reqGen === pollGeneration) {
+          isPolling = false;
+        }
       }
     }
 
     async function runAction(action) {
+      if (actionInFlight) return;
       if (action === "delete" && !window.confirm(`Delete gallery #${galleryId} from n2k?`)) return;
       if (action === "redownload" && !window.confirm(`Delete and redownload gallery #${galleryId} in n2k?`)) return;
 
-      const path =
-        action === "cancel" ? `/api/v1/downloads/${galleryId}/cancel` : `/api/v1/series/${galleryId}/${action}`;
+      let path;
+      if (action === "cancel") {
+        path = `/api/v1/downloads/${galleryId}/cancel`;
+      } else if (action === "pause") {
+        path = `/api/v1/downloads/${galleryId}/pause`;
+      } else if (action === "resume") {
+        path = `/api/v1/downloads/${galleryId}/resume`;
+      } else {
+        path = `/api/v1/series/${galleryId}/${action}`;
+      }
 
+      actionInFlight = true;
+      setRowButtonsDisabled(true);
       try {
         await gmRequest("POST", path);
+        pollRetries = 0;
         if (!destroyed) await fetchInitialStatus();
       } catch (err) {
         window.alert(`n2k ${action} failed: ${err.message}`);
+      } finally {
+        actionInFlight = false;
+        setRowButtonsDisabled(false);
       }
     }
 
@@ -963,8 +1096,8 @@
       if (document.hidden) {
         stopPolling();
       } else if (lastEntry && isActive(lastEntry.downloadStatus)) {
+        pollRetries = 0;
         pollDownloadStatus();
-        startPolling();
       }
     }
 

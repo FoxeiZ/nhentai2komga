@@ -79,7 +79,7 @@ async def test_queue_cancel_and_retry(client: TestClient) -> None:
         resp = client.post(f"/api/v1/downloads/{gid}/cancel")
         assert resp.status_code == 200
         assert resp.json() == {"seriesId": str(gid), "cancelled": True}
-        mock_cancel.assert_awaited_once_with(gid, wait=True)
+        mock_cancel.assert_awaited_once_with(gid, wait=True, delete_artifacts=False)
 
     pool._reserved.add(gid)
     try:

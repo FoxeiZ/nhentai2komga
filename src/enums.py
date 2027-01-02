@@ -11,6 +11,7 @@ class Permission(StrEnum):
 class DownloadStatus(Enum):
     PENDING = "pending"  # queued for download
     DOWNLOADING = "downloading"
+    PAUSED = "paused"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     FAILED = "failed"

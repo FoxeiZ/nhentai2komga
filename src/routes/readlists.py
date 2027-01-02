@@ -35,7 +35,7 @@ router = APIRouter(
 
 def _gallery_id_from_book_id(book_id: str) -> int | None:
     raw = book_id.split("-", maxsplit=1)[0] if "-" in book_id else book_id
-    return int(raw) if raw.isdigit() else None
+    return int(raw) if raw.isascii() and raw.isdigit() else None
 
 
 @router.get("", response_model=PageWrapperDto[ReadListDto])

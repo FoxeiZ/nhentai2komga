@@ -12,6 +12,7 @@
     --border-color: #cccccc;
     --accent-color: #0066cc;
     --danger-color: #cc0000;
+    --secondary-color: #5c636a;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -21,6 +22,7 @@
       --border-color: #333333;
       --accent-color: #3700b3;
       --danger-color: #cf6679;
+      --secondary-color: #4f565c;
     }
   }
   body {
@@ -126,13 +128,35 @@
     align-items: center;
     justify-content: center;
   }
+  button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
   .btn-primary {
     background-color: var(--accent-color);
+    color: white;
+  }
+  .btn-secondary {
+    background-color: var(--secondary-color);
     color: white;
   }
   .btn-danger {
     background-color: var(--danger-color);
     color: white;
+  }
+  .status-error {
+    color: var(--danger-color);
+    font-weight: 600;
+  }
+  .status-muted {
+    opacity: 0.75;
+  }
+  .error-text {
+    margin-top: 8px;
+    font-size: 0.9rem;
+    color: var(--danger-color);
+    overflow-wrap: anywhere;
+    display: none;
   }
   .progress-container {
     margin-top: 20px;
@@ -177,15 +201,17 @@
   </div>
 
   <div id="progress-sec" class="progress-container">
-    <div class="status-text">Download Progress:</div>
+    <div id="progress-label" class="status-text">Download Progress:</div>
     <div class="progress-bar">
       <div id="progress-fill" class="progress-fill"></div>
     </div>
     <div id="progress-text" style="font-size: 0.9rem;"></div>
   </div>
+  <div id="error-text" class="error-text" role="alert"></div>
 
   <div class="actions">
     <button id="btn-download" class="btn-primary" onclick="performAction('download')" style="display:none;">Download</button>
+    <button id="btn-pause" class="btn-secondary" onclick="performAction('pause')" style="display:none;">Pause</button>
     <button id="btn-delete" class="btn-danger" onclick="performAction('delete')" style="display:none;">Delete</button>
     <button id="btn-redownload" class="btn-primary" onclick="performAction('redownload')" style="display:none; background-color: gray;">Redownload</button>
     <a id="btn-komga" class="btn-primary btn-link" target="_blank" rel="noreferrer" style="display:none; background-color: #1565c0;">Open in Komga</a>
@@ -195,8 +221,15 @@
 
 <script>
   const seriesId = __SAFE_SERIES_ID_JS__;
+  const POLL_BASE_MS = 2000;
+  const POLL_MAX_MS = 30000;
+  const MAX_POLL_RETRIES = 5;
   let pollTimer = null;
+  let pollAbort = null;
+  let pollRetries = 0;
+  let pollGeneration = 0;
   let lastStatus = null;
+  let actionInFlight = false;
 
   function normalizeHttpUrl(raw) {
     if (typeof raw !== "string" || !raw.trim()) return null;
@@ -210,44 +243,164 @@
   }
 
   function isActiveStatus(status) {
-    return status === "downloading" || status === "pending";
+    return status === "downloading" || status === "pending" || status === "converting";
+  }
+
+  function getRetryDelay(attempt) {
+    return Math.min(POLL_MAX_MS, POLL_BASE_MS * Math.pow(2, attempt - 1));
+  }
+
+  function setActionsDisabled(disabled) {
+    document.querySelectorAll(".actions button").forEach((btn) => {
+      btn.disabled = disabled;
+    });
+  }
+
+  function showErrorText(message) {
+    const errorEl = document.getElementById("error-text");
+    if (!errorEl) return;
+    if (message) {
+      errorEl.textContent = message;
+      errorEl.style.display = "block";
+    } else {
+      errorEl.textContent = "";
+      errorEl.style.display = "none";
+    }
   }
 
   function stopPolling() {
+    pollGeneration += 1;
+    if (pollAbort !== null) {
+      pollAbort.abort();
+      pollAbort = null;
+    }
     if (pollTimer !== null) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
   }
 
-  function startPolling() {
+  function startPolling(delayMs = POLL_BASE_MS) {
     if (document.hidden || pollTimer !== null) return;
-    pollTimer = setInterval(updateStatus, 2000);
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      updateStatus();
+    }, delayMs);
+  }
+
+  function handlePollFailure(statusCode) {
+    const transient = statusCode === null || statusCode === 429 || statusCode >= 500;
+    if (!transient || pollRetries >= MAX_POLL_RETRIES) {
+      stopPolling();
+      const errorEl = document.getElementById("error-text");
+      if (errorEl && !errorEl.textContent) {
+        showErrorText(
+          transient
+            ? "Status updates stopped after repeated network errors."
+            : `Status request failed (HTTP ${statusCode}).`,
+        );
+      }
+      return;
+    }
+    pollRetries += 1;
+    if (!document.hidden && (lastStatus === null || isActiveStatus(lastStatus))) {
+      startPolling(getRetryDelay(pollRetries));
+    }
+  }
+
+  function formatStatusLabel(status) {
+    if (status === "converting") return "CONVERTING";
+    if (status === "paused") return "PAUSED";
+    if (status === "failed") return "FAILED";
+    if (status === "cancelled") return "CANCELLED";
+    return status.replace(/_/g, " ").toUpperCase();
   }
 
   async function updateStatus() {
+    const reqGen = ++pollGeneration;
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (pollAbort !== null) {
+      pollAbort.abort();
+    }
+    const controller = new AbortController();
+    pollAbort = controller;
+
     try {
-      const res = await fetch(`/api/v1/series/${seriesId}/download-status`);
-      if (!res.ok) return;
+      const res = await fetch(`/api/v1/series/${seriesId}/download-status`, {
+        signal: controller.signal,
+      });
+      if (reqGen !== pollGeneration) return;
+      if (!res.ok) {
+        handlePollFailure(res.status);
+        return;
+      }
       const data = await res.json();
-      lastStatus = data.status;
+      if (reqGen !== pollGeneration) return;
+      if (pollAbort === controller) {
+        pollAbort = null;
+      }
+      pollRetries = 0;
+
+      const status = typeof data.status === "string" ? data.status : "unknown";
+      lastStatus = status;
 
       const statusEl = document.getElementById("status-val");
       const progressContainer = document.getElementById("progress-sec");
+      const progressLabel = document.getElementById("progress-label");
       const progressFill = document.getElementById("progress-fill");
       const progressText = document.getElementById("progress-text");
 
-      statusEl.textContent = data.status.toUpperCase();
+      statusEl.textContent = formatStatusLabel(status);
+      if (status === "failed") {
+        statusEl.className = "status-error";
+      } else if (status === "cancelled" || status === "paused") {
+        statusEl.className = "status-muted";
+      } else {
+        statusEl.className = "";
+      }
 
-      if (data.status === "downloading" || data.status === "pending" || data.status === "partial") {
+      const rawProgress = typeof data.progress === "number" && Number.isFinite(data.progress) ? data.progress : 0;
+      const pct = Math.max(0, Math.min(100, rawProgress));
+      const downloaded = typeof data.downloaded === "number" ? data.downloaded : 0;
+      const total = typeof data.total === "number" ? data.total : 0;
+
+      if (
+        status === "downloading" ||
+        status === "pending" ||
+        status === "converting" ||
+        status === "paused" ||
+        status === "partial"
+      ) {
         progressContainer.style.display = "block";
-        progressFill.style.width = data.progress + "%";
-        progressText.textContent = data.downloaded + " / " + data.total + " (" + Math.round(data.progress) + "%)";
+        progressFill.style.width = pct + "%";
+        if (status === "converting") {
+          progressLabel.textContent = "Converting:";
+          progressText.textContent = total > 0 ? `${downloaded} / ${total} (Converting to CBZ...)` : "Converting to CBZ...";
+        } else if (status === "paused") {
+          progressLabel.textContent = "Download Progress (Paused):";
+          progressText.textContent = `${downloaded} / ${total} (${Math.round(pct)}%)`;
+        } else {
+          progressLabel.textContent = "Download Progress:";
+          progressText.textContent = `${downloaded} / ${total} (${Math.round(pct)}%)`;
+        }
       } else {
         progressContainer.style.display = "none";
       }
 
+      const errorMsg = typeof data.error === "string" ? data.error.trim() : "";
+      if (errorMsg) {
+        showErrorText(errorMsg);
+      } else if (status === "failed") {
+        showErrorText("Download failed.");
+      } else {
+        showErrorText("");
+      }
+
       const btnDownload = document.getElementById("btn-download");
+      const btnPause = document.getElementById("btn-pause");
       const btnDelete = document.getElementById("btn-delete");
       const btnRedownload = document.getElementById("btn-redownload");
       const btnKomga = document.getElementById("btn-komga");
@@ -261,28 +414,57 @@
         btnKomga.style.display = "none";
       }
 
-      if (data.status === "completed") {
+      if (status === "completed") {
         btnDownload.style.display = "none";
+        btnPause.style.display = "none";
         btnDelete.style.display = "inline-block";
         btnDelete.textContent = "Delete";
         btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "inline-block";
-      } else if (data.status === "downloading" || data.status === "pending") {
+      } else if (status === "downloading" || status === "pending") {
         btnDownload.style.display = "none";
+        btnPause.style.display = "inline-block";
+        btnPause.textContent = "Pause";
+        btnPause.dataset.action = "pause";
         btnDelete.style.display = "inline-block";
         btnDelete.textContent = "Cancel";
         btnDelete.dataset.action = "cancel";
         btnRedownload.style.display = "none";
-      } else if (data.status === "partial") {
+      } else if (status === "converting") {
+        btnDownload.style.display = "none";
+        btnPause.style.display = "none";
+        btnDelete.style.display = "inline-block";
+        btnDelete.textContent = "Cancel";
+        btnDelete.dataset.action = "cancel";
+        btnRedownload.style.display = "none";
+      } else if (status === "paused") {
+        btnDownload.style.display = "none";
+        btnPause.style.display = "inline-block";
+        btnPause.textContent = "Resume";
+        btnPause.dataset.action = "resume";
+        btnDelete.style.display = "inline-block";
+        btnDelete.textContent = "Cancel";
+        btnDelete.dataset.action = "cancel";
+        btnRedownload.style.display = "none";
+      } else if (status === "partial") {
         btnDownload.style.display = "inline-block";
         btnDownload.textContent = "Resume Download";
+        btnPause.style.display = "none";
         btnDelete.style.display = "inline-block";
         btnDelete.textContent = "Delete";
         btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "inline-block";
+      } else if (status === "failed") {
+        btnDownload.style.display = "inline-block";
+        btnDownload.textContent = "Retry Download";
+        btnPause.style.display = "none";
+        btnDelete.style.display = "none";
+        btnDelete.dataset.action = "delete";
+        btnRedownload.style.display = "none";
       } else {
         btnDownload.style.display = "inline-block";
         btnDownload.textContent = "Download";
+        btnPause.style.display = "none";
         btnDelete.style.display = "none";
         btnDelete.dataset.action = "delete";
         btnRedownload.style.display = "none";
@@ -294,30 +476,56 @@
         stopPolling();
       }
     } catch (e) {
+      if (reqGen !== pollGeneration) return;
       console.error(e);
-      stopPolling();
+      handlePollFailure(null);
+    } finally {
+      if (pollAbort === controller) {
+        pollAbort = null;
+      }
     }
   }
 
   async function performAction(action) {
+    if (actionInFlight) return;
     if (action === "delete") {
       const btnDelete = document.getElementById("btn-delete");
       if (btnDelete && btnDelete.dataset.action === "cancel") {
         action = "cancel";
       }
+    } else if (action === "pause") {
+      const btnPause = document.getElementById("btn-pause");
+      if (btnPause && btnPause.dataset.action === "resume") {
+        action = "resume";
+      }
     }
-    const url = action === "cancel"
-      ? `/api/v1/downloads/${seriesId}/cancel`
-      : `/api/v1/series/${seriesId}/` + action;
+
+    let url;
+    if (action === "cancel") {
+      url = `/api/v1/downloads/${seriesId}/cancel`;
+    } else if (action === "pause") {
+      url = `/api/v1/downloads/${seriesId}/pause`;
+    } else if (action === "resume") {
+      url = `/api/v1/downloads/${seriesId}/resume`;
+    } else {
+      url = `/api/v1/series/${seriesId}/` + action;
+    }
+
+    actionInFlight = true;
+    setActionsDisabled(true);
     try {
       const res = await fetch(url, { method: "POST" });
       if (res.ok) {
+        pollRetries = 0;
         await updateStatus();
       } else {
         alert("Action failed: " + await res.text());
       }
     } catch (e) {
       alert("Error: " + e);
+    } finally {
+      actionInFlight = false;
+      setActionsDisabled(false);
     }
   }
 
@@ -325,6 +533,7 @@
     if (document.hidden) {
       stopPolling();
     } else if (isActiveStatus(lastStatus)) {
+      pollRetries = 0;
       updateStatus();
     }
   });
